@@ -1869,6 +1869,10 @@ void moveOp(DrawOp& op, float dx, float dy)
     else if (auto* r = std::get_if<RunsOp>(&op.as)) {
         for (auto& g : r->glyphs) moveRect(g.at, dx, dy);
         for (auto& f : r->fills) moveRect(f.r, dx, dy);
+        for (auto& l : r->lines) {
+            l.x += dx;
+            l.baseline += dy;
+        }
         moveRect(r->clipBox, dx, dy);
     } else if (auto* g = std::get_if<GroupOp>(&op.as); g && g->node) {
         auto moved = std::make_shared<DrawNode>(*g->node);
@@ -3864,8 +3868,20 @@ bool wrapsInput(const json& l)
     const auto in = l.find("input");
     return in != l.end() && in->is_object() && flag(*in, "text") && flag(*in, "multiline");
 }
-// a multi-line input's line pitch, in ems: the page's wrapped text's (SvgWrite's CSS line-height)
+// (a text or runs layer laid out in lines by the core - layers.md's "Paragraph layout": one that gives breaking, or is
+// justified; an input's lines are its own)
+bool paragraphLayer(const json& l)
+{
+    const auto align = l.find("align");
+    return !l.contains("input") && (l.contains("breaking") || (align != l.end() && *align == "justify"));
+}
+// a wrapped text's line pitch, in ems, when its layer gives none: the page's wrapped text's (SvgWrite's CSS line-height)
 constexpr float kLinePitch = 1.35f;
+float lineHeightOf(const json& l)
+{
+    const auto it = l.find("lineHeight");
+    return it != l.end() && it->is_number() && it->get<float>() > 0 ? it->get<float>() : kLinePitch;
+}
 constexpr float kNewlineMark = .3f;   // (a selected line break, in ems: shown past its line's end)
 constexpr float kWheelLines = 3;   // (a wheel notch over an edit with no scroll of its own: lines scrolled)
 std::string wrapKey(const std::string& path, size_t layer) { return path + '#' + std::to_string(layer); }
@@ -6440,7 +6456,7 @@ void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
 {
     const NodeEval& e = p.e;
     const Rect box = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
-    if (wrapsInput(l)) return evalWrappedText(p, i, l, box, head, ops);
+    if (wrapsInput(l) || paragraphLayer(l)) return evalWrappedText(p, i, l, box, head, ops);
     const std::wstring t = i < p.text.size() ? wide(p.text[i].get<std::string>()) : std::wstring();
     TextOp op;
     op.box = box;
@@ -6461,8 +6477,8 @@ void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
     drawn_.push_back({ e.n.path, (int)i, box, "text '" + textLabel(t) + "'" });
 }
 
-// (a text area - a text layer whose input is multi-line -: its text laid out as one run in the layer's style, in lines,
-// edited or not, as a layer with runs would be)
+// (a text area - a text layer whose input is multi-line - or a paragraph: its text laid out as one run in the layer's
+// style, in lines, edited or not, as a layer with runs would be)
 void Core::evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, DrawOp& head, DrawOps& ops)
 {
     json runs = l;
@@ -6744,6 +6760,7 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
     p.op.clipBox = box;
     p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
     if (wrapsInput(l)) return evalWrapped(p, texts);
+    if (paragraphLayer(l)) return evalParagraph(p, texts);
     if (p.editing) texts = editRunTexts(l["runs"].size());
     measureRuns(p, texts);
     if (p.editing && p.glyphs.empty()) emptyFieldCaret(p);
@@ -6787,14 +6804,16 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     return std::move(p.op);
 }
 
-// (the multi-line layouts of nodes no longer in the tree, or whose layer is no longer a multi-line input, dropped)
+// (the multi-line inputs' and paragraphs' layouts of nodes no longer in the tree, or whose layer is no longer one, dropped)
 void Core::pruneWrapped()
 {
-    std::erase_if(wrapped_, [&](const auto& kv) {
-        const Node* n = kv.second.path.empty() ? &root_ : find(kv.second.path);
+    const auto gone = [&](const std::string& path, size_t layer, bool (*kind)(const json&)) {
+        const Node* n = path.empty() ? &root_ : find(path);
         const auto layers = n ? n->def->find("layers") : json::const_iterator();
-        return !n || layers == n->def->end() || !layers->is_array() || kv.second.layer >= layers->size() || !wrapsInput((*layers)[kv.second.layer]);
-    });
+        return !n || layers == n->def->end() || !layers->is_array() || layer >= layers->size() || !kind((*layers)[layer]);
+    };
+    std::erase_if(wrapped_, [&](const auto& kv) { return gone(kv.second.path, kv.second.layer, wrapsInput); });
+    std::erase_if(paragraphs_, [&](const auto& kv) { return gone(kv.second.path, kv.second.layer, paragraphLayer); });
 }
 
 // (its style as measured: its first run's, at the node's zoom; its boxes, line pitch and alignment, the keys it writes)
@@ -6813,7 +6832,7 @@ void Core::wrapStyle(Wrapped& w, const RunsPass& p)
     w.metrics = r.m;
     w.box = p.box;
     w.in = p.in;
-    w.pitch = r.size * kLinePitch;
+    w.pitch = r.size * lineHeightOf(p.l);
     w.align = p.l.value("align", std::string("left"));
     const json& in = p.l["input"];
     w.scrollKey = in.value("scroll", std::string());
@@ -6826,39 +6845,19 @@ float Core::Wrapped::lineLeft(const wrap::Line& l) const
     return align == "center" ? in.x + room / 2 : align == "right" ? in.x + room : in.x;
 }
 
-// (a paragraph's glyphs - each UTF-16 unit, as the core draws text - and each one's place: by its advance (plus CSS
-// letter-spacing), or "kern": "optical", as measureRuns places a line's)
-void Core::measurePara(const Wrapped& w, wrap::Para& para) const
-{
-    FallbackMeasure fallback;
-    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
-    M.style(&w.style);
-    const std::string& s = para.src;
-    TextMeasure::Ink before{};
-    for (size_t i = 0; i < s.size();) {
-        uint32_t cp = 0;
-        const int n = render::utf8Sequence(s, i, cp);
-        std::wstring units;
-        if (n < 0) units += (wchar_t)(unsigned char)s[i];   // (a byte that does not fit: taken as Latin-1, as wide() takes it)
-        else render::appendUtf16(units, cp);
-        for (const wchar_t ch : units) {
-            const TextMeasure::Ink ink = M.ink(std::wstring_view(&ch, 1), w.size, w.bold);
-            const float x = para.glyphs.empty() ? 0 : w.optical ? para.glyphs.back().x + before.right + w.gap - ink.left : para.glyphs.back().x + before.advance + w.spacing;
-            para.glyphs.push_back({ ch, x, ink.advance });
-            para.bytes.push_back((uint32_t)i);
-            before = ink;
-        }
-        i += n < 0 ? 1 : (size_t)n + 1;
-    }
-    para.bytes.push_back((uint32_t)s.size());
-    M.style(nullptr);
-}
-
-// (its lines for text: laid out again only when its text, width or style changed - and then only its changed paragraphs)
+// (its lines for text: laid out again only when its text, width or style changed - and then only its changed paragraphs,
+// each UTF-16 unit - as the core draws text - measured in its style and placed by TextLayout.h)
 void Core::layOutWrapped(Wrapped& w, std::string_view text)
 {
     if (w.layout.current(hashText(text), w.in.w, w.styleKey)) return;
-    w.layout.update(text, w.in.w, w.styleKey, [&](wrap::Para& para) { measurePara(w, para); });
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    M.style(&w.style);
+    w.layout.update(text, w.in.w, { w.styleKey, w.spacing, w.gap, w.optical }, [&](uint32_t, wchar_t ch) {
+        const TextMeasure::Ink i = M.ink(std::wstring_view(&ch, 1), w.size, w.bold);
+        return typeset::Ink{ i.left, i.right, i.advance };
+    });
+    M.style(nullptr);
 }
 
 // (the edit's lines, for its text as it is now - keys typed since the frame laid it out too; null: never laid out)
@@ -6915,12 +6914,15 @@ void Core::wrappedGlyphs(RunsPass& p, const Wrapped& w)
     const auto [first, last] = linesInSight(p.op.clipBox, w.lineTop(0), w.pitch, lines.size());
     for (size_t li = first; li < last; ++li) {
         const wrap::Line& l = lines[li];
-        const wrap::Para& para = w.layout.para(l);
+        const typeset::Paragraph& para = w.layout.para(l);
         const float base = w.lineTop(li) + (w.pitch - w.metrics.height) / 2 + w.metrics.baseline, x = w.lineLeft(l) - para.origin(l.g0);
         for (uint32_t g = l.g0; g < l.g1; ++g) {
-            const wrap::Glyph& q = para.glyphs[g];
+            const typeset::Glyph& q = para.glyphs[g];
+            const bool hyphen = q.ch == typeset::softHyphen;   // (shown only where its line breaks, as a hyphen-minus)
+            if (hyphen && !(g + 1 == l.g1 && l.hyphen > 0)) continue;
             const uint32_t at = w.layout.byteOf(l, g);
-            p.op.glyphs.push_back({ q.ch, { x + q.x, base - w.metrics.baseline, q.advance + 2, w.metrics.height }, w.size, w.bold, at >= a && at < b ? picked : ink, 0, base });
+            const float advance = hyphen ? l.hyphen : q.advance;
+            p.op.glyphs.push_back({ hyphen ? L'-' : q.ch, { x + q.x, base - w.metrics.baseline, advance + 2, w.metrics.height }, w.size, w.bold, at >= a && at < b ? picked : ink, 0, base });
         }
     }
 }
@@ -6958,6 +6960,98 @@ void Core::wrappedCaret(RunsPass& p, const Wrapped& w)
     if (top + h <= clip.y || top >= clip.y + clip.h || !caretShown()) return;
     const float x = w.lineLeft(lines[li]) + w.layout.xOf(lines[li], (uint32_t)edit_.caret);
     p.op.fills.push_back({ { x - .5f * p.n.z, top, 1.f * p.n.z, h }, p.caretInk, 1, 0 });   // (1 wide: the system's caret width)
+}
+
+// --- a paragraph (layers.md: "Paragraph layout"): its runs prepared - each unit measured once, in its run's style - and
+// broken in lines at its padded box's width, greedily or optimally, justified or aligned; the lines placed as one block
+RunsOp Core::evalParagraph(RunsPass& p, const json& texts)
+{
+    runStyles(p);
+    if (p.runs.empty()) return std::move(p.op);
+    const std::string key = wrapKey(p.n.path, p.layer);
+    PreparedText& kept = paragraphs_[key];
+    kept.path = p.n.path;
+    kept.layer = p.layer;
+    prepareParagraph(p, texts, kept.prepared);
+    typeset::Options o;
+    o.breaking = stringAt(p.l, "breaking") == "optimal" ? typeset::Breaking::Optimal : typeset::Breaking::Greedy;   // (any other: greedy, as an unknown align reads as its default)
+    o.justify = stringAt(p.l, "align") == "justify";
+    kept.prepared.layout(p.in.w, o);
+    paragraphLines(p, kept.prepared);
+    return std::move(p.op);
+}
+
+// (its runs as TextLayout.h takes them: each its text and style - hashed with its size, as an input's is -, measured in it)
+void Core::prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& prepared)
+{
+    std::vector<typeset::Run> runs;
+    for (size_t k = 0; k < p.runs.size(); ++k) {
+        const RunStyle& r = p.runs[k];
+        p.op.texts.push_back(k < texts.size() && texts[k].is_string() ? texts[k].get<std::string>() : std::string());
+        runs.push_back({ {}, { hashMix(hashJson(p.op.styles[k]), hashFloat(r.size)), r.spacing, r.gap, r.optical } });
+    }
+    for (size_t k = 0; k < runs.size(); ++k) runs[k].text = p.op.texts[k];   // (views of the op's own texts, now they stay put)
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    std::optional<uint32_t> styled;
+    prepared.prepare(runs, [&](uint32_t run, wchar_t ch) {
+        if (styled != run) M.style(&p.op.styles[run]);
+        styled = run;
+        const TextMeasure::Ink i = M.ink(std::wstring_view(&ch, 1), p.runs[run].size, p.runs[run].bold);
+        return typeset::Ink{ i.left, i.right, i.advance };
+    });
+    M.style(nullptr);
+}
+
+// (a paragraph's lines' place in its box, as one block: "top" - the default -, "middle" - or "center" - or "bottom")
+static std::string_view paragraphValign(const json& l)
+{
+    const std::string_view v = stringAt(l, "valign");
+    return v == "bottom" ? "bottom" : v == "middle" || v == "center" ? "middle" : "top";
+}
+
+// (its lines lineHeight x the first run's size apart, placed in the box as one block by valign, each line box centred in
+// its pitch; each line across the box by align, at its width as set)
+void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
+{
+    const auto& lines = prepared.lines();
+    const RunStyle& first = p.runs.front();
+    const float pitch = first.size * lineHeightOf(p.l), height = (float)lines.size() * pitch;
+    const std::string_view valign = paragraphValign(p.l), align = stringAt(p.l, "align");
+    const float top = valign == "bottom" ? p.in.y + p.in.h - height : valign == "middle" ? p.in.y + (p.in.h - height) / 2 : p.in.y;
+    for (size_t li = 0; li < lines.size(); ++li) {
+        const typeset::Line& l = lines[li];
+        const float room = p.in.w - (l.width + l.delta * (float)l.spaces);
+        const float x = p.in.x + (align == "center" ? room / 2 : align == "right" ? room : 0);
+        const float base = top + (float)li * pitch + (pitch - first.m.height) / 2 + first.m.baseline;
+        paragraphGlyphs(p, prepared.paragraph(l.para), l, x, base, prepared.unitOf(l.para));
+        p.op.lines.push_back({ l.start, l.end, x, base, l.delta, l.ending == typeset::End::Hyphen });
+    }
+}
+
+// (a line's glyphs from x on its baseline, each in its run's style and colour: each space before it adding the line's delta,
+// its soft hyphens not drawn - but the one it ends at, as a hyphen-minus -, its hanging spaces neither)
+void Core::paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const typeset::Line& l, float x, float base, uint32_t unit)
+{
+    const uint32_t g0 = l.start - unit, g1 = l.end - unit;
+    const float x0 = x - para.origin(g0);
+    float shift = 0;
+    std::vector<uint32_t> inks;   // (each run's colour: read once a line, not a glyph)
+    for (const json& st : p.op.styles) inks.push_back(colourOf(st.value("color", json()), defaultTextInk));
+    const auto glyph = [&](wchar_t ch, uint32_t run, float at, float advance) {
+        const RunStyle& r = p.runs[run];
+        p.op.glyphs.push_back({ ch, { at, base - r.m.baseline, advance + 2, r.m.height }, r.size, r.bold, inks[run], run, base });
+    };
+    for (uint32_t g = g0; g < g1; ++g) {
+        const typeset::Glyph& q = para.glyphs[g];
+        if (q.ch == typeset::softHyphen) continue;
+        glyph(q.ch, q.run, x0 + q.x + shift, q.advance);
+        if (q.ch == L' ' || q.ch == L'\t') shift += l.delta;
+    }
+    if (l.ending == typeset::End::Hyphen) {
+        const float end = para.right(g1) - para.origin(g0);
+        glyph(L'-', para.glyphs[g1 - 1].run, x + end + shift, l.width - end);
+    }
 }
 
 // --- the draw list as the spec's JSON ------------------------------------------------------------------------------
@@ -7014,9 +7108,20 @@ json textJson(const TextOp& t, const json& l, const DrawNode& n)
     o["valign"] = t.valign == TextOp::VAlign::Top ? "top" : t.valign == TextOp::VAlign::Bottom ? "bottom" : "middle";   // (as drawn: a wrapped text's default the top)
     return o;
 }
-// (a runs op's runs: each its style, its colour as drawn, and its text - its glyphs', as UTF-8)
+// (a runs op's runs: each its style, its colour as drawn, and its text - its glyphs', as UTF-8; a paragraph's, its spans'
+// texts as evaluated, its lines indexing them)
 json runsJson(const RunsOp& r)
 {
+    if (!r.lines.empty()) {
+        json runs = json::array();
+        for (size_t k = 0; k < r.styles.size(); ++k) {
+            json st = r.styles[k];
+            st["text"] = k < r.texts.size() ? r.texts[k] : std::string();
+            st["color"] = textColour(st.value("color", json()));
+            runs.push_back(std::move(st));
+        }
+        return runs;
+    }
     std::vector<std::wstring> texts(r.styles.size());
     for (size_t i = 0; i < r.glyphs.size(); ++i) {
         const auto& g = r.glyphs[i];
@@ -7033,11 +7138,21 @@ json runsJson(const RunsOp& r)
     }
     return runs;
 }
-// (runs are centred in their box when the layer gives no alignment, as evalRuns places them)
+// (runs are centred in their box when the layer gives no alignment, as evalRuns places them; a multi-line input's and a
+// paragraph's lines at the left, layers.md's Text - a paragraph's from the top, with its lines)
 json runsOpJson(const DrawOp& op, const RunsOp& r, const DrawNode& n)
 {
-    const char* align = wrapsInput(op.layer) ? "left" : "center";   // (a multi-line input's lines: left, layers.md's Text)
-    return textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, align);
+    const bool paragraph = !r.lines.empty();
+    const char* align = wrapsInput(op.layer) || paragraph ? "left" : "center";
+    json o = textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, align);
+    if (!paragraph) return o;
+    o["valign"] = paragraphValign(op.layer);   // (as drawn: from the top by default)
+    json lines = json::array();
+    for (const auto& l : r.lines)
+        lines.push_back(
+            { { "start", l.start }, { "end", l.end }, { "x", (l.x - n.rect.x) / n.zoom }, { "baseline", (l.baseline - n.rect.y) / n.zoom }, { "delta", l.delta / n.zoom }, { "hyphen", l.hyphen } });
+    o["lines"] = std::move(lines);
+    return o;
 }
 
 json shapeJson(const ShapeOp& s, const json& l, const DrawNode& n)

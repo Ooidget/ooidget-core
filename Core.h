@@ -929,7 +929,6 @@ protected:
     bool wheelEdit(float x, float y, float notches);
     std::optional<bool> wheelToHandler(const Node* n, float x, float y, float notches);
     bool wheelToScroll(const Node* n, float notches);
-    void measurePara(const Wrapped& w, wrap::Para& para) const;
     void layOutWrapped(Wrapped& w, std::string_view text);
     // evalRuns' multi-line stages (Core.cpp): the style, the text in lines, the view scrolled, each line's glyphs in sight,
     // an edit's selection and caret
@@ -940,6 +939,20 @@ protected:
     void wrappedFills(RunsPass& p, const Wrapped& w);
     void wrappedCaret(RunsPass& p, const Wrapped& w);
     wrap::Caret caretOf() const { return { (uint32_t)edit_.caret, edit_.upstream }; }
+
+    // A paragraph's runs (layers.md's "Paragraph layout") as last prepared, kept by its node's path and layer as a
+    // multi-line input's lines are: a text unchanged is not measured again, another width only laid out again
+    struct PreparedText {
+        typeset::Prepared prepared;
+        std::string path;
+        size_t layer = 0;
+    };
+    std::unordered_map<std::string, PreparedText> paragraphs_;
+    // evalRuns' paragraph stages (Core.cpp): its runs prepared and laid out in lines, each line placed in the box
+    RunsOp evalParagraph(RunsPass& p, const json& texts);
+    void prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& prepared);
+    void paragraphLines(RunsPass& p, const typeset::Prepared& prepared);
+    void paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const typeset::Line& l, float x, float base, uint32_t unit);
 };
 
 }

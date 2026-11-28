@@ -427,6 +427,111 @@ TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]")
     CHECK(bench::median(measured) < 1000);   // (the paragraph typed into, some 600 glyphs - not the chapter's 50000)
 }
 
+namespace {
+// (a proportional face's advances, roughly, at 17 units: letters 6 to 11, a space 4.5 - every unit counted)
+struct Proportional {
+    size_t measured = 0;
+    typeset::Measure measure()
+    {
+        return [this](uint32_t, wchar_t ch) {
+            ++measured;
+            const float a = ch == L' ' ? 4.5f : 6 + (float)((unsigned)ch * 7 % 6);
+            return typeset::Ink{ 0, a, a };
+        };
+    }
+};
+// (the median time of n calls of f, ms)
+template <class F> double medianMs(int n, F&& f)
+{
+    std::vector<double> ms;
+    for (int i = 0; i < n; ++i) {
+        const auto t0 = bench::Clock::now();
+        f();
+        ms.push_back(bench::ms(t0, bench::Clock::now()));
+    }
+    return bench::median(ms);
+}
+}
+
+// The chapter as a reader lays it out (TextLayout.h): prepared once - every unit measured once -, then laid out at three
+// widths, greedily and optimally (Knuth-Plass), justified; a resize only lays out, measuring nothing. And one paragraph
+// of 10 000 words, optimal: the active-node search stays near linear
+TEST_CASE("perf: a 50 KB chapter prepared, and laid out as paragraphs at several widths", "[perf][paragraph]")
+{
+    const std::string chapter = chapterText();
+    Proportional m;
+    typeset::Prepared p;
+    timing("paragraph.prepare", medianMs(1, [&] { p.prepare({ { chapter, { 1 } } }, m.measure()); }));
+    counter("paragraph.prepare.unitsMeasured", (double)m.measured);
+    typeset::Options greedy, optimal;
+    greedy.justify = optimal.justify = true;
+    optimal.breaking = typeset::Breaking::Optimal;
+    const size_t measured = m.measured;
+    for (const float width : { 320.f, 480.f, 720.f }) {
+        const std::string at = std::to_string((int)width);
+        timing("paragraph.layout.greedy." + at, medianMs(9, [&] { p.layout(width + .25f, greedy), p.layout(width, greedy); }) / 2);   // (another width each time: laid out anew)
+        timing("paragraph.layout.optimal." + at, medianMs(9, [&] { p.layout(width + .25f, optimal), p.layout(width, optimal); }) / 2);
+        counter("paragraph.lines.optimal." + at, (double)p.lines().size());
+    }
+    CHECK(m.measured == measured);   // (a resize: arithmetic over the cached widths)
+    p.prepare({ { chapter, { 1 } } }, m.measure());
+    CHECK(m.measured == measured);   // (prepared again, unchanged: nothing measured)
+    std::string words;
+    for (int w = 0; w < 10000; ++w) words += std::string(w ? " " : "") + (w % 3 ? "harbour" : w % 2 ? "a" : "morning");
+    typeset::Prepared one;
+    one.prepare({ { words, { 2 } } }, m.measure());
+    timing("paragraph.tenThousandWords.optimal", medianMs(5, [&] { one.layout(480.25f, optimal), one.layout(480, optimal); }) / 2);
+    counter("paragraph.tenThousandWords.lines", (double)one.lines().size());
+    std::string many;   // (10 000 short paragraphs restyled: every one measured again, each found - or not - at once)
+    for (int k = 0; k < 10000; ++k) many += (k ? "\n" : "") + std::string("paragraph ") + std::to_string(k);
+    typeset::Prepared restyled;
+    restyled.prepare({ { many, { 3 } } }, m.measure());
+    timing("paragraph.restyle.tenThousandParagraphs", medianMs(1, [&] { restyled.prepare({ { many, { 4 } } }, m.measure()); }));
+}
+
+// A box far wider than any page, one-letter words: thousands of words a line, so thousands of starts would be active at
+// once - TotalFit keeps at most 1024 (layers.md), so the cost stays linear in the words
+TEST_CASE("perf: one-letter words in a box 100 000 wide, optimal", "[perf][paragraph]")
+{
+    Proportional m;
+    typeset::Options optimal;
+    optimal.breaking = typeset::Breaking::Optimal;
+    for (const int words : { 10000, 20000, 40000 }) {
+        std::string t;
+        for (int w = 0; w < words; ++w) t += w ? " a" : "a";
+        typeset::Prepared p;
+        p.prepare({ { t, { 5 } } }, m.measure());
+        const double ms = medianMs(1, [&] { p.layout(1e5f, optimal); });
+        timing("paragraph.wideBox." + std::to_string(words / 1000) + "kWords", ms);
+        counter("paragraph.wideBox." + std::to_string(words / 1000) + "kWords.lines", (double)p.lines().size());
+    }
+}
+
+// The chapter as a text layer the core breaks optimally and justifies: its first frame measures every unit once, a frame
+// after it none
+TEST_CASE("perf: a 50 KB chapter drawn as a justified paragraph", "[perf][paragraph]")
+{
+    struct Counting final : TextMeasure {
+        size_t inks = 0;
+        void style(const json*) override {}
+        void family(const std::string&) override {}
+        Line line(float s, bool) override { return { s * .8f, s * 1.2f, s * .7f, s * .3f }; }
+        Ink ink(std::wstring_view g, float s, bool) override { return ++inks, Ink{ 0, s * (g[0] == L' ' ? .25f : .5f), s * (g[0] == L' ' ? .25f : .5f) }; }
+    } m;
+    const json layer = { { "text", "s.text" }, { "box", { 20, 0, 720, 30000 } }, { "size", 17 }, { "align", "justify" }, { "breaking", "optimal" } };
+    const json widget = { { "size", { 760, 30000 } }, { "state", { { "text", chapterText() } } }, { "layers", json::array({ layer }) } };
+    Page p(json{ { "components", { { "chapter", { { "widget", widget } } } } } }, "chapter");
+    p.core->measure = &m;
+    timing("paragraph.frame.first", p.frame().msFrame);
+    counter("paragraph.frame.first.unitsMeasured", (double)m.inks);
+    const size_t inks = m.inks;
+    p.warm(3);
+    std::vector<double> ms;
+    for (int i = 0; i < 9; ++i) ms.push_back(p.frame().msFrame);
+    timing("paragraph.frame.again", bench::median(ms));
+    CHECK(m.inks == inks);   // (its text unchanged: nothing measured again)
+}
+
 TEST_CASE("static root views do not recopy large defaults when unrelated state moves", "[perf][root-bindings]")
 {
     const auto measure = [](size_t size, bool mixed = false) {

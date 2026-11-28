@@ -44,8 +44,16 @@ struct TextOp {
     enum class Align { Left, Center, Right } align = Align::Left;
     enum class VAlign { Top, Middle, Bottom } valign = VAlign::Middle;
 };
-// Styled spans on one baseline, each glyph already placed (TextMeasure), and what an edit shows under them.
+// Styled spans on one baseline - or a paragraph's or a multi-line input's lines -, each glyph already placed
+// (TextMeasure), and what an edit shows under them.
 struct RunsOp {
+    // (a paragraph's line, for a renderer of the JSON draw list: its UTF-16 units [start, end) in its spans' texts, where
+    // its first is placed and its baseline, each space's added advance, whether a hyphen ends it - draw-list.md's lines)
+    struct Line {
+        uint32_t start = 0, end = 0;
+        float x = 0, baseline = 0, delta = 0;
+        bool hyphen = false;
+    };
     struct Glyph {
         wchar_t ch;
         Rect at;
@@ -63,6 +71,8 @@ struct RunsOp {
     std::vector<nlohmann::json> styles;
     std::vector<Fill> fills;
     std::vector<Glyph> glyphs;
+    std::vector<Line> lines;   // (a paragraph's, and its spans' texts as evaluated; none for any other)
+    std::vector<std::string> texts;
     float zoom = 1, opacity = 1;   // (its layer's opacity: the whole of it, fills and glyphs, drawn so)
     bool clip = false;
     Rect clipBox;

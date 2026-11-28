@@ -126,6 +126,21 @@ TEST_CASE("multiline: Return types a newline, Ctrl+Return commits; a pasted newl
     CHECK(s.text() == "aL1L2");
 }
 
+TEST_CASE("multiline: a soft hyphen is drawn as a hyphen-minus where its line breaks, and nowhere else", "[core][multiline]")
+{
+    Area a(area("aaaaaa\xC2\xAD"
+                "bbbbbb ccc\xC2\xAD"
+                "dd"));   // ("aaaaaa-" / "bbbbbb " - "ccc-" would not fit - / "cccdd")
+    std::vector<float> hyphens;
+    size_t soft = 0;
+    for (const auto& g : a.runs().glyphs) {
+        if (g.ch == L'-') hyphens.push_back(g.at.x);
+        if (g.ch == 0xAD) ++soft;
+    }
+    CHECK(hyphens == std::vector<float>{ 60 });   // (after the six a's)
+    CHECK(soft == 0);
+}
+
 TEST_CASE("multiline: the text wraps at the box's width - edited or not - each line on its own baseline", "[core][multiline]")
 {
     Area a(area("aaaa bbbb cccc\ndd"));

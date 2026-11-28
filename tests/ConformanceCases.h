@@ -8,6 +8,7 @@
 #include "Motion.h"
 #include "TokenResolve.h"
 #include "Values.h"
+#include "TextLayout.h"
 #include "WidgetScript.h"
 #include <cmath>
 #include <map>
@@ -416,6 +417,53 @@ inline std::string runDrawList(const json& c)
     return matches(c["expect"], got, drawListWithin) ? std::string() : "gave " + got.dump();
 }
 
+// a paragraph's options as a case gives them: its breaking and alignment, and any of the breaking's parameters
+inline ooidget::typeset::Options paragraphOptions(const json& o)
+{
+    ooidget::typeset::Options opts;
+    opts.breaking = o.value("breaking", std::string()) == "optimal" ? ooidget::typeset::Breaking::Optimal : ooidget::typeset::Breaking::Greedy;
+    opts.justify = o.value("align", std::string()) == "justify";
+    const std::pair<const char*, double*> parameters[] = { { "stretch", &opts.stretch },
+                                                           { "shrink", &opts.shrink },
+                                                           { "tolerance", &opts.tolerance },
+                                                           { "finalTolerance", &opts.finalTolerance },
+                                                           { "linePenalty", &opts.linePenalty },
+                                                           { "hyphenPenalty", &opts.hyphenPenalty },
+                                                           { "doubleHyphenDemerits", &opts.doubleHyphenDemerits },
+                                                           { "fitnessDemerits", &opts.fitnessDemerits } };
+    for (const auto& [key, to] : parameters) *to = o.value(key, *to);
+    return opts;
+}
+
+// a paragraph whose runs give their own advances (a character's, "*" any other's; one past the Basic Multilingual Plane
+// each of its two units'), laid out at the case's width: its lines, numbers within the draw list's 1e-4
+inline std::string runParagraph(const json& c)
+{
+    struct Table {
+        std::map<wchar_t, float> by;
+        float other = 0;
+    };
+    std::vector<Table> tables;
+    std::vector<ooidget::typeset::Run> runs;
+    for (const auto& r : c["runs"]) {
+        Table& t = tables.emplace_back();
+        for (const auto& [ch, advance] : r["advances"].items())
+            for (const wchar_t unit : ooidget::render::wide(ch)) t.by[unit] = advance.get<float>();
+        t.other = r["advances"].value("*", 0.f);
+        runs.push_back({ r["text"].get_ref<const std::string&>(), { runs.size() } });
+    }
+    ooidget::typeset::Prepared p;
+    p.prepare(runs, [&](uint32_t run, wchar_t unit) {
+        const auto it = tables[run].by.find(unit);
+        const float a = it == tables[run].by.end() ? tables[run].other : it->second;
+        return ooidget::typeset::Ink{ 0, a, a };
+    });
+    json got = json::array();
+    for (const auto& l : p.layout(c["width"].get<float>(), paragraphOptions(c.value("options", json::object()))))
+        got.push_back({ { "start", l.start }, { "end", l.end }, { "width", l.width }, { "delta", l.delta }, { "hyphen", l.ending == ooidget::typeset::End::Hyphen } });
+    return matches(c["expect"], got, drawListWithin) ? std::string() : "gave " + got.dump();
+}
+
 // one case: its error, "" passed; a kind the runtime has not is the caller's to leave out
 inline std::string runCase(const json& c)
 {
@@ -433,6 +481,7 @@ inline std::string runCase(const json& c)
                kind == "drawlist"   ? runDrawList(c) :
                kind == "value"      ? runValue(c) :
                kind == "extensions" ? runExtensions(c) :
+               kind == "paragraph"  ? runParagraph(c) :
                                       "unknown kind " + kind;
     } catch (const std::exception& ex) {
         return std::string("threw ") + ex.what();

@@ -1,5 +1,5 @@
 // EditWrap.h's lines on their own: breaking - at spaces and tabs, inside a word, never inside a surrogate pair -, caret
-// stops, and the paragraphs an update keeps.
+// stops, and the paragraphs an update keeps (counted in the units it measures).
 #include <catch2/catch_test_macros.hpp>
 #include "EditWrap.h"
 #include <string>
@@ -8,30 +8,21 @@
 using namespace ooidget::wrap;
 
 namespace {
-// (each UTF-8 character one unit 10 across - one above U+FFFF two, a surrogate pair, its second with the first's byte)
+// (each UTF-16 unit 10 across - a character above U+FFFF two, a surrogate pair -, each measured counted)
 struct Units {
     size_t measured = 0;
-    void operator()(Para& p)
+    ooidget::typeset::Measure measure()
     {
-        ++measured;
-        const std::string& s = p.src;
-        for (size_t i = 0; i < s.size();) {
-            const auto lead = (unsigned char)s[i];
-            const size_t n = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
-            for (size_t u = 0; u < (n == 4 ? 2u : 1u); ++u) {
-                const wchar_t ch = n == 4 ? (wchar_t)(u ? 0xDC00 : 0xD800) : (wchar_t)lead;
-                p.glyphs.push_back({ ch, (float)p.glyphs.size() * 10, 10 });
-                p.bytes.push_back((uint32_t)i);
-            }
-            i += n;
-        }
-        p.bytes.push_back((uint32_t)s.size());
+        return [this](uint32_t, wchar_t) {
+            ++measured;
+            return ooidget::typeset::Ink{ 0, 10, 10 };
+        };
     }
 };
 Layout laidOut(const std::string& text, float width, Units& units)
 {
     Layout l;
-    l.update(text, width, 1, [&](Para& p) { units(p); });
+    l.update(text, width, { 1 }, units.measure());
     return l;
 }
 std::vector<uint32_t> starts(const Layout& l)
@@ -82,19 +73,36 @@ TEST_CASE("wrap: an update measures only the paragraphs it has not seen - a dele
     Layout l;
     const auto update = [&](const std::string& t) {
         const size_t before = u.measured;
-        l.update(t, 200, 1, [&](Para& p) { u(p); });
+        l.update(t, 200, { 1 }, u.measure());
         return u.measured - before;
     };
-    CHECK(update("p1\np2\np3\np4") == 4);
+    CHECK(update("p1\np2\np3\np4") == 8);   // (each paragraph's two units)
     CHECK(update("p1\np3\np4") == 0);   // (p2 deleted)
     CHECK(starts(l) == std::vector<uint32_t>{ 0, 3, 6 });
     CHECK(update("p1\nx\ny\np3\np4") == 2);   // (two paragraphs pasted between)
-    CHECK(update("p1\npx\nyx\ny3\np4") == 3);   // (a paste inside one: the paragraphs it made)
+    CHECK(update("p1\npx\nyx\ny3\np4") == 6);   // (a paste inside one: the paragraphs it made)
     CHECK(update("p4\np1") == 0);   // (reordered: each found among the old)
     CHECK(starts(l) == std::vector<uint32_t>{ 0, 3 });
     CHECK(update("p4\np1") == 0);
-    l.update("p4\np1", 200, 2, [&](Para& p) { u(p); });   // (another style: all measured again)
-    CHECK(u.measured == 4 + 2 + 3 + 2);
+    l.update("p4\np1", 200, { 2 }, u.measure());   // (another style: all measured again)
+    CHECK(u.measured == 8 + 2 + 6 + 4);
+}
+
+TEST_CASE("wrap: a line broken at a soft hyphen - its last caret stop after the hyphen drawn there", "[wrap]")
+{
+    Units u;
+    const Layout l = laidOut("ab\xC2\xAD"
+                             "cd",
+                             35, u);   // ("ab-" 30 / "cd")
+    REQUIRE(l.lines().size() == 2);
+    const Line& first = l.lines().front();
+    CHECK(first.hyphen == 10);
+    CHECK(l.xOf(first, 4) == 30);   // (after the '-', drawn at 20)
+    CHECK(l.extent(first) == 30);
+    const Caret end = l.nearest(first, 29);
+    CHECK(end.byte == 4);
+    CHECK(end.upstream);
+    CHECK(l.nearest(first, 21).byte == 2);   // (before the soft hyphen: before the '-')
 }
 
 TEST_CASE("wrap: a line broken inside a word - its end and the next line's start are one byte, told apart by affinity", "[wrap]")

@@ -1,0 +1,157 @@
+#pragma once
+// Paragraph layout (layers.md's "Paragraph layout"), in two steps after Pretext's: prepare - a text's runs split into
+// paragraphs at its line feeds, each UTF-16 unit measured once in its own run's style and placed, the break
+// opportunities found - and layout, arithmetic over those widths alone: greedy (first fit, as editing keeps it) or
+// optimal (Knuth and Plass's total fit, the active-node search), justified or not. A resize only lays out again; an edit
+// measures again only the paragraphs it changed. The lines are a function of the measured widths, so two runtimes that
+// measure alike break alike. Geometry only, in the units measured in: the measure and the drawing are the caller's
+// (Core.cpp's paragraphs and multi-line inputs, EditWrap.h's editing).
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ooidget::typeset {
+
+struct Ink { float left = 0, right = 0, advance = 0; };
+
+inline constexpr wchar_t softHyphen = 0xAD;   // (U+00AD: a break opportunity, shown as a hyphen-minus only when broken at)
+
+// A run's style as its units are placed: key - everything that places its units, hashed by the caller: its face, size,
+// weight and italic, and its spacing, gap and optical too (a prepare keeps a paragraph by its runs' keys: another key is
+// measured and placed again) -, and its letterSpacing - or, kern "optical", the gap between two inks
+struct Style {
+    uint64_t key = 0;
+    float spacing = 0, gap = 0;
+    bool optical = false;
+};
+
+// A run: its text (UTF-8; a byte that is not well formed taken as Latin-1) in its style
+struct Run {
+    std::string_view text;
+    Style style;
+};
+
+// (one UTF-16 unit's ink in the style of the run at that index of prepare's runs)
+using Measure = std::function<Ink(uint32_t run, wchar_t unit)>;
+
+// a unit as placed: its origin from its paragraph's start, its advance (a soft hyphen's 0), its run
+struct Glyph {
+    wchar_t ch = 0;
+    uint32_t run = 0;
+    float x = 0, advance = 0;
+};
+
+// (a count of spaces and tabs, and their advances: before a unit, from its paragraph's start)
+struct Spaces {
+    uint32_t count = 0;
+    float width = 0;
+};
+
+// A break opportunity: where the line that breaks there ends (past its last unit drawn) and the next begins, and the
+// spaces before each. A space's: before a run of spaces and tabs, the next after it; a soft hyphen's: after it, with the
+// hyphen's advance; the paragraph's end: before its trailing spaces. (A hyphenator, later, adds Hyphen breaks inside words
+// with no unit of their own: end and next the same unit.)
+enum class Kind : uint8_t { Space, Hyphen, End };
+struct Break {
+    uint32_t end = 0, next = 0;
+    Kind kind = Kind::End;
+    float hyphen = 0;
+    Spaces atEnd, atNext;
+};
+
+// A paragraph as prepared: its text (its runs' pieces, each piece's end byte, run and style key: what an unchanged one is
+// matched by), its units as placed, each unit's byte in its text (and the text's size after them), its breaks in order -
+// the last its end
+struct Paragraph {
+    struct Piece {
+        uint32_t end = 0, run = 0;
+        uint64_t key = 0;
+        bool operator==(const Piece&) const = default;
+    };
+    std::string text;
+    std::vector<Piece> pieces;
+    std::vector<Glyph> glyphs;
+    std::vector<uint32_t> bytes;   // (a surrogate pair's second unit has its first's byte: not a caret stop)
+    std::vector<Break> breaks;
+    float origin(uint32_t k) const { return k < glyphs.size() ? glyphs[k].x : right((uint32_t)glyphs.size()); }
+    float right(uint32_t k) const { return k == 0 ? 0 : glyphs[k - 1].x + glyphs[k - 1].advance; }   // (the end of the advance before unit k)
+    bool stop(uint32_t k) const { return k == 0 || k >= bytes.size() || bytes[k] != bytes[k - 1]; }
+};
+
+enum class Breaking : uint8_t { Greedy, Optimal };
+
+// How a paragraph is broken and set: layers.md's parameters, TeX's defaults
+struct Options {
+    Breaking breaking = Breaking::Greedy;
+    bool justify = false;
+    double stretch = .5, shrink = 1. / 3;   // (a space's glue: fractions of its advance)
+    double tolerance = 200;   // (a feasible line's greatest badness, 100 |r|^3)
+    double finalTolerance = 10000;   // (the final pass's, when the first finds no breaking: TeX's infinitely bad)
+    double linePenalty = 10, hyphenPenalty = 50, doubleHyphenDemerits = 10000, fitnessDemerits = 10000;
+    bool operator==(const Options&) const = default;
+};
+
+// How a line ends: at its paragraph's end, at spaces (they hang past it), at a soft hyphen (a hyphen shown), or inside a
+// word too wide for the line
+enum class End : uint8_t { Paragraph, Space, Hyphen, Word };
+
+// A line: its paragraph; in UTF-16 units, its first, the end of its last drawn and the next line's first; its natural
+// width (a hyphen included), what each of its spaces grows by (justified or shrunk: layers.md's delta), its spaces, how
+// it ends. Units count from the whole text's start - or, from breakParagraph, its paragraph's
+struct Line {
+    uint32_t para = 0, start = 0, end = 0, next = 0;
+    float width = 0, delta = 0;
+    uint32_t spaces = 0;
+    float glue = 0;   // (its spaces' advances)
+    End ending = End::Paragraph;
+};
+
+// the lines of a paragraph at width, set as options say; its units counted from its own start
+std::vector<Line> breakParagraph(const Paragraph& p, float width, const Options& options);
+
+class Prepared {
+public:
+    // the runs' text in paragraphs, each unit measured with measure. The paragraphs the last prepare had - the same text in
+    // the same runs and styles - kept as they were, matched from both ends and then among the rest: an edit measures
+    // only the paragraphs it changed
+    void prepare(const std::vector<Run>& runs, const Measure& measure);
+    // its lines at width, set as options say: laid out again only for the paragraphs prepared anew, or all at another
+    // width or options. Arithmetic only: nothing is measured
+    const std::vector<Line>& layout(float width, const Options& options);
+    const std::vector<Line>& lines() const { return lines_; }
+    size_t size() const { return paras_.size(); }
+    const Paragraph& paragraph(size_t i) const { return *paras_[i].p; }
+    uint32_t unitOf(size_t i) const { return paras_[i].unit; }   // (its first unit in the text)
+    uint32_t byteOf(size_t i) const { return paras_[i].byte; }   // (and its first byte)
+
+private:
+    struct Entry {
+        std::unique_ptr<Paragraph> p;
+        std::vector<Line> lines;   // (its own, as last laid out; none: prepared anew)
+        bool laid = false;
+        uint32_t unit = 0, byte = 0;
+    };
+    // (a paragraph's piece of a run, as the runs give it: matched against the kept paragraphs before anything is copied)
+    struct Span {
+        std::string_view text;
+        uint32_t run = 0;
+        uint64_t key = 0;
+    };
+    void split(const std::vector<Run>& runs);
+    bool same(const Paragraph& kept, size_t para) const;
+    uint64_t keyOf(size_t para) const;
+    Entry* keptAs(std::vector<Entry>& old, const std::vector<size_t>& candidates, size_t para) const;
+    std::unique_ptr<Paragraph> copied(size_t para) const;
+    void reuse(std::vector<Entry>& old, const std::vector<Run>& runs, const Measure& measure);
+    std::vector<Span> spans_;   // (the runs' paragraphs as pieces, each paragraph's from firsts_[i] to firsts_[i + 1]; kept:
+    std::vector<uint32_t> firsts_;   // their capacity reused)
+    std::vector<Entry> paras_;
+    std::vector<Line> lines_;
+    float width_ = -1;
+    Options options_;
+};
+
+}
