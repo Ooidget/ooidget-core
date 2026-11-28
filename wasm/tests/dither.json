@@ -1,0 +1,16 @@
+{
+ "about": "A panel (effects.md, Dither): #ff2a6d from alpha 0 to 1 over 200 units on #121216, the panel's colour the layer's own first fill. Drawn by the window (tests/Parity_test.cpp) and the page (wasm/tests/dither.test.mjs); the gradient's region is box [20, 8, 200, 24].",
+ "region": [20, 8, 200, 24],
+ "under": "#121216",
+ "over": "#ff2a6d",
+ "component": {
+  "size": [240, 40],
+  "layers": [
+   { "shape": "rect", "box": [0, 0, 240, 40], "effects": [{ "type": "fill", "color": "#121216" }] },
+   { "shape": "rect", "box": [20, 8, 200, 24], "effects": [
+     { "type": "fill", "color": "#121216" },
+     { "type": "fill", "linear": { "angle": 90, "dither": true, "stops": [[0, "#ff2a6d", 0], [1, "#ff2a6d", 1]] } }
+   ] }
+  ]
+ }
+}

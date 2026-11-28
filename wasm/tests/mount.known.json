@@ -1,0 +1,7 @@
+{
+  "editor": {
+    "tonal_button press": "the runtime the editor serves has no colorExpr (nameExpr): the label stays its ink where the spec has inkDown; @ooidget/web and wasm agree",
+    "winui_slider hover": "the runtime the editor serves reads motion/to/ease, not the spec's motions/follow/easing: the thumb's ds (its scale) is never eased or set; @ooidget/web and wasm agree",
+    "winui_slider press": "as winui_slider hover"
+  }
+}

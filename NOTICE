@@ -1,0 +1,7 @@
+Ooidget core (ooidget-core)
+Copyright 2026 The OoidOS Contributors
+
+Licensed under the Apache License, Version 2.0 (LICENSE); its plugin interface (plugin/ooidget_plugin.h,
+ooidget_plugin.hpp, ooidget_plugin_wasm.c) under the MIT licence. It builds QuickJS (quickjs-ng: MIT) in, fetched by
+CMake, and patches excerpts of it (quickjs-atom-patch.json: MIT). REUSE.toml says which file is under which licence,
+LICENSES/ holds their texts.

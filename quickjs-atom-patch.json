@@ -1,0 +1,5 @@
+{
+  "sourceSha256": "6762b46550b936973582c9bc8bdf7b42367242ae3840c19efdbb1dc2382bc07b",
+  "old": "JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)\n{\n    JSValue val;\n\n    if (len == 0 || !is_digit(*str)) {\n        // TODO(chqrlie): this does not work if `str` has UTF-8 encoded contents\n        // bug example: `({ \"\\u00c3\\u00a9\": 1 }).\\u00e9` evaluates to `1`.\n",
+  "replacement": "JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)\n{\n    JSValue val;\n    bool ascii = true;\n    for (size_t i = 0; i < len; i++) {\n        if ((unsigned char)str[i] >= 0x80) {\n            ascii = false;\n            break;\n        }\n    }\n\n    if (ascii && (len == 0 || !is_digit(*str))) {\n        // __JS_FindAtom expects raw 8-bit characters, not UTF-8 bytes.\n"
+}

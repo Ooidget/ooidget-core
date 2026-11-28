@@ -1,0 +1,16 @@
+{
+ "spec": "0.1",
+ "about": "A toggle button: every example in this folder loads it, clicks it, and prints what changed.",
+ "widget": {
+  "size": [96, 32],
+  "role": "switch",
+  "label": "s.label",
+  "state": { "label": "Toggle", "on": false },
+  "layers": [
+   { "shape": "rect", "radius": 6, "effects": [{ "type": "fill", "color": "#2a2f36" }] },
+   { "shape": "rect", "radius": 6, "when": "s.on", "effects": [{ "type": "fill", "color": "#2fb36b" }] },
+   { "text": "s.label", "size": 13, "color": "#e9eef3", "align": "center" }
+  ],
+  "behaviour": "({ click(s) { return { on: !s.on } } })"
+ }
+}

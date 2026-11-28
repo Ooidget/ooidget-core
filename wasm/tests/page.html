@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Core on wasm, against the web runtime</title>
+<style>
+  html, body { margin: 0; background: #151418; }
+  #stage { position: absolute; left: 0; top: 0; overflow: hidden; }
+  #stage svg { display: block; }
+</style>
+</head>
+<body>
+<!-- window.show({ runtime: 'wasm' | 'web', bundle, name, w, h, state, fit, page }): one widget drawn by one runtime -->
+<div id="stage"></div>
+<script type="module">
+  import { createCore, browserMeasure } from '/core-wasm/core.mjs'
+  import { mount, mountWidgetOn } from '/core-wasm/render-svg.mjs'
+  const q = new URLSearchParams(location.search)
+  const tBefore = performance.now()
+  window.core = await createCore({ moduleUrl: `/build/${q.get('variant') || 'os-lto'}/ooidget-core.js` })
+  window.coreStartup = performance.now() - tBefore
+  const tWeb = performance.now()
+  const web = await import('/web-runtime/src/ooidget.js')
+  window.webStartup = performance.now() - tWeb
+  window.web = web
+  window.editorRuntime = null
+  const legacyEditor = async () => editorRuntime || (window.editorRuntime = await import('/editor-runtime/ooidget-ui-widgets.js'))
+  const faces = JSON.parse(q.get('fonts') || '[]')
+  faces.unshift({ family: 'Inter', src: '/core-wasm-kit/fonts/InterVariable.ttf', weight: '100 900' })
+  for (const f of faces) { const face = new FontFace(f.family, `url(${f.src})`, f.weight ? { weight: f.weight } : {}); document.fonts.add(face); await face.load() }
+  core.ports.clear()
+  let current = null
+  const rafs = n => new Promise(r => { const step = () => n-- > 0 ? requestAnimationFrame(step) : r(); step() })
+  window.show = async ({ runtime, bundle, name, w, h, state = {}, fit = false, page = '#151418', assetBase = '' }) => {
+    const el = document.getElementById('stage'); current?.destroy?.(); el.innerHTML = ''
+    el.style.background = page; el.style.width = w + 'px'; el.style.height = h + 'px'
+    if (runtime === 'wasm') {
+      current = mount(el, core, { ...bundle, root: name }, { fit, size: [w, h], assetBase })
+      if (Object.keys(state).length) current.core.patch(state)
+      current.draw()
+    } else if (runtime === 'editor') {   // (the editor page's runtime: read only, to judge a difference between the other two)
+      current = (await legacyEditor()).mountWidget(el, { components: bundle.components, styles: bundle.styles || {} }, name, { scale: 1, state, fit, assetBase })
+    } else {
+      current = web.mountWidget(el, { components: bundle.components, styles: bundle.styles || {}, tokens: bundle.tokens, fonts: bundle.fonts }, name, { scale: 1, state, fit, assetBase })
+    }
+    await document.fonts.ready; await rafs(3)
+    if (fit) { await new Promise(r => setTimeout(r, 1000)); await rafs(2) }   // (a fitted root: the web runtime's resize glides, and its fonts redraw)
+    return true
+  }
+  // (a widget by the one call both runtimes have, what it told the host in window.told; the page's stage)
+  window.place = async ({ runtime, bundle, name, w, h, options = {}, menuAnswer }) => {
+    const el = document.getElementById('stage'); current?.destroy?.(); el.innerHTML = ''; el.style.width = w + 'px'; el.style.height = h + 'px'; window.told = []
+    const mountWidget = runtime === 'wasm' ? mountWidgetOn(core) : runtime === 'editor' ? (await legacyEditor()).mountWidget : web.mountWidget
+    current = mountWidget(el, bundle, name, { ...options, onCommand: c => told.push(['command', c.method, c.params, c.from]), onChange: s => told.push(['change', Object.fromEntries(Object.entries(s).filter(([k]) => k !== '#children'))]),
+      ...(menuAnswer !== undefined ? { onMenu: (items, at, from) => { told.push(['menu', items, at, from]); return menuAnswer } } : {}) })
+    return true
+  }
+  window.current = () => current
+  window.mount = mount
+  window.rafs = rafs
+  window.ready = true
+</script>
+</body>
+</html>

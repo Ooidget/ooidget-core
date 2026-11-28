@@ -1,0 +1,37 @@
+{
+ "about": "the page over long interactions (wasm/tests/pagestress.test.mjs), headless Chrome",
+ "tolerance": 0.02,
+ "slack": 0.001,
+ "timingFactor": 3,
+ "timingFail": 10,
+ "counters": {
+  "site.knob.rotate.defsGrowth": 0,
+  "site.knob.rotate.elements": 147,
+  "site.knob.rotate.elementsGrowth": 0,
+  "site.knob.rotate.heapGrowthMB": 0,
+  "site.knob.rotate.listenersGrowth": 0,
+  "site.knob.rotate.nodesGrowth": 0,
+  "wasm.acid.elements": 311,
+  "wasm.acid.hover.defsGrowth": 0,
+  "wasm.acid.hover.elementsGrowth": 0,
+  "wasm.acid.hover.heapGrowthMB": 0,
+  "wasm.acid.hover.listenersGrowth": 0,
+  "wasm.acid.hover.nodesGrowth": 0,
+  "wasm.knob.rotate.defsGrowth": 0,
+  "wasm.knob.rotate.elements": 147,
+  "wasm.knob.rotate.elementsGrowth": 0,
+  "wasm.knob.rotate.heapGrowthMB": 0,
+  "wasm.knob.rotate.listenersGrowth": 0,
+  "wasm.knob.rotate.nodesGrowth": 0
+ },
+ "timings": {
+  "site.knob.rotate.heapGrowthKB": 59.559,
+  "site.knob.rotate.moveEarly": 33.353,
+  "site.knob.rotate.moveLate": 33.293,
+  "wasm.acid.hover.heapGrowthKB": 8.496,
+  "wasm.knob.rotate.heapGrowthKB": 55.324,
+  "wasm.knob.rotate.moveEarly": 33.257,
+  "wasm.knob.rotate.moveLate": 33.302
+ },
+ "known": []
+}

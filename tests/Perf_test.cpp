@@ -1,0 +1,424 @@
+// The core's perf suite: whole pages driven frame by frame - laid out, evaluated into the draw list and written as the web's
+// SVG changes (SvgWrite.h's diff, what the page applies) - with the work each frame does counted: subtrees built and kept,
+// bodies planned, nodes evaluated, views, script calls and bytes, draw-list nodes and ops, SVG elements made, removed and
+// records sent, allocations and bytes (CountingAlloc.h). Counters are deterministic: tools/perfgate.mjs holds them to
+// tests/perf.baseline.json (worse fails, better is to be recorded). Wall times are recorded beside them, judged loosely.
+// Stress cases hold long runs flat: no per-frame growth in work, held memory or the page's elements, and nothing held after
+// teardown.
+//   ooidget_core_perf.exe [tag]            OOIDGET_PERF_OUT=<results.json>  OOIDGET_PROFILE=1 (each phase's time too)
+//   node tools/perfgate.mjs run|check|record|diff   (docs/perf.md)
+#include "BenchPage.h"
+#include "Bundle.h"
+#include "CountingAlloc.h"
+#include "Core.h"
+#include "Layout.h"
+#include "SvgWrite.h"
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/reporters/catch_reporter_event_listener.hpp>
+#include <catch2/reporters/catch_reporter_registrars.hpp>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+using json = nlohmann::json;
+using namespace ooidget;
+namespace fs = std::filesystem;
+
+namespace {
+
+const fs::path kData = fs::path(OOIDGET_CORE_SOURCE) / "tests" / "perf";
+const bool kProfile = bench::env("OOIDGET_PROFILE") != nullptr;
+
+json readJson(const fs::path& p)
+{
+    std::ifstream f(p, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(f)), {});
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
+    return json::parse(text);
+}
+
+// what the run records, by bench: counters (exact, held by the ratchet), timings (ms, judged loosely), each phase's times (profile)
+json& results()
+{
+    static json r = { { "counters", json::object() }, { "timings", json::object() }, { "profile", json::object() } };
+    return r;
+}
+double rounded(double v) { return std::round(v * 1000) / 1000; }
+void counter(const std::string& name, double v) { results()["counters"][name] = rounded(v); }
+void timing(const std::string& name, double ms) { results()["timings"][name] = rounded(ms); }
+
+struct ResultsWriter : Catch::EventListenerBase {
+    using EventListenerBase::EventListenerBase;
+    void testRunEnded(const Catch::TestRunStats&) override
+    {
+        const char* out = bench::env("OOIDGET_PERF_OUT");
+        if (!out) return;
+        json r = results();
+        r["suite"] = "core";
+        if (!kProfile) r.erase("profile");
+        std::ofstream(out, std::ios::binary) << r.dump(1) << "\n";
+    }
+};
+
+// the core with its phases' times readable (they are the diagnostics a profile shows)
+struct ProbeCore : Core {
+    json phases() const { return { { "build", parts_.build }, { "view", parts_.view }, { "shape", parts_.shape }, { "text", parts_.text }, { "svg", parts_.svg }, { "use", parts_.use } }; }
+};
+
+// a frame's work: every counter it moved, the draw list's size, what it wrote, what it allocated, how long each part took
+struct Sample {
+    json work = json::object();
+    double drawNodes = 0, drawOps = 0, changeBytes = 0;
+    SvgDiff::Work svg;
+    counting_alloc::Counts alloc;
+    double msFrame = 0, msLayout = 0, msEvaluate = 0, msWrite = 0;
+    json phases;
+};
+
+void countList(const std::vector<DrawNode>& nodes, double& n, double& ops)
+{
+    for (const auto& d : nodes) {
+        ++n;
+        if (d.body)
+            for (const auto& s : *d.body)
+                if (s.ops) ops += (double)s.ops->size();
+        for (const auto& s : d.text)
+            if (s.ops) ops += (double)s.ops->size();
+        countList(d.kids, n, ops);
+    }
+}
+
+// A page of a bundle (Bundle.h, as the web's core reads it), drawn as the web draws it
+struct Page {
+    std::shared_ptr<Bundle> bundle;
+    json root;
+    std::unique_ptr<ProbeCore> core = std::make_unique<ProbeCore>();
+    SvgWriter writer;
+    SvgDiff diff{ "perf_" };
+    float w = 0, h = 0;
+    double now = 0;
+
+    Page(json doc, const std::string& rootName, const json& patch = json::object(), bool bindAll = false) : bundle(std::make_shared<Bundle>(std::move(doc)))
+    {
+        json comp = bundle->components.at(rootName);
+        if (bindAll) bench::bindThrough(comp["widget"], bundle->components, patch);   // (a whole page driven from its root's state, as an app drives it)
+        else
+            for (const auto& [k, v] : patch.items()) comp["widget"]["state"][k] = v;
+        root = Core::runtimeWidget(comp, rootName, bundle->moduleOf(), bundle->moduleNames());
+        const json size = root.value("size", json::array({ 1000, 700 }));
+        w = size[0].get<float>();
+        h = size[1].get<float>();
+        core->tokens = bundle->tokensFor({}, json());
+        core->styles = bundle->styles;
+        core->behaviourOf = bundle->behaviourOf();
+        core->joinContours = true;
+        if (kProfile) core->clock = [] { return bench::ms(bench::Clock::time_point(), bench::Clock::now()); };
+    }
+    Core::Resolve resolver()
+    {
+        return [b = bundle.get()](const std::string& n) { return b->widget(n); };
+    }
+    Sample frame()
+    {
+        Sample s;
+        now += 16;
+        const json w0 = core->work();
+        const SvgDiff::Work d0 = diff.work;
+        const auto a0 = counting_alloc::now();
+        const auto t0 = bench::Clock::now();
+        core->layoutAt(root, { 0, 0, w, h }, resolver(), 1, 1, now);
+        const auto t1 = bench::Clock::now();
+        const Frame f = core->evaluate();
+        const auto t2 = bench::Clock::now();
+        const Rect b = core->bounds();
+        const std::string changes = diff.update(f, b.x + b.w, b.y + b.h, writer);
+        const auto t3 = bench::Clock::now();
+        s.alloc = counting_alloc::since(a0);
+        const json w1 = core->work();
+        for (const auto& [k, v] : w1.items()) s.work[k] = v.get<double>() - w0[k].get<double>();
+        countList(f.roots, s.drawNodes, s.drawOps);
+        s.svg = { diff.work.made - d0.made, diff.work.removed - d0.removed, diff.work.records - d0.records, diff.work.live };
+        s.changeBytes = (double)changes.size();
+        s.msLayout = bench::ms(t0, t1);
+        s.msEvaluate = bench::ms(t1, t2);
+        s.msWrite = bench::ms(t2, t3);
+        s.msFrame = bench::ms(t0, t3);
+        if (kProfile) s.phases = core->phases();
+        return s;
+    }
+    void warm(int n = 5)
+    {
+        for (int i = 0; i < n; ++i) frame();
+    }
+};
+
+// the run's samples summed into its counters (per frame: the total over the frames, divided - deterministic) and its times (medians)
+struct Run {
+    std::vector<Sample> s;
+    double perFrame(const std::function<double(const Sample&)>& f) const
+    {
+        double t = 0;
+        for (const auto& x : s) t += f(x);
+        return s.empty() ? 0 : t / (double)s.size();
+    }
+    double median(const std::function<double(const Sample&)>& f) const
+    {
+        std::vector<double> v;
+        for (const auto& x : s) v.push_back(f(x));
+        return bench::median(v);
+    }
+    void record(const std::string& name) const
+    {
+        for (const auto& [k, v] : s.front().work.items()) {
+            const std::string key = k;
+            counter(name + "." + key, perFrame([&](const Sample& x) { return x.work[key].get<double>(); }));
+        }
+        counter(name + ".drawNodes", perFrame([](const Sample& x) { return x.drawNodes; }));
+        counter(name + ".drawOps", perFrame([](const Sample& x) { return x.drawOps; }));
+        counter(name + ".svgMade", perFrame([](const Sample& x) { return (double)x.svg.made; }));
+        counter(name + ".svgRemoved", perFrame([](const Sample& x) { return (double)x.svg.removed; }));
+        counter(name + ".svgRecords", perFrame([](const Sample& x) { return (double)x.svg.records; }));
+        counter(name + ".svgLive", (double)s.back().svg.live);
+        counter(name + ".changeBytes", perFrame([](const Sample& x) { return x.changeBytes; }));
+        counter(name + ".allocations", perFrame([](const Sample& x) { return (double)x.alloc.allocations; }));
+        counter(name + ".allocBytes", perFrame([](const Sample& x) { return (double)x.alloc.bytes; }));
+        timing(name + ".frame", median([](const Sample& x) { return x.msFrame; }));
+        timing(name + ".layout", median([](const Sample& x) { return x.msLayout; }));
+        timing(name + ".evaluate", median([](const Sample& x) { return x.msEvaluate; }));
+        timing(name + ".svgWrite", median([](const Sample& x) { return x.msWrite; }));
+        if (kProfile) {
+            json p = json::object();
+            for (const auto& [k, v] : s.front().phases.items()) {
+                const std::string key = k;
+                p[key] = rounded(median([&](const Sample& x) { return x.phases[key].get<double>(); }));
+            }
+            p["layout"] = rounded(median([](const Sample& x) { return x.msLayout; }));
+            p["evaluate"] = rounded(median([](const Sample& x) { return x.msEvaluate; }));
+            p["svgWrite"] = rounded(median([](const Sample& x) { return x.msWrite; }));
+            results()["profile"][name] = p;
+        }
+    }
+};
+template <typename Each> Run drive(Page& p, int frames, Each&& each)
+{
+    Run r;
+    for (int i = 0; i < frames; ++i) {
+        each(i);
+        r.s.push_back(p.frame());
+    }
+    return r;
+}
+Run still(Page& p, int frames = 120)
+{
+    return drive(p, frames, [](int) {});
+}
+
+// the pages: the website's knob and Acid test (tests/perf, tools/perf-fixtures.mjs)
+Page knob() { return Page(readJson(kData / "knob.bundle.json"), "temp_control"); }
+Page acid() { return Page(readJson(kData / "acid.bundle.json"), "acid"); }
+
+// a knob dragged up and down: one sweep each way a turn of its value, 2 px a frame
+void dragTurns(Page& p, int frames, int framesPerTurn)
+{
+    const float cx = p.w / 2, cy = p.h / 2;
+    p.core->pointerMove(cx, cy, p.now);
+    p.core->pointerDown(cx, cy, p.now);
+    for (int i = 0; i < frames; ++i) {
+        const int k = i % framesPerTurn, half = framesPerTurn / 2;
+        const float y = cy + (k < half ? -(float)k : (float)(k - framesPerTurn)) * 2;
+        p.core->pointerMove(cx, y, p.now);
+        p.frame();
+    }
+    p.core->pointerUp(cx, cy, p.now);
+}
+
+}
+
+CATCH_REGISTER_LISTENER(ResultsWriter)
+
+TEST_CASE("perf: the knob still, and its value moving", "[perf]")
+{
+    Page p = knob();
+    p.warm();
+    const Run s = still(p);
+    s.record("knob.still");
+    CHECK(s.perFrame([](const Sample& x) { return x.work["built"].get<double>(); }) == 0);   // (nothing changed: nothing built,
+    CHECK(s.perFrame([](const Sample& x) { return (double)x.svg.records; }) == 0);   // nothing written to the page)
+    drive(p, 120, [&](int i) { p.core->state["volume"] = (i % 100) / 100.0; }).record("knob.moving");
+}
+
+TEST_CASE("perf: the Acid test still", "[perf]")
+{
+    Page p = acid();
+    p.warm();
+    const Run s = still(p);
+    s.record("acid.still");
+    CHECK(s.perFrame([](const Sample& x) { return (double)x.svg.records; }) == 0);
+}
+
+// The knob rotated many turns by its drag: the work of a turn the same at the end as at the start, the page's elements and
+// the memory held no more. The website's knob grows sluggish after rotating: if anything grows a frame, this finds it
+TEST_CASE("stress: the knob rotated 40 turns - its work, its page and its memory stay flat", "[perf][stress]")
+{
+    Page p = knob();
+    p.warm();
+    const int turn = 100;
+    dragTurns(p, turn * 4, turn);   // (settled: caches filled by the first turns)
+    const auto a0 = counting_alloc::now();
+    const long long live0 = p.diff.work.live;
+    const auto turnWork = [&] {
+        const json a = p.core->work();
+        dragTurns(p, turn, turn);
+        const json b = p.core->work();
+        json d;
+        for (const auto& [k, v] : b.items()) d[k] = v.get<double>() - a[k].get<double>();
+        return d;
+    };
+    const json first = turnWork();
+    dragTurns(p, turn * 9, turn);
+    const auto mid = counting_alloc::since(a0);
+    dragTurns(p, turn * 29, turn);
+    const auto held = counting_alloc::since(a0);   // (before the last turn's counts are made: they are held while compared)
+    const json last = turnWork();
+    counter("knob.rotate.heldGrowth", (double)(held.liveBytes - mid.liveBytes));
+    counter("knob.rotate.heldBlocksGrowth", (double)(held.liveBlocks - mid.liveBlocks));
+    counter("knob.rotate.svgLiveGrowth", (double)(p.diff.work.live - live0));
+    for (const auto& [k, v] : first.items()) {   // (the script's bytes within 1%: its arguments carry the clock, a digit longer as it runs)
+        counter("knob.rotate.turn." + k, v.get<double>());
+        if (k == "jsBytes") CHECK(std::abs(last[k].get<double>() - v.get<double>()) <= v.get<double>() * .01);
+        else CHECK(last[k] == v);
+    }
+    CHECK(p.diff.work.live == live0);
+    // (nothing kept a frame: 30 turns more hold what 10 did - give or take a container's growth, a block or two once)
+    CHECK(held.liveBlocks - mid.liveBlocks <= 4);
+    CHECK(held.liveBytes - mid.liveBytes <= 16 * 1024);
+}
+
+// Pages made big on purpose: deep nesting, many parts, a huge token set - each still costs nothing, each frame's cost recorded
+TEST_CASE("stress: 64 levels deep, 400 parts, 6000 tokens", "[perf][stress]")
+{
+    const json fill = json::array({ { { "shape", "rect" }, { "effects", json::array({ { { "type", "fill" }, { "color", "#2a2e33" } } }) } } });
+    {   // deep: each level a component holding the next
+        json comps = json::object();
+        for (int i = 0; i < 64; ++i) {
+            json wdg = { { "size", { 400 - i * 4, 400 - i * 4 } }, { "state", { { "v", 0 } } }, { "layers", fill } };
+            if (i < 63) wdg["children"] = json::array({ { { "use", "n" + std::to_string(i + 1) }, { "bind", { { "v", "v" } } } } });
+            comps["n" + std::to_string(i)] = { { "widget", wdg } };
+        }
+        Page p(json{ { "components", comps } }, "n0");
+        p.warm();
+        still(p).record("deep.still");
+        drive(p, 60, [&](int i) { p.core->state["v"] = i; }).record("deep.moving");
+    }
+    {   // many: one root, 400 parts in a row
+        json kids = json::array();
+        for (int i = 0; i < 400; ++i) kids.push_back({ { "use", "cell" }, { "flex", 1 } });
+        const json comps = { { "page", { { "widget", { { "size", { 1600, 200 } }, { "layout", { { "dir", "row" } } }, { "layers", fill }, { "children", kids } } } } },
+                             { "cell", { { "widget", { { "size", { 4, 200 } }, { "layers", fill } } } } } };
+        Page p(json{ { "components", comps } }, "page");
+        p.warm();
+        const Run s = still(p);
+        s.record("many.still");
+        CHECK(s.perFrame([](const Sample& x) { return (double)x.svg.records; }) == 0);
+    }
+    {   // tokens: 5000 values, 1000 aliases of them, a component reading a few
+        json set = json::object();
+        for (int i = 0; i < 5000; ++i) {
+            char hex[8];
+            std::snprintf(hex, sizeof hex, "#%06x", (i * 2654435761u) & 0xffffff);
+            set["c" + std::to_string(i)] = { { "$type", "color" }, { "$value", hex } };
+        }
+        for (int i = 0; i < 1000; ++i) set["a" + std::to_string(i)] = { { "$type", "color" }, { "$value", "{c" + std::to_string(i * 5) + "}" } };
+        const json layers = json::array({ { { "shape", "rect" }, { "effects", json::array({ { { "type", "fill" }, { "color", "{a42}" } } }) } } });
+        const json comps = { { "swatch", { { "widget", { { "size", { 200, 200 } }, { "layers", layers } } } } } };
+        const auto t0 = bench::Clock::now();
+        Page p(json{ { "components", comps }, { "tokenFile", { { "big", set } } } }, "swatch");
+        timing("tokens.resolve", bench::ms(t0, bench::Clock::now()));
+        p.warm();
+        still(p).record("tokens.still");
+    }
+}
+
+// Built and dropped: once to fill what lives for the program (interned names, compiled sources), then again - after which
+// nothing of it is held
+TEST_CASE("stress: a page built, drawn and dropped holds nothing after", "[perf][stress]")
+{
+    const auto cycle = [] {
+        Page p = knob();
+        p.warm(30);
+    };
+    cycle();
+    const auto a0 = counting_alloc::now();
+    for (int i = 0; i < 3; ++i) cycle();
+    const auto held = counting_alloc::since(a0);
+    counter("teardown.heldBytes", (double)held.liveBytes);
+    counter("teardown.heldBlocks", (double)held.liveBlocks);
+    CHECK(held.liveBlocks <= 0);
+}
+
+TEST_CASE("static root views do not recopy large defaults when unrelated state moves", "[perf][root-bindings]")
+{
+    const auto measure = [](size_t size, bool mixed = false) {
+        json control = { { "size", { 20, 20 } }, { "state", { { "value", 0 }, { "metadata", std::vector<double>(size, .25) } } } };
+        json root = { { "size", { 800, 40 } }, { "state", { { "gain", .5 }, { "unrelated", 0 } } }, { "children", json::array() } };
+        for (int i = 0; i < 32; ++i) {
+            json entry = { { "use", "control" }, { "frame", { { "l", i * 24 }, { "t", 0 }, { "w", 20 }, { "h", 20 } } }, { "bindRoot", { { "value", "gain" } } } };
+            if (mixed) entry["bind"] = { { "phase", "gain" } };
+            root["children"].push_back(entry);
+        }
+        Core core;
+        core.fillArea = true;
+        const auto resolve = [&](const std::string&) -> const json* { return &control; };
+        for (int i = 0; i < 5; ++i) core.frame(root, { 0, 0, 800, 40 }, resolve, 1, 1, i);
+        const auto start = counting_alloc::now();
+        const auto began = bench::Clock::now();
+        for (int i = 0; i < 20; ++i) {
+            core.state["unrelated"] = i;
+            core.frame(root, { 0, 0, 800, 40 }, resolve, 1, 1, i + 5);
+        }
+        return std::pair{ counting_alloc::since(start), bench::ms(began, bench::Clock::now()) / 20 };
+    };
+    const auto small = measure(0), large = measure(1024);
+    counter("root-bindings.small.bytes", small.first.bytes);
+    counter("root-bindings.large.bytes", large.first.bytes);
+    timing("root-bindings.small", small.second);
+    timing("root-bindings.large", large.second);
+    CHECK(large.first.bytes <= small.first.bytes + 65536);
+    const auto mixedSmall = measure(0, true), mixedLarge = measure(1024, true);
+    counter("root-bindings.mixed.small.bytes", mixedSmall.first.bytes);
+    counter("root-bindings.mixed.large.bytes", mixedLarge.first.bytes);
+    CHECK(mixedLarge.first.bytes <= mixedSmall.first.bytes + 65536);
+}
+
+TEST_CASE("empty root binding maps retain the inherited view without copying", "[perf][root-bindings]")
+{
+    const auto measure = [](int mode) {
+        json child = { { "size", { 20, 20 } } },
+             root = { { "size", { 800, 40 } }, { "state", { { "value", .5 }, { "unrelated", 0 }, { "metadata", std::vector<double>(1024, .25) } } }, { "children", json::array() } };
+        for (int i = 0; i < 32; ++i) {
+            json entry = { { "use", "control" }, { "bind", "*" }, { "frame", { { "l", i * 24 }, { "t", 0 }, { "w", 20 }, { "h", 20 } } } };
+            if (mode) entry["bindRoot"] = mode == 1 ? json::object() : json{ { "value", "value" } };
+            root["children"].push_back(entry);
+        }
+        Core core;
+        core.fillArea = true;
+        const auto resolve = [&](const std::string&) -> const json* { return &child; };
+        for (int i = 0; i < 5; ++i) core.frame(root, { 0, 0, 800, 40 }, resolve, 1, 1, i);
+        const auto start = counting_alloc::now();
+        for (int i = 0; i < 20; ++i) {
+            core.state["unrelated"] = i;
+            core.frame(root, { 0, 0, 800, 40 }, resolve, 1, 1, i + 5);
+        }
+        return counting_alloc::since(start);
+    };
+    const auto absent = measure(0), empty = measure(1), redundant = measure(2);
+    counter("root-bindings.inherited.absent.bytes", absent.bytes);
+    counter("root-bindings.inherited.empty.bytes", empty.bytes);
+    counter("root-bindings.inherited.redundant.bytes", redundant.bytes);
+    CHECK(empty.bytes <= absent.bytes + 65536);
+    CHECK(redundant.bytes <= absent.bytes + 65536);
+}

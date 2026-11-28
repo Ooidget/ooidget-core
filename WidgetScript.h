@@ -1,0 +1,103 @@
+#pragma once
+// Widget behaviour scripts (QuickJS): a page's data can bring JS that decides how its parts move and read - a
+// knob's drag to a value, a value to the pointer's angle, a lamp, the text a display shows. Sandboxed as expressions.md's
+// Globals has it: no modules, no I/O, no eval or Function, no clock or randomness; a memory cap and a budget per call;
+// values cross as JSON data: JSON text, or equivalent fresh values for full views.
+//
+// A script is one JS expression evaluating to an object of functions, e.g.
+//   ({ view(v, w) { return [{ model: "knob_pointer", angle: -148 + 296 * v }] },
+//      drag(v, dx, dy, w) { return Math.min(1, Math.max(0, v - dy / 200)) } })
+#include <functional>
+#include <initializer_list>
+#include <nlohmann/json_fwd.hpp>
+#include <optional>
+#include <vector>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct JSRuntime;
+struct JSContext;
+
+namespace ooidget_ui {
+
+// The budget of a call, in QuickJS's interrupts (one each 10000 of its polls, at loops and calls): a count, so the same script
+// stops at the same place on every platform and however busy the machine. Past it: stopped, uncatchably, with this error.
+inline constexpr unsigned kScriptBudget = 3500;
+inline constexpr const char* kScriptBudgetError = "script budget exceeded";
+
+class Script {
+public:
+    Script();
+    ~Script();
+    Script(const Script&) = delete;
+    Script& operator=(const Script&) = delete;
+
+    // compiles source under key (replacing what was there); false with lastError on a syntax/runtime error
+    bool load(const std::string& key, const std::string& source);
+    bool loaded(const std::string& key) const { return objects.contains(key); }
+    bool has(const std::string& key, const char* fn);
+    // Side-effect-free gate: no Proxy descriptor trap or accessor execution.
+    bool hasOwnDataFunction(const std::string& key, const char* fn);
+    // calls key's fn with argsJson (a JSON array: the arguments); the result as JSON text, "" when it has no such
+    // function or the call failed (lastError says why)
+    std::string call(const std::string& key, const char* fn, const std::string& argsJson);
+    // Fresh full JSON arguments without text serialization; unsupported JSON uses dump/parse.
+    // serializedBytes reports only fallback argument text (zero for direct values).
+    std::string callValues(const std::string& key, const char* fn, std::initializer_list<const nlohmann::json*> values, size_t* serializedBytes = nullptr);
+    // expressions.md's Syntax: an expression's source as the source of a function of params - one expression returned, or a
+    // block whose last expression statement is returned (found by compiling, as the web runtime finds it); one that does not
+    // parse a function giving undefined, the parser's error in error
+    std::string function(const std::string& params, const std::string& src, std::string* error = nullptr);
+    // as call, the first argument src compiled here as function(params, src) - kept for the next call - before argsJson's: what
+    // a script compiles itself, now that its sandbox has no Function to do it with
+    std::string callWith(const std::string& key, const char* fn, const std::string& params, const std::string& src, const std::string& argsJson);
+    // an outline's points through key's __edges with no text for them: rows of 4 numbers in, one number a row out (what is no finite
+    // number: 0), what it read as JSON text in deps. restJson: the arguments after the rows, a JSON array. False when the call failed
+    bool callEdges(const std::string& key, int index, const std::vector<double>& rows, const std::string& restJson, std::vector<double>& out, std::string& deps);
+    void setGlobal(const std::string& name, const std::string& json);   // (a value every script sees by that name)
+    std::string lastError;   // (the last load's or call's: empty when it went well)
+    // a behaviour's source checked as load takes it - its syntax, then that it is an object of functions - its first
+    // problem with its line and column in source (1-based; 0 when it has no place); none, an empty message
+    struct Problem {
+        std::string message;
+        int line = 0, column = 0;
+    };
+    Problem check(const std::string& source);
+    bool overBudget() const { return interrupts > kScriptBudget; }
+    unsigned lastInterrupts() const { return interrupts; }
+    static unsigned peakInterrupts();   // (the most any call in this process has used, for calibrating)
+    // measure(text, size, family) in a script: the text's width in px, as the host lays it out (a check box's focus rect
+    // round its label) - the host's to answer; unset, an estimate
+    std::function<double(const std::string& text, double size, const std::string& family)> measure;
+    // capHeight(size, family): the face's cap height in px (text centred optically: its caps in a row's middle, a menu's
+    // labels) - the host's to answer; unset, an estimate (0.7 em)
+    std::function<double(double size, const std::string& family)> capHeight;
+    // An extension's function, PREFIX_NAME.FN(...) in a script: its name and arguments (a JSON array) to its value (JSON
+    // text), or nullopt - and then the call is null (the spec's Extensions page). Unset: every such call is null.
+    std::function<std::optional<std::string>(const std::string& name, const std::string& argsJson)> extensionCall;
+    // the extensions a script may call into, each a global by its name; any function of it called through extensionCall
+    void declareExtensions(const std::vector<std::string>& names);
+
+private:
+    JSRuntime* rt = nullptr;
+    JSContext* ctx = nullptr;
+    std::unordered_map<std::string, uint64_t> objects;   // key -> its object (a JSValue, held)
+    std::unordered_map<std::string, uint64_t> functions;   // callWith's: params and source -> the function compiled (a JSValue, held)
+    bool counting = false;   // (a call running: its interrupts count)
+    unsigned interrupts = 0;
+    void begin()
+    {
+        interrupts = 0;
+        counting = true;
+        lastError.clear();
+    }
+    void end();
+    static int interrupt(JSRuntime*, void* self);
+    std::string exception();
+    bool compiles(const std::string& source, std::string* error = nullptr);
+    std::string invoke(const std::string& key, const char* fn, uint64_t first, const std::string& argsJson, const std::initializer_list<const nlohmann::json*>* values = nullptr,
+                       size_t* serializedBytes = nullptr);
+};
+
+}

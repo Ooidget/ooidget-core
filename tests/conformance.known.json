@@ -1,0 +1,8 @@
+{
+  "kinds": {},
+  "filesLeft": {},
+  "cases": {
+    "scenes/behaviour, interaction's earlier name: a name.behaviour module, read as name.interaction": "a name.behaviour module read as name.interaction: drift between the two names, not fixed in this pass",
+    "scenes/shared interactions from modules that import a module, composed": "array interactions and constrain composed through modules: only { use } and behaviours through ComponentResolve; not diagnosed further"
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "about": "effects.md as the core draws it: outer and inner glows, repeated gradients, gradients on strokes, a turned layer whose light stays. Page against window.",
+  "root": "panel",
+  "components": {
+    "panel": {
+      "size": [320, 416],
+      "layers": [
+        { "shape": "rect", "box": [0, 0, 320, 416], "effects": [{ "type": "fill", "color": "#121216" }] },
+        { "shape": "rect", "box": [16, 16, 56, 40], "radius": 8, "effects": [
+          { "type": "outerGlow", "blur": 12, "spread": 2, "color": "#ff2a6d", "opacity": 0.8 },
+          { "type": "fill", "color": "#2a2a30" } ] },
+        { "shape": "rect", "box": [96, 16, 56, 40], "radius": 8, "effects": [
+          { "type": "fill", "color": "#2a2a30" },
+          { "type": "innerGlow", "blur": 10, "spread": 1, "color": "#30a0c8", "opacity": 0.9 } ] },
+        { "shape": "rect", "box": [176, 16, 56, 40], "effects": [
+          { "type": "fill", "linear": { "angle": 90, "repeat": 4, "stops": [[0, "#000000"], [1, "#ffffff"]] } } ] },
+        { "shape": "ellipse", "box": [256, 12, 48, 48], "effects": [
+          { "type": "fill", "radial": { "repeat": 3, "stops": [[0, "#ff2a6d"], [1, "#121216"]] } } ] },
+        { "shape": "rect", "box": [16, 88, 56, 48], "radius": 10, "effects": [
+          { "type": "stroke", "width": 4, "position": "inside", "linear": { "angle": 180, "stops": [[0, "#ffffff"], [1, "#ffffff", 0]] } } ] },
+        { "shape": "ellipse", "box": [96, 88, 48, 48], "effects": [
+          { "type": "stroke", "width": 3, "position": "center", "radial": { "cx": 0.3, "cy": 0.3, "rx": 0.9, "ry": 0.9, "stops": [[0, "#30a0c8"], [1, "#ff2a6d"]] } } ] },
+        { "shape": "rect", "box": [184, 92, 48, 40], "radius": 6, "rotate": 30, "effects": [
+          { "type": "dropShadow", "x": 0, "y": 6, "blur": 6, "color": "#000000", "opacity": 0.9 },
+          { "type": "fill", "linear": { "angle": 180, "stops": [[0, "#d0d0d0"], [1, "#3a3a3a"]] } },
+          { "type": "innerShadow", "x": 0, "y": 2, "blur": 2, "color": "#ffffff", "opacity": 0.5 } ] },
+        { "shape": "rect", "box": [256, 92, 48, 40], "radius": 6, "rotate": -45, "effects": [
+          { "type": "fill", "radial": { "cx": 0.5, "cy": 0.2, "rx": 0.7, "ry": 0.6, "stops": [[0, "#ffffff"], [1, "#2a2a30"]] } } ] },
+        { "shape": "ellipse", "box": [20, 164, 48, 48], "rotate": 75, "effects": [
+          { "type": "fill", "color": "#3a3a42" },
+          { "type": "bevel", "size": 5, "soften": 1, "angle": 315, "altitude": 30, "depth": 1.5 } ] },
+        { "shape": "rect", "box": [100, 172, 56, 36], "radius": 6, "effects": [
+          { "type": "fill", "color": "#2a2a30" },
+          { "type": "bevel", "style": "outer", "size": 4, "angle": 0, "altitude": 20, "depth": 2 } ] },
+        { "shape": "rect", "box": [184, 172, 56, 36], "radius": 6, "effects": [
+          { "type": "fill", "color": "#2a2a30" },
+          { "type": "bevel", "style": "pillow", "size": 4, "angle": 120, "direction": "down" } ] },
+        { "shape": "rect", "box": [260, 172, 48, 36], "radius": 6, "effects": [
+          { "type": "fill", "color": "#202024" },
+          { "type": "stroke", "width": 1, "position": "inside", "color": "#000000" },
+          { "type": "stroke", "width": 1, "position": "inside", "inset": 1, "linear": { "angle": 180, "stops": [[0, "#ffffff", 0.3], [1, "#ffffff", 0.02]] } } ] },
+        { "shape": "rect", "box": [16, 232, 48, 40], "radius": 14, "corner": "smooth", "smoothing": 0.6, "effects": [{ "type": "fill", "color": "#d0d0d8" }] },
+        { "shape": "rect", "box": [80, 232, 48, 40], "radius": [10, 0, 10, 0], "corner": "chamfer", "effects": [{ "type": "fill", "color": "#d0d0d8" }] },
+        { "shape": "rect", "box": [144, 232, 48, 40], "radius": 10, "corner": "notch", "effects": [{ "type": "fill", "color": "#d0d0d8" }] },
+        { "shape": "ellipse", "box": [208, 228, 48, 48], "effects": [{ "type": "fill", "conic": { "from": 0, "stops": [[0, "#ff2a6d"], [0.5, "#30a0c8"], [1, "#ff2a6d"]] } }] },
+        { "shape": "ellipse", "box": [264, 228, 48, 48], "rotate": 40, "effects": [{ "type": "fill", "conic": { "from": 45, "repeat": 4, "stops": [[0, "#202024"], [0.5, "#e0e0e8"], [1, "#202024"]] } }] },
+        { "shape": "rect", "box": [16, 296, 288, 48], "effects": [{ "type": "fill", "linear": { "angle": 90, "repeat": 12, "stops": [[0, "#ff2a6d"], [0.5, "#ff2a6d"], [0.5, "#30a0c8"], [1, "#30a0c8"]] } }] },
+        { "shape": "rect", "box": [40, 304, 120, 32], "radius": 10, "effects": [
+          { "type": "backdrop", "blur": 12, "saturate": 1.4, "brightness": 1.05, "tint": { "color": "#ffffff", "opacity": 0.08 }, "refraction": { "amount": 6, "width": 10 } },
+          { "type": "stroke", "width": 1, "position": "inside", "color": "#ffffff", "opacity": 0.3 } ] },
+        { "shape": "rect", "box": [184, 304, 96, 32], "radius": 10, "rotate": 8, "effects": [
+          { "type": "backdrop", "blur": 6, "saturate": 0 } ] },
+        { "shape": "rect", "box": [16, 364, 64, 40], "radius": 8, "effects": [
+          { "type": "fill", "color": "#30a0c8" }, { "type": "stroke", "width": 3, "position": "inside", "color": "#ff2a6d" },
+          { "type": "blur", "radius": 6, "edge": "clamp" }, { "type": "stroke", "width": 1, "position": "inside", "color": "#ffffff", "opacity": 0.5 } ] },
+        { "shape": "rect", "box": [96, 364, 64, 40], "radius": 8, "effects": [
+          { "type": "fill", "linear": { "angle": 90, "stops": [[0, "#ff2a6d"], [1, "#30a0c8"]] } },
+          { "type": "adjust", "brightness": 1.1, "contrast": 1.2, "saturate": 0.5, "hueRotate": 30 } ] },
+        { "shape": "rect", "box": [176, 364, 64, 40], "radius": 8, "effects": [
+          { "type": "fill", "color": "#3a3a42", "grain": { "amount": 0.12, "size": 1, "seed": 2 } } ] },
+        { "shape": "rect", "box": [256, 364, 48, 40], "radius": 8, "effects": [
+          { "type": "fill", "color": "#30a0c8" }, { "type": "blur", "radius": 8 } ] }
+      ]
+    }
+  },
+  "probes": {
+    "outer glow: the panel lit red beside the plate": [12, 36],
+    "inner glow: blue just inside the plate's edge": [98, 36],
+    "inner glow: the plate's own colour at its middle": [124, 36],
+    "turned plate: its shadow below it on the screen": [208, 140],
+    "turned plate: lit at the top on the screen": [208, 98],
+    "turned bevelled knob: lit at its top-left on the screen": [28, 175],
+    "turned bevelled knob: shaded at its bottom-right": [60, 202],
+    "outer bevel: the ground above it lit": [128, 170],
+    "outer bevel: the ground below it shaded, not under it": [128, 210],
+    "inner border: the inset highlight a pixel inside the rim": [284, 173.2],
+    "inner border: the dark rim": [284, 172.2],
+    "smooth corner: the corner cut away": [17, 233],
+    "chamfer: the top left cut": [81.5, 233.5],
+    "chamfer: the top right corner kept": [126.5, 233.5],
+    "notch: the corner cut in": [146, 234],
+    "conic: red at its top": [232, 231],
+    "conic: blue at its bottom": [232, 273],
+    "stripes: sharp outside the glass": [22, 320],
+    "glass: the stripes blurred into one another": [100, 320],
+    "grey glass: no hue": [232, 320],
+    "clamped blur: its edge kept, the panel beside it untouched": [14, 384],
+    "loose blur: the panel beside it lit": [254, 384]
+  },
+  "repeat": { "box": [176, 16, 56, 40], "periods": 4 }
+}

@@ -1,0 +1,47 @@
+{
+ "about": "Pixel snap (layers.md): a hairline rectangle snapped and the same unsnapped, at fractional places; an icon (an SVG layer, a stroked group) snapped; and a turned layer's dithered gradient (effects.md, Dither). Drawn by the window (tests/Parity_test.cpp) and the page (wasm/tests/snap.test.mjs).",
+ "root": "panel",
+ "background": "#101010",
+ "hairlines": {
+  "the snapped rectangle's top edge": [60, 10.3, "h", 1],
+  "the snapped rectangle's left edge": [10.3, 20, "v", 1],
+  "the unsnapped rectangle's top edge, across two pixels": [60, 36.3, "h", 2],
+  "the snapped icon's top edge": [120.3, 42.3, "h", 1],
+  "the snapped icon's middle line": [120.3, 48.3, "h", 1]
+ },
+ "unheld": {
+  "about": "page against window: what each renderer antialiases its own way, left out of the comparison - everything else within one level",
+  "unsnapped": { "why": "the unsnapped rectangle: its 1-unit lines across two device pixels, antialiased by each renderer its own way - what the snap removes", "box": [9, 35, 103, 23] },
+  "turned edges": { "why": "a turned outline's edges, antialiased by each renderer its own way", "box": [150, 4, 60, 40], "rotate": 20, "band": 1.5 }
+ },
+ "turned": {
+  "about": "the gradient stays on the screen as the layer turns (its light): measured inside the turned outline against its ramp across the unturned box",
+  "frame": [150, 4, 60, 40],
+  "region": [170, 14, 20, 20],
+  "under": "#121216",
+  "over": "#ff2a6d"
+ },
+ "components": {
+  "icon": {
+   "size": [16, 16],
+   "layers": [
+    { "snap": "hairline", "svg": "<g fill=\"none\" stroke=\"#ffffff\" stroke-width=\"1\"><rect x=\"2\" y=\"2\" width=\"12\" height=\"12\"/><path d=\"M4 8H12\"/></g>" }
+   ]
+  },
+  "panel": {
+   "size": [232, 64],
+   "layers": [
+    { "shape": "rect", "box": [0, 0, 232, 64], "effects": [{ "type": "fill", "color": "#101010" }] },
+    { "shape": "rect", "box": [10.3, 10.3, 100.4, 20.2], "snap": "hairline", "effects": [{ "type": "stroke", "width": 1, "position": "center", "color": "#ffffff" }] },
+    { "shape": "rect", "box": [10.3, 36.3, 100.4, 20.2], "effects": [{ "type": "stroke", "width": 1, "position": "center", "color": "#ffffff" }] },
+    { "shape": "rect", "box": [150, 4, 60, 40], "rotate": 20, "effects": [
+      { "type": "fill", "color": "#121216" },
+      { "type": "fill", "linear": { "angle": 90, "dither": true, "stops": [[0, "#ff2a6d", 0], [1, "#ff2a6d", 1]] } }
+    ] }
+   ],
+   "children": [
+    { "use": "icon", "x": 112.3, "y": 40.3 }
+   ]
+  }
+ }
+}

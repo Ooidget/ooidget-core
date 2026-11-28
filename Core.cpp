@@ -1,0 +1,6577 @@
+#include "Trace.h"
+#include "CorePhaseTrace.h"
+#include "Core.h"
+#include "Utf8Input.h"
+#include "CoreDetail.h"
+#include "WidgetScript.h"
+#include "Blend.h"
+#include "BlackMultiply.h"
+#include "Bevel.h"
+#include "ExprTokens.h"
+#include "Values.h"
+#include "LayoutProfiles.h"
+#include "TokenResolve.h"
+#include <atomic>
+#include <cstdio>
+#include <regex>
+#include <numbers>
+#include <tuple>
+
+namespace ooidget {
+using namespace detail;
+using json = nlohmann::json;
+using ooidget_ui::Script;
+
+namespace {
+// no port: text as an even estimate, the same one a script's measure gets
+struct FallbackMeasure final : TextMeasure {
+    void style(const json*) override {}
+    void family(const std::string&) override {}
+    Line line(float size, bool) override { return { size * .8f, size * 1.2f, size * .7f, size * .3f }; }
+    Ink ink(std::wstring_view, float size, bool) override { return { 0, size * .5f, size * .5f }; }
+};
+// a glyph's ink from its face's outlines when they are here (Core::outlines), the port's otherwise: its family the layer's first
+// ("Inter" when it names none - the runtimes' default face), its weight the layer's
+struct OutlineMeasure final : TextMeasure {
+    TextMeasure& in;
+    const FontOutlines* o;
+    std::string face = "Inter";
+    int weight = 0;
+    OutlineMeasure(TextMeasure& m, const FontOutlines* outlines) : in(m), o(outlines) {}
+    void style(const json* l) override
+    {
+        in.style(l);
+        face = l && l->contains("font") && (*l)["font"].is_string() ? FontOutlines::firstFamily((*l)["font"].get<std::string>()) : "Inter";
+        weight = l && l->contains("weight") && (*l)["weight"].is_number() ? (*l)["weight"].get<int>() : 0;
+    }
+    void family(const std::string& n) override { in.family(n); }
+    Line line(float size, bool bold) override { return in.line(size, bold); }
+    Ink ink(std::wstring_view g, float size, bool bold) override
+    {
+        if (o && !g.empty() && o->has(face))
+            if (const auto i = o->ink(face, (char32_t)g[0], size, weight ? weight : bold ? 600 : 400)) return { i->left, i->right, i->advance };
+        return in.ink(g, size, bold);
+    }
+};
+}
+
+Core::Core() : script_(std::make_unique<Script>())
+{
+    // (a script's measure(text, size, family): its advances, as a text layer lays it out; no port: an estimate)
+    script_->measure = [this](const std::string& text, double size, const std::string& family) -> double {
+        if (!measure) return text.size() * size * 0.5;
+        if (!family.empty()) measure->family(family);
+        float w = 0;
+        for (wchar_t ch : wide(text)) w += measure->ink(std::wstring_view(&ch, 1), (float)size, false).advance;
+        if (!family.empty()) measure->family({});
+        return w;
+    };
+    // (and its capHeight(size, family): the face's outlines when they are here - the same number on every runtime - else the port's)
+    script_->capHeight = [this](double size, const std::string& family) -> double {
+        const std::string face = FontOutlines::firstFamily(family.empty() ? std::string("Inter") : family);
+        if (outlines)
+            if (const auto cap = outlines->capHeight(face, (float)size, 400)) return *cap;
+        if (!measure) return size * 0.7;
+        if (!family.empty()) measure->family(family);
+        const float cap = measure->line((float)size, false).cap;
+        if (!family.empty()) measure->family({});
+        return cap;
+    };
+}
+Core::~Core() = default;
+
+void Core::applyPatch(const json& patch)
+{
+    if (patch.is_object())
+        for (const auto& [k, v] : patch.items()) setState(k, v);
+}
+
+bool Core::setState(const std::string& key, json value)
+{
+    if (!state.is_object()) state = json::object();
+    const auto at = state.find(key);
+    if (at != state.end() && at->type() == value.type() && *at == value) return false;
+    if (at != state.end()) *at = std::move(value);
+    else state[key] = std::move(value);
+    noteChange(key);
+    return true;
+}
+
+bool Core::eraseState(const std::string& key)
+{
+    if (!state.is_object() || !state.erase(key)) return false;
+    defaultsHeld_ = false;
+    noteChange(key);
+    return true;
+}
+
+// (process-wide: no two cores' states ever share a version)
+uint64_t Core::nextStateVersion()
+{
+    static std::atomic<uint64_t> next{ 0 };
+    return ++next;
+}
+
+void Core::stampKey(const std::string& key)
+{
+    stateVersion_ = nextStateVersion();
+    if (const auto at = keyVersions_.find(key); at != keyVersions_.end()) at->second = stateVersion_;
+    else keyVersions_.emplace(key, stateVersion_);
+}
+
+void Core::stateReplaced()
+{
+    walkWhole_ = true;
+    defaultsHeld_ = false;
+    stateVersion_ = replacedVersion_ = nextStateVersion();
+    keyVersions_.clear();   // (each older than the replacement now)
+}
+
+uint64_t Core::stateVersion(std::string_view prefix) const
+{
+    uint64_t latest = replacedVersion_;
+    for (auto at = keyVersions_.lower_bound(prefix); at != keyVersions_.end() && at->first.starts_with(prefix); ++at) latest = std::max(latest, at->second);
+    return latest;
+}
+
+// (a key changed in place - or taken out, whose default the next frame puts back)
+void Core::stateChanged(const std::string& key)
+{
+    if (defaultsHeld_ && state.is_object() && !state.contains(key)) defaultsHeld_ = false;
+    noteChange(key);
+}
+
+// (its version raised whatever the host; nothing kept while the next frame walks the whole state anyway; a host that writes
+// for long without a frame drawn - headless - falls back to that walk rather than keep a list longer than the state)
+void Core::noteChange(const std::string& key)
+{
+    stampKey(key);
+    if (!reportsChanges || walkWhole_) return;
+    if (reported_.size() > 4 * state.size() + 64) {
+        reported_.clear();
+        walkWhole_ = true;
+        return;
+    }
+    reported_.push_back(key);
+}
+
+void Core::emitCommand(json cmd)
+{
+    if (onCommand) {
+        onCommand(cmd);
+        return;
+    }
+    commands_.push_back(std::move(cmd));
+    if (commands_.size() > 256) commands_.erase(commands_.begin());   // (a host that never asks: the newest kept)
+}
+
+bool Core::hit(float x, float y, std::string& path) const
+{
+    const Node* n = at(x, y, false);
+    if (!n) return false;
+    path = n->path;
+    return true;
+}
+
+bool Core::takesInput(float x, float y) const
+{
+    const Node* n = pressTarget(at(x, y));
+    return n && n != &root_;
+}
+
+bool Core::ownsInput(const Node& n) const
+{
+    for (const char* handler : { "press", "drag", "release", "click", "dblclick" })
+        if (script_->has(n.scriptKey, handler)) return true;
+    return flag(*n.def, "focusable") || flag(*n.entry, "focusable") || inputOf(n).n;
+}
+
+bool Core::inputTargetAt(float x, float y, std::string& path) const
+{
+    const Node* n = pressTarget(at(x, y));
+    if (!n || !ownsInput(*n)) return false;
+    path = n->path;
+    return true;
+}
+
+json Core::inputTargets() const
+{
+    json result = json::array();
+    if (!root_.def) return result;
+    const Rect origin = root_.r;
+    const float z = root_.z > 0 ? root_.z : 1;
+    const auto walk = [&](auto&& self, const Node& n) -> void {
+        if (n.hidden || pointerExcluded(n)) return;
+        if (ownsInput(n)) {
+            json handlers = json::array(), identity = json::object();
+            for (const char* handler : { "press", "drag", "release", "click", "dblclick" })
+                if (script_->has(n.scriptKey, handler)) handlers.push_back(handler);
+            const json& view = n.path.empty() ? state : n.view();
+            for (const char* key : { "param", "parameterId", "part", "power", "label", "disabled" })
+                if (view.contains(key)) identity[key] = view[key];
+            result.push_back({ { "path", n.path }, { "rect", { (n.r.x - origin.x) / z, (n.r.y - origin.y) / z, n.r.w / z, n.r.h / z } }, { "handlers", handlers }, { "identity", identity } });
+        }
+        for (const auto& child : n.kids) self(self, child);
+    };
+    walk(walk, root_);
+    return result;
+}
+
+// a region: [x, y, w, h], or a frame anchored to the node's edges
+static std::optional<std::array<double, 4>> regionBox(const json& r0, double W, double H)
+{
+    if (r0.is_array() && r0.size() == 4) return std::array<double, 4>{ r0[0].get<double>(), r0[1].get<double>(), r0[2].get<double>(), r0[3].get<double>() };
+    if (r0.is_object()) return frameBox(r0, W, H, [](const json& v) { return v.is_number() ? v.get<double>() : 0.0; });
+    return std::nullopt;
+}
+
+std::string Core::textOf(const Node& n, const json& source) const
+{
+    if (!source.is_string()) return {};
+    const auto f = wexpr::cached(source.get<std::string>());
+    if (!f) {
+        const json v = valueOf(n, source.get<std::string>());
+        return v.is_string() ? v.get<std::string>() : v.is_null() ? std::string() : v.dump();
+    }
+    const json u = ui(n);
+    const auto v = (*f)(wexpr::Scope{ &n.view(), &u, nullptr });
+    return v.k == wexpr::Val::Undef || v.k == wexpr::Val::Null ? std::string() : v.toString();
+}
+
+json Core::valueOf(const Node& n, const std::string& source) const
+{
+    if (!script_->has(n.scriptKey, "__val")) return json();
+    const std::string r = script_->callWith(n.scriptKey, "__val", "s, ui", source, json::array({ n.path.empty() ? state : n.view(), ui(n) }).dump());
+    return r.empty() ? json() : json::parse(r, nullptr, false);
+}
+
+Rect Core::tipBox(const Node& n) const
+{
+    const auto& regions = n.def->find("regions");
+    if (hoverRegion_.empty() || regions == n.def->end() || !regions->contains(hoverRegion_)) return n.r;
+    const auto r = regionBox((*regions)[hoverRegion_], n.r.w / n.z, n.r.h / n.z);
+    return r ? Rect{ n.r.x + (float)(*r)[0] * n.z, n.r.y + (float)(*r)[1] * n.z, (float)(*r)[2] * n.z, (float)(*r)[3] * n.z } : n.r;
+}
+
+bool Core::tooltip(std::string& text, Rect& under, float* beside) const
+{
+    if (!hoverSet_ || downSet_) return false;
+    const Node* n = find(hover_);
+    if (!n || !n->def->contains("tooltip")) return false;
+    std::string tip = textOf(*n, (*n->def)["tooltip"]);
+    if (tip.empty()) return false;
+    if (beside) {
+        *beside = -1;
+        if (const auto b = n->def->find("tooltipBeside"); b != n->def->end() && b->is_string())
+            if (const auto f = wexpr::cached(b->get<std::string>())) {
+                const json u = ui(*n);
+                if (const auto v = (*f)(wexpr::Scope{ &n->view(), &u, nullptr }); v.k == wexpr::Val::Num) *beside = (float)v.n;
+            }
+    }
+    text = std::move(tip);
+    under = tipBox(*n);
+    return true;
+}
+
+bool Core::tooltipLive(std::string& text, Rect& under) const
+{
+    const Node* n = downSet_ ? find(down_) : hoverSet_ ? find(hover_) : nullptr;
+    if (!n || !flag(*n->def, "tooltipLive") || !n->def->contains("tooltip")) return false;
+    std::string tip = textOf(*n, (*n->def)["tooltip"]);
+    if (tip.empty()) return false;
+    text = std::move(tip);
+    under = n->r;
+    return true;
+}
+
+std::string Core::cursor() const
+{
+    const std::string& at = downSet_ ? down_ : hover_;
+    if (!downSet_ && !hoverSet_) return {};
+    for (const Node* n = find(at); n; n = n->path.empty() ? nullptr : find(parentOf(n->path)) ? find(parentOf(n->path)) : &root_)
+        if (const auto c = n->def->find("cursor"); c != n->def->end())
+            if (std::string v = textOf(*n, *c); !v.empty()) return v;
+    return {};
+}
+
+json Core::boxes() const
+{
+    json out = json::object();
+    const Rect o = root_.r;
+    const float z = root_.z > 0 ? root_.z : 1;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden) return;
+        out[n.path] = { (n.r.x - o.x) / z, (n.r.y - o.y) / z, n.r.w / z, n.r.h / z };
+        for (const auto& k : n.kids) walk(k);
+    };
+    if (root_.def) walk(root_);
+    return out;
+}
+
+json Core::nodes() const
+{
+    json out = json::object();
+    const Rect o = root_.r;
+    const float z = root_.z > 0 ? root_.z : 1;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden) return;
+        out[n.path] = { { "r", { (n.r.x - o.x) / z, (n.r.y - o.y) / z, n.r.w / z, n.r.h / z } }, { "use", n.entry ? n.entry->value("use", std::string()) : std::string() } };
+        for (const auto& k : n.kids) walk(k);
+    };
+    if (root_.def) walk(root_);
+    return out;
+}
+
+json Core::slots() const
+{
+    json out = json::object();
+    const Rect o = root_.r;
+    const float z = root_.z > 0 ? root_.z : 1;
+    for (const auto& d : drawn_)
+        if (d.kind.rfind("slot ", 0) == 0) out[d.kind.substr(5)] = { (d.r.x - o.x) / z, (d.r.y - o.y) / z, d.r.w / z, d.r.h / z };
+    return out;
+}
+
+// (an accessibility property: its entry's, else its definition's; null: neither has it)
+static const json* entryOrDef(const json& entry, const json& def, const char* k)
+{
+    if (const auto e = entry.find(k); e != entry.end()) return &*e;
+    if (const auto d = def.find(k); d != def.end()) return &*d;
+    return nullptr;
+}
+
+static bool roleIn(const std::string& r, std::initializer_list<const char*> roles)
+{
+    return std::any_of(roles.begin(), roles.end(), [&](const char* one) { return r == one; });
+}
+
+// An authored checked expression is authoritative for controls whose value is bound under another name.
+// Keep the legacy checked/on fallback when no valid authored boolean or mixed state is supplied.
+static void authoredChecked(json& o, const json& checked, const std::string& r)
+{
+    if (checked.is_null()) o.erase("checked");
+    else if (checked.is_boolean()) o["checked"] = checked;
+    else if (checked == "true") o["checked"] = true;
+    else if (checked == "false") o["checked"] = false;
+    else if (checked == "mixed" && (r == "checkbox" || r == "menuitemcheckbox")) o["checked"] = "mixed";
+}
+
+// (its "label": as written, or its expression's value as text)
+json Core::accessibleName(const Node& n, const json* label, const json& view) const
+{
+    json name;
+    if (!label) return name;
+    name = *label;
+    if (label->is_string())
+        if (const auto f = wexpr::cached(label->get<std::string>())) {
+            const json u = ui(n);
+            const auto v = (*f)(wexpr::Scope{ &view, &u, nullptr });
+            name = v.k == wexpr::Val::Undef || v.k == wexpr::Val::Null ? json() : json(v.toString());
+        }
+    return name;
+}
+
+// ("aria": { "valuenow": expr }: its states and properties, as they are now)
+void Core::accessibleAria(const Node& n, const std::string& r, json& o) const
+{
+    const auto a = n.def->find("aria");
+    if (a == n.def->end() || !a->is_object()) return;
+    json attrs = json::object();
+    for (const auto& [k, src] : a->items()) attrs[k] = src.is_string() ? json(textOf(n, src)) : src;
+    if (o.contains("checked") && attrs.contains("checked")) authoredChecked(o, attrs["checked"], r);
+    o["aria"] = std::move(attrs);
+}
+
+// (a text field: its text, as a textbox's value is read)
+void Core::accessibleText(const Node& n, const json& view, json& o) const
+{
+    if (edit_.active && edit_.path == n.path) o["text"] = edit_.text;
+    else if (const InputHit h = inputOf(n); h.n) {
+        const std::string v = script_->call(n.scriptKey, "__inputValue", json::array({ h.layer, view }).dump());
+        o["text"] = v.empty() ? json("") : json::parse(v, nullptr, false);
+    }
+}
+
+// (its parts, a tab list's tabs; the current one)
+void Core::accessibleItems(const Node& n, json& o) const
+{
+    const auto it = n.def->find("ariaItems");
+    if (it == n.def->end() || !it->is_string()) return;
+    o["items"] = valueOf(n, it->get<std::string>());
+    if (const auto ac = n.def->find("ariaActive"); ac != n.def->end() && ac->is_string()) o["active"] = valueOf(n, ac->get<std::string>());
+}
+
+// (one node's entry, its children aside)
+json Core::accessibleOf(const Node& n) const
+{
+    const json* role = entryOrDef(*n.entry, *n.def, "role");
+    const json& view = n.path.empty() ? state : n.view();
+    const json name = accessibleName(n, entryOrDef(*n.entry, *n.def, "label"), view);
+    const std::string r = role && role->is_string() ? role->get<std::string>() : std::string();
+    json o = { { "path", n.path },
+               { "role", r.empty() ? json() : json(r) },
+               { "name", name },
+               { "rect", { n.r.x, n.r.y, n.r.w, n.r.h } },
+               { "focusable", flag(*n.entry, "focusable") || flag(*n.def, "focusable") },
+               { "focused", focusSet_ && focus_ == n.path } };
+    if (roleIn(r, { "switch", "checkbox", "radio", "menuitemcheckbox", "menuitemradio" })) o["checked"] = flag(view, view.contains("checked") ? "checked" : "on");
+    accessibleAria(n, r, o);
+    if (r == "textbox") accessibleText(n, view, o);
+    accessibleItems(n, o);
+    if (roleIn(r, { "slider", "spinbutton", "progressbar", "meter", "scrollbar" }))
+        o["value"] = { { "now", view.value("value", json()) }, { "min", view.value("min", json()) }, { "max", view.value("max", json()) } };
+    return o;
+}
+
+// the spec's accessibility tree: instances with a role, the others' children in their place; the root always there
+json Core::accessibility() const
+{
+    if (!root_.def) return json();
+    std::function<void(const Node&, json&)> walk = [&](const Node& n, json& out) {
+        if (n.hidden) return;
+        json kids = json::array();
+        for (const auto& k : n.kids) walk(k, kids);
+        json me = accessibleOf(n);
+        if (me["role"].is_null()) {
+            for (auto& k : kids) out.push_back(std::move(k));
+            return;
+        }
+        me["children"] = std::move(kids);
+        out.push_back(std::move(me));
+    };
+    json kids = json::array();
+    for (const auto& k : root_.kids) walk(k, kids);
+    json root = accessibleOf(root_);
+    if (root["role"].is_null()) root["role"] = "group";
+    root["children"] = std::move(kids);
+    return root;
+}
+
+// the definition's script: its behaviour, and one function more - __view(s, ui): which layers show, the texts they show -
+// its "when"s and text expressions compiled as they are written (the web's runtime makes the same source)
+std::string Core::ensureScript(const json& def)
+{
+    if (const auto it = scriptKeys_.find(&def); it != scriptKeys_.end()) return it->second;   // (this frame's: made once a definition)
+    // (across frames: kept while the definition and the interactions it shares are as they were - its script's text not
+    // written again each frame; the address only compared, never read)
+    const uint64_t h = hashMix(defHashOf(def), hashText(behaviourSource(def, behaviourOf)));
+    auto& memo = scriptMemo_[&def];
+    if (memo.first != h || memo.second.empty()) {
+        if (scriptMemo_.size() > 4096) {
+            scriptMemo_.clear();
+            return ensureScript(def);
+        }
+        memo = { h, makeScript(def) };
+    }
+    scriptKeys_[&def] = memo.second;
+    return memo.second;
+}
+
+std::string Core::sharedInteraction(const json& component)
+{
+    for (const json* at : { &component, component.contains("widget") ? &component["widget"] : nullptr }) {
+        if (!at || !at->is_object()) continue;
+        for (const char* k : { "interaction", "behaviour" })
+            if (const auto v = at->find(k); v != at->end() && v->is_string()) return v->get<std::string>();
+    }
+    return {};
+}
+
+std::string Core::behaviourSource(const json& def, const std::function<std::string(const std::string&)>& of)
+{
+    const char* key = def.contains("interaction") ? "interaction" : "behaviour";   // (interaction: its name now; behaviour the name it had)
+    if (!def.contains(key)) return "({})";
+    // one: its own text, or a shared one (its component's) called with its settings
+    const auto one = [&](const json& b) -> std::string {
+        if (b.is_string()) return b.get<std::string>();
+        if (!b.is_object() || !b.contains("use") || !b["use"].is_string()) return std::string();
+        const std::string shared = of ? of(b["use"].get<std::string>()) : std::string();
+        if (shared.empty()) return std::string();
+        json opts = b;
+        opts.erase("use");   // (its settings: numbers, or the names of state keys - the behaviour reads them)
+        return "((" + shared + "\n)(" + opts.dump() + "))";
+    };
+    const json& b = def[key];
+    if (!b.is_array()) {
+        const std::string s = one(b);
+        return s.empty() ? "({})" : s;
+    }
+    // a list: composed as the web runtime composes them (ooidget.js composed(), the same text) - each event's handlers in
+    // order, their patches merged, a later one winning a key both set; then each one's constrain(change, event, ...args)
+    std::string objs;
+    for (const auto& e : b)
+        if (const std::string s = one(e); !s.empty()) objs += "((" + s + "\n) || {}),";
+    return "((objs) => { const cons = objs.map(o => o.constrain).filter(c => typeof c === 'function');"
+           " if (objs.length === 1 && !cons.length) return objs[0];"
+           " const out = {};"
+           " for (const name of new Set(objs.flatMap(o => Object.keys(o)))) {"
+           "   if (name === 'constrain') continue;"
+           "   const hs = objs.map(o => o[name]).filter(h => typeof h === 'function');"
+           "   out[name] = hs.length === 1 && !cons.length ? hs[0] : (...args) => {"
+           "     let r;"
+           "     for (const h of hs) { const p = h(...args); if (p && typeof p === 'object') r = Object.assign(r || {}, p) }"
+           "     for (const c of cons) { if (r && typeof r === 'object') { const q = c(r, name, ...args); if (q && typeof q === 'object') r = q } }"
+           "     return r } }"
+           " return out })([" +
+           objs + "])";
+}
+
+namespace {
+// a module name's folder ("components/controls/knob" -> "components/controls"), and a relative path joined to it
+std::string folderOf(const std::string& name)
+{
+    const size_t k = name.rfind('/');
+    return k == std::string::npos ? std::string() : name.substr(0, k);
+}
+std::string joinPath(const std::string& from, const std::string& rel)
+{
+    std::vector<std::string> parts;
+    size_t a = 0;
+    const std::string all = from.empty() ? rel : from + "/" + rel;
+    while (a <= all.size()) {
+        size_t b = all.find('/', a);
+        if (b == std::string::npos) b = all.size();
+        const std::string p = all.substr(a, b - a);
+        if (p == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (!p.empty() && p != ".") parts.push_back(p);
+        a = b + 1;
+    }
+    std::string out;
+    for (const auto& p : parts) out += (out.empty() ? "" : "/") + p;
+    if (out.size() > 3 && out.compare(out.size() - 3, 3, ".js") == 0) out.resize(out.size() - 3);
+    return out;
+}
+std::string trimmed(const std::string& s)
+{
+    const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+// "a, b as c" (an import's or an export's list) -> its pairs [name, as]
+std::vector<std::pair<std::string, std::string>> namesOf(const std::string& list)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t a = 0;
+    while (a <= list.size()) {
+        size_t b = list.find(',', a);
+        if (b == std::string::npos) b = list.size();
+        const std::string one = trimmed(list.substr(a, b - a));
+        if (!one.empty()) {
+            const size_t k = one.find(" as ");
+            out.push_back(k == std::string::npos ? std::pair{ one, one } : std::pair{ trimmed(one.substr(0, k)), trimmed(one.substr(k + 4)) });
+        }
+        a = b + 1;
+    }
+    return out;
+}
+// the modules a widget's script loads: each once, dependencies first - "globalThis.G = globalThis.G || (...)" lines
+struct Modules {
+    const Core::ModuleOf& of;
+    const std::vector<std::string>& names;
+    std::vector<std::string> lines;
+    std::map<std::string, std::string> globals;
+    std::string own, ownSrc;
+    // the module `name` (its source given, or the host's): the global its exports are in - "" when there is none
+    bool exports(const std::string& src, const std::string& fn) const
+    {
+        static const std::regex decl(R"(\bexport\s+(?:(?:async\s+)?function\s*\*?\s*|class\s+|const\s+|let\s+|var\s+)([A-Za-z_$][\w$]*))"), list(R"(\bexport\s*\{([^}]*)\})");
+        for (std::sregex_iterator it(src.begin(), src.end(), decl), e; it != e; ++it)
+            if ((*it)[1].str() == fn) return true;
+        for (std::sregex_iterator it(src.begin(), src.end(), list), e; it != e; ++it)
+            for (const auto& [n, as] : namesOf((*it)[1].str()))
+                if (as == fn) return true;
+        return false;
+    }
+    // a bare name's module: the component's own if it exports it, else the one module that does - none, or several, "" (name its module)
+    std::string owner(const std::string& fn)
+    {
+        if (!ownSrc.empty() && exports(ownSrc, fn)) return own;
+        std::string found;
+        for (const auto& m : names)
+            if (exports(of(m), fn)) {
+                if (!found.empty()) return {};
+                found = m;
+            }
+        return found.empty() ? std::string() : load(found);
+    }
+    std::string load(const std::string& name, std::string src = std::string(), bool given = false)
+    {
+        if (const auto it = globals.find(name); it != globals.end()) return it->second;
+        if (!given) {
+            src = of ? of(name) : std::string();
+            if (src.empty()) return {};
+        }
+        const std::string g = "__m_" + std::to_string(hashText(name + '\n' + src));
+        globals[name] = g;   // (before its imports: a cycle meets the global, not the loader again)
+        static const std::regex imp(R"(import\s*(?:\{([^}]*)\}|([A-Za-z_$][\w$]*))\s*from\s*["']([^"']+)["']\s*;?)");
+        std::string body, rest = src;
+        std::smatch mt;
+        while (std::regex_search(rest, mt, imp)) {   // (imports: the modules they name, relative to this one - their exports bound)
+            body += mt.prefix().str();
+            const std::string dep = load(joinPath(folderOf(name), mt[3].str()));
+            if (mt[2].matched) body += "const " + mt[2].str() + " = (" + (dep.empty() ? "{}" : dep) + ").default;";
+            else {
+                body += "const {";
+                for (const auto& [n, as] : namesOf(mt[1].str())) body += " " + n + ": " + as + ",";
+                body += " } = " + (dep.empty() ? std::string("{}") : dep) + ";";
+            }
+            rest = mt.suffix().str();
+        }
+        body += rest;
+        // (exports: plain declarations, their names collected - the module's object returned)
+        std::vector<std::pair<std::string, std::string>> exports;
+        static const std::regex decl(R"(\bexport\s+((?:async\s+)?function\s*\*?\s*|class\s+|const\s+|let\s+|var\s+)([A-Za-z_$][\w$]*))");
+        static const std::regex def(R"(\bexport\s+default\s+)"), list(R"(\bexport\s*\{([^}]*)\}\s*;?)");
+        std::string out;
+        rest = body;
+        while (std::regex_search(rest, mt, decl)) {
+            out += mt.prefix().str() + mt[1].str() + mt[2].str();
+            exports.push_back({ mt[2].str(), mt[2].str() });
+            rest = mt.suffix().str();
+        }
+        out += rest;
+        rest = out;
+        out.clear();
+        while (std::regex_search(rest, mt, list)) {
+            out += mt.prefix().str();
+            for (const auto& [n, as] : namesOf(mt[1].str())) exports.push_back({ n, as });
+            rest = mt.suffix().str();
+        }
+        out += rest;
+        if (std::regex_search(out, def)) {
+            out = std::regex_replace(out, def, "const __default = ", std::regex_constants::format_first_only);
+            exports.push_back({ "__default", "default" });
+        }
+        std::string ret = "return {";
+        for (const auto& [n, as] : exports) ret += " \"" + as + "\": " + n + ",";
+        ret += " };";
+        lines.push_back("globalThis." + g + " = globalThis." + g + " || (function () {\n" + out + "\n" + ret + "\n})();");
+        return g;
+    }
+};
+// a value { "fn": "name" | "module#name" } as the expression that calls it (inside a gradient's "fn": a function of u, s)
+void rewriteFns(json& v, Modules& mods, const std::string& key)
+{
+    if (v.is_array()) {
+        for (auto& x : v) rewriteFns(x, mods, key);
+        return;
+    }
+    if (!v.is_object()) return;
+    if (v.size() == 1 && v.contains("fn") && v["fn"].is_string()) {
+        const std::string ref = v["fn"].get<std::string>();
+        const size_t k = ref.find('#');
+        std::string g, fn = ref;
+        if (k == std::string::npos) g = mods.owner(fn);
+        else {   // (another module: at the project's root, else among its components)
+            const std::string mod = ref.substr(0, k);
+            fn = ref.substr(k + 1);
+            g = mods.load(mod);
+            if (g.empty()) g = mods.load("components/" + mod);
+        }
+        if (g.empty()) {
+            v = "undefined";
+            return;
+        }
+        const std::string f = g + "[\"" + fn + "\"]";
+        v = key == "fn"                                ? f + "(u, s)" :
+            key == "interaction" || key == "behaviour" ? "(" + f + ")" :
+            key == "edge"                              ? f + "(t, a, x, y, s, m)"   // (an edge formula: called per point as the web calls it - a knob's knurls)
+                                                         :
+                                                         f + "(s, typeof ui === 'undefined' ? {} : ui, typeof m === 'undefined' ? {} : m)";
+        return;
+    }
+    for (auto& [k2, x] : v.items()) rewriteFns(x, mods, k2);
+}
+// a component's own module: written in it, else its name.js - among the components, or by its name
+std::string ownModuleSource(const json& component, const std::string& name, const Core::ModuleOf& moduleOf)
+{
+    std::string src = component.contains("module") && component["module"].is_string() ? component["module"].get<std::string>() : std::string();
+    if (src.empty() && moduleOf) {
+        src = moduleOf("components/" + name);
+        if (src.empty()) src = moduleOf(name);
+    }
+    return src;
+}
+// a shared interaction - { use, ...its settings } - as the web loads it: its module, name.interaction - name.behaviour,
+// as it was called - or name, its imports with it, its default export called with the settings; else as it is
+void loadShared(json& e, Modules& mods)
+{
+    if (!e.is_object() || !e.contains("use") || !e["use"].is_string()) return;
+    const std::string use = e["use"].get<std::string>();
+    for (const char* sfx : { ".interaction", ".behaviour", "" }) {
+        const std::string g = mods.load("components/" + use + sfx);
+        if (g.empty()) continue;
+        json opts = e;
+        opts.erase("use");
+        e = "((typeof " + g + ".default === 'function') ? " + g + ".default(" + opts.dump() + ") : {})";
+        return;
+    }
+}
+// (each interaction - or behaviour - of the widget, one or a list, its shared ones loaded)
+void loadSharedInteractions(json& w, Modules& mods)
+{
+    for (const char* k : { "interaction", "behaviour" })
+        if (w.contains(k)) {
+            if (w[k].is_array())
+                for (auto& e : w[k]) loadShared(e, mods);
+            else loadShared(w[k], mods);
+        }
+}
+// the module's interaction export - or behaviour, the name it had: the component's, its widget having none
+void moduleInteraction(json& w, const std::string& own, const std::string& src)
+{
+    if (own.empty() || w.contains("interaction") || w.contains("behaviour")) return;
+    for (const char* k : { "interaction", "behaviour" })
+        if (std::regex_search(src, std::regex(std::string(R"(\bexport\s+(const|let|var|function)\s+)") + k + R"(\b|\bexport\s*\{[^}]*\b)" + k + R"(\b)"))) {
+            w["interaction"] = "(" + own + "." + k + ")";
+            break;
+        }
+}
+// an input with no text of its own: a text layer showing its value - a text area
+void inputTexts(json& w)
+{
+    if (!w.contains("layers") || !w["layers"].is_array()) return;
+    for (auto& l : w["layers"])
+        if (l.is_object() && l.contains("input") && l["input"].is_object() && !l.contains("text") && !l.contains("runs")) l["text"] = l["input"].value("value", std::string("''"));
+}
+}
+
+Core::json Core::runtimeWidget(const json& component, const std::string& name, const ModuleOf& moduleOf, const std::vector<std::string>& moduleNames)
+{
+    json w = component.value("widget", json::object());
+    Modules mods{ moduleOf, moduleNames };
+    const std::string src = ownModuleSource(component, name, moduleOf);
+    const std::string own = src.empty() ? std::string() : mods.load("components/" + name, src, true);
+    mods.own = own;
+    mods.ownSrc = src;
+    rewriteFns(w, mods, std::string());
+    loadSharedInteractions(w, mods);
+    moduleInteraction(w, own, src);
+    if (!mods.lines.empty()) w["__modules"] = mods.lines;
+    inputTexts(w);
+    return w;
+}
+
+// (a character of a script's name)
+static bool nameChar(char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '$'; }
+
+static bool readsEnv(const std::string& src)
+{
+    for (size_t k = src.find("env"); k != std::string::npos; k = src.find("env", k + 3))
+        if ((k == 0 || !nameChar(src[k - 1])) && (k + 3 >= src.size() || !nameChar(src[k + 3]))) return true;
+    return ooidget_ui::exprtokens::readsTokens(src);   // (token(): env.tokens, read by the script's token)
+}
+
+// expressions.md's environment, to the scripts when it has changed; a part's kept drawing and subtree depend on it from then on
+void Core::pushEnv()
+{
+    uint64_t h = hashMix(hashJson(hostEnv), tokensHash_);
+    for (const float v : { envW_, envH_, envDensity_, reducedMotion ? 1.f : 0.f, resizing ? 1.f : 0.f, (float)orientation_, frameAspect_ }) h = hashMix(h, hashFloat(v));
+    if (h == envHash_) return;
+    envHash_ = h;
+    const float w = envW_;
+    json e = { { "width", envW_ },
+               { "height", envH_ },
+               { "sizeClass", w < 240  ? "watch" :
+                              w < 600  ? "compact" :
+                              w < 1024 ? "regular" :
+                                         "wide" },
+               { "shape", "rect" },
+               { "hover", true },
+               { "rotary", false },
+               { "orientation", layout::orientationName(orientation_) },
+               { "frameAspect", frameAspect_ },
+               { "resizing", resizing },
+               { "density", envDensity_ },
+               { "dark", false },
+               { "reducedMotion", reducedMotion },
+               { "themes", json::array() },
+               { "tokens", tokens } };
+    e.merge_patch(hostEnv);
+    script_->setGlobal("env", e.dump(-1, ' ', false, json::error_handler_t::replace));
+}
+
+// (the s or m at i a name of its own: neither part of a longer name nor a member)
+static bool loneName(const std::string& src, size_t i) { return !((i && (nameChar(src[i - 1]) || src[i - 1] == '.')) || (i + 1 < src.size() && nameChar(src[i + 1]))); }
+
+// the values an edge formula reads, when its source says: s.name and m.name throughout, as a script's array of "s.name"; "null" when it hands s or m on, or reads by a computed name
+static std::string edgeReadsOf(const std::string& src)
+{
+    json out = json::array();
+    for (size_t i = 0; i < src.size(); ++i) {
+        if ((src[i] != 's' && src[i] != 'm') || !loneName(src, i)) continue;
+        if (i + 2 >= src.size() || src[i + 1] != '.' || !nameChar(src[i + 2])) return "null";
+        size_t e = i + 2;
+        while (e < src.size() && nameChar(src[e])) ++e;
+        out.push_back(src.substr(i, e - i));
+    }
+    return out.dump();
+}
+
+// (a '[' at i after a name, a call, an index or a member: a computed member)
+static bool computedIndex(const std::string& source, size_t i)
+{
+    size_t before = i;
+    while (before && std::isspace((unsigned char)source[before - 1])) --before;
+    if (!before) return false;
+    const unsigned char previous = source[before - 1];
+    return std::isalnum(previous) || previous == '_' || previous == 36 || std::string(")]}.").find(char(previous)) != std::string::npos;
+}
+
+// (a source whose reads its text cannot tell: escapes, templates, spreads, comments, non-ASCII, computed members, reflection)
+static bool opaqueSource(const std::string& source)
+{
+    bool unknown = source.find(char(92)) != std::string::npos;
+    unknown |= source.find(char(96)) != std::string::npos || source.find("...") != std::string::npos || source.find("/*") != std::string::npos || source.find("//") != std::string::npos;
+    for (size_t i = 0; i < source.size(); ++i) {
+        const unsigned char c = source[i];
+        if (c >= 128) unknown = true;
+        if (c == '[' && computedIndex(source, i)) unknown = true;
+    }
+    for (const char* word : { "delete", "Reflect", "getOwnProperty", "getPrototypeOf", "arguments", "this", "eval", "Function", "globalThis", "constructor", "prototype", "__proto__", "hasOwnProperty",
+                              "propertyIsEnumerable", "valueOf", "toString", "toLocaleString", "caller", "callee" })
+        unknown |= source.find(word) != std::string::npos;
+    return unknown;
+}
+
+// (the reads a source names - an array of "s.name", or null - cached by its text; computed holds one too large to cache)
+static const json* layoutReads(const std::string& source, json& computed)
+{
+    static thread_local std::unordered_map<std::string, json> dependencies;
+    static thread_local size_t dependencyBytes = 0;
+    constexpr size_t maxBytes = 1u << 20, maxEntryBytes = 64u << 10;
+    if (const auto found = dependencies.find(source); found != dependencies.end()) return &found->second;
+    computed = opaqueSource(source) ? json() : json::parse(edgeReadsOf(source));
+    // Approximate owned source/dependency storage; map overhead charged per entry.
+    const size_t charge = source.size() + computed.dump().size() + 128 + computed.size() * sizeof(json);
+    if (charge > maxEntryBytes) return &computed;   // Large authored expressions remain uncached.
+    if (dependencies.size() >= 4096 || dependencyBytes + charge > maxBytes) {
+        dependencies.clear();
+        dependencyBytes = 0;
+    }
+    const json* reads = &dependencies.emplace(source, std::move(computed)).first->second;
+    dependencyBytes += charge;
+    return reads;
+}
+
+// Reduce transport only for plainly named state/motion reads. Evaluation still
+// happens on every call; unknown JavaScript receives the original complete scope.
+static json layoutScriptArguments(const std::string& source, const json& state, const json& ui, const json* motion)
+{
+    json computed;
+    const json* reads = layoutReads(source, computed);
+    static const json empty = json::object();
+    const json& m = motion ? *motion : empty;
+    if (!reads->is_array() || !state.is_object() || !m.is_object()) return json::array({ state, ui, m });
+    json projectedState = json::object(), projectedMotion = json::object();
+    for (const auto& value : *reads) {
+        const std::string key = value.get<std::string>();
+        const json& from = key[0] == 's' ? state : m;
+        json& into = key[0] == 's' ? projectedState : projectedMotion;
+        const std::string member = key.substr(2);
+        const auto found = from.find(member);
+        // A missing own member may resolve through a user-defined prototype getter.
+        if (found == from.end()) return json::array({ state, ui, m });
+        into[member] = *found;
+    }
+    return json::array({ std::move(projectedState), ui, std::move(projectedMotion) });
+}
+
+namespace {
+// (an expression as a script's source: its text, or its JSON; null the fallback)
+std::string exprSource(const json& v, const char* fallback) { return v.is_string() ? v.get<std::string>() : v.is_null() ? std::string(fallback) : v.dump(); }
+// makeScript's tables: each expression of a definition compiled into its list, in the order the script's source lists
+// them. (Every expression sees s the state, ui the pointer, m the motion values - each easing toward its target; each one
+// an expression or a block, expressions.md's Syntax - one that does not parse undefined, said to the host, the others run)
+struct ScriptTables {
+    Script& script;
+    std::string& when;   // (the source so far, ending in the list of each layer's "when")
+    std::string unparsed;   // (why the first expression that does not parse does not)
+    std::string edgeReads = "];\n const edgeRead = [";
+    std::string texts = "];\n const text = [", edges = "];\n const edge = [", inputs = "];\n const input = [", paths = "];\n const path = [";
+    std::string motion = "];\n const motion = {", opacs = "];\n const opac = [", boxes = "];\n const boxf = [", svgs = "];\n const svgx = [", propxs = "];\n const propx = [";
+    std::string fn(const char* params, const std::string& source)
+    {
+        std::string why;
+        std::string f = script.function(params, source, &why);
+        if (!why.empty() && unparsed.empty()) unparsed = why;
+        return f;
+    }
+    // (each motion's target: "follow" - or "to", as it was)
+    void addMotions(const json& motions)
+    {
+        for (const auto& [k, v] : motions.items()) motion += "'" + k + "': " + fn("s, ui, m", v.contains("follow") ? exprSource(v["follow"], "0") : exprSource(v.value("to", json("0")), "0")) + ",";
+    }
+    // (an input's value as text, and its commit: the state an edited text sets)
+    void addInputs(const json& def)
+    {
+        for (const auto& l : def.value("layers", json::array()))
+            inputs += l.contains("input") ?
+                          "{ value: " + fn("s", l["input"].value("value", std::string("''"))) + ", commit: " + fn("s, v", l["input"].value("commit", std::string("undefined"))) + " }," :
+                          std::string("null,");
+    }
+    // (a layer's text: spans on one line - their texts, an array - or its one text)
+    void addText(const json& l)
+    {
+        if (l.contains("runs")) {
+            texts += "(s, ui, m) => [";
+            for (const auto& r : l["runs"]) texts += "(" + fn("s, ui, m", r.value("text", std::string("''"))) + ")(s, ui, m),";
+            texts += "],";
+        } else texts += fn("s, ui, m", l.contains("text") ? l["text"].get<std::string>() : std::string("''")) + ",";
+    }
+    // (a layer's expression of its own under key: its function, or null)
+    void addOptional(std::string& table, const json& l, const char* key, const char* params) { table += l.contains(key) ? fn(params, l[key].get<std::string>()) + "," : std::string("null,"); }
+    void addLayer(const json& l)
+    {
+        when += fn("s, ui, m", l.contains("when") ? l["when"].get<std::string>() : std::string("true")) + ",";
+        addText(l);
+        addOptional(edges, l, "edge", "t, a, x, y, s, m");
+        edgeReads += l.contains("edge") ? edgeReadsOf(l["edge"].get<std::string>()) + "," : std::string("null,");
+        addOptional(paths, l, "pathExpr", "s, ui, m");
+        addOptional(opacs, l, "opacityExpr", "s, ui, m");
+        addOptional(boxes, l, "boxExpr", "s, ui, m");
+        addOptional(svgs, l, "svgExpr", "s, ui, m");
+        propxs += "[";   // (any other property computed: its pointer and its function)
+        for (const auto& [at, src] : exprProps(l)) propxs += "[" + json(at).dump() + ", " + fn("s, ui, m", src) + "],";
+        propxs += "],";
+    }
+};
+}
+
+std::string Core::makeScript(const json& def)
+{
+    std::string pre;   // (its code modules first: their exports in globals the expressions call - runtimeWidget's)
+    for (const auto& l : def.value("__modules", json::array()))
+        if (l.is_string()) pre += l.get<std::string>() + "\n";
+    std::string src = "(() => { " + pre + "const b = (" + behaviourSource(def, behaviourOf) + ") || {};\n const when = [";
+    ScriptTables t{ *script_, src };
+    const std::string lightSrc = def.contains("light") ? (def["light"].is_string() ? def["light"].get<std::string>() : def["light"].dump()) : std::string("270");
+    const json motions = def.contains("motions") ?
+                             def["motions"] :
+                             def.value("motion", json::object());   // (the spec's "motions" - or "motion", as it was; kept: items() of a temporary would be read after it is gone)
+    t.addMotions(motions);
+    t.addInputs(def);
+    for (const auto& l : def.value("layers", json::array())) t.addLayer(l);
+    src +=
+        t.texts + t.edges + t.edgeReads + t.inputs + t.paths + t.opacs + t.boxes + t.svgs + t.propxs + t.motion + "};\n const light = " + t.fn("s, ui", lightSrc) +
+        ";\n return Object.assign({}, b, {"
+        " __ev(f, s, ui, m) { try { const v = f(s, ui, m || {}); return typeof v === 'boolean' ? (v ? 1 : 0) : (+v || 0) } catch (x) { return 0 } },"
+        " __condition(f, s, ui, m) { try { return !!f(s, ui, m || {}) } catch (x) { return false } },"
+        " __val(f, s, ui) { try { const v = f(s, ui); return v === undefined ? null : v } catch (x) { return null } },"
+        " __inputValue(i, s) { try { const v = input[i].value(s); return v == null ? '' : String(v) } catch (e) { return '' } },"
+        " __inputCommit(i, s, v) { try { return input[i].commit(s, v) } catch (e) { return undefined } },"
+        " __sample(f, n, s) { const o = []; for (let i = 0; i <= n; ++i) { let v = 0; try { v = +f(i / n, s || {}) || 0 } catch (e) {} o.push(Math.min(1, Math.max(0, v))) } return o },"
+        " __light(s, ui) { try { const v = +light(s, ui); return isFinite(v) ? v : 270 } catch (e) { return 270 } },"
+        " __motion(s, ui, m) { const o = {}; for (const k in motion) { try { o[k] = +motion[k](s, ui, m) || 0 } catch (e) { o[k] = 0 } } return o },"
+        " __edges(i, pts, s, m) { const f = edge[i]; const deps = {}; const known = edgeRead[i];"   // (the values it read - recorded, so the host can reuse the result while they stay)
+        "   if (known) { for (const k of known) { const v = (k[0] === 's' ? s : m)[k.slice(2)]; deps[k] = v === undefined ? null : v }"   // (named in its source: no need to watch it read them)
+        "     return { d: pts.map(p => { try { return f ? (+f(p[0], p[1], p[2], p[3], s, m) || 0) : 0 } catch (e) { return 0 } }), deps } }"
+        "   const rec = (o, tag) => new Proxy(o || {}, { get (t, k) { if (typeof k === 'string') deps[tag + k] = t[k] === undefined ? null : t[k]; return t[k] } });"   // (one not there yet recorded as null: JSON drops an undefined, and the result was then reused once it came - a knob's m.k)
+        "   const ps = rec(s, 's.'), pm = rec(m, 'm.');"
+        "   return { d: pts.map(p => { try { return f ? (+f(p[0], p[1], p[2], p[3], ps, pm) || 0) : 0 } catch (e) { return 0 } }), deps } },"
+        " __view(s, ui, m) { m = m || {}; return {"
+        " show: when.map(f => { try { return !!f(s, ui, m) } catch (e) { return false } }),"
+        " path: path.map(f => { try { return f ? String(f(s, ui, m)) : null } catch (e) { return null } }),"
+        " svg: svgx.map(f => { try { return f ? String(f(s, ui, m)) : null } catch (e) { return null } }),"
+        " box: boxf.map(f => { try { const v = f ? f(s, ui, m) : null; return Array.isArray(v) && v.length === 4 ? v.map(Number) : null } catch (e) { return null } }),"
+        " opacity: opac.map(f => { try { return f ? Math.min(1, Math.max(0, +f(s, ui, m) || 0)) : null } catch (e) { return null } }),"
+        " text: text.map(f => { try { const v = f(s, ui, m); return Array.isArray(v) ? v.map(x => x == null ? '' : String(x)) : v == null ? '' : String(v) } catch (e) { return '' } }),"
+        " props: propx.map(ps => ps.length ? ps.map(([p, f]) => { try { const v = f(s, ui, m); return v === undefined ? null : [p, v] } catch (e) { return null } }).filter(Boolean) : null) } } }); })()";
+    if (!usesEnv_ && readsEnv(src)) {
+        usesEnv_ = true;
+        pushEnv();
+    }
+    const uint64_t h = hashText(src);
+    const std::string key = "w" + std::to_string(h);
+    if (!loaded_.count(key)) {
+        if (!script_->load(key, src)) error = script_->lastError;
+        else if (!t.unparsed.empty()) error = t.unparsed;
+        loaded_[key] = h;
+    }
+    return key;
+}
+
+double Core::num(const json& v, const json& s, const json& u, double fallback, const json* m)
+{
+    if (v.is_number()) return v.get<double>();
+    if (!v.is_string()) return fallback;
+    double out = 0;
+    const std::string src = v.get<std::string>();
+    if (evalNum(src, s, u, out, m)) return out;
+    // (an expression the evaluator does not know: the root's script evaluates it)
+    const std::string r = js(root_.scriptKey, "__ev", layoutScriptArguments(src, s, u, m).dump(), { "s, ui, m", src });
+    const json a = json::parse(r.empty() ? "null" : r, nullptr, false);
+    return a.is_number() ? a.get<double>() : fallback;
+}
+
+bool Core::condition(const json& v, const json& s, const json& u)
+{
+    json result = v;
+    if (v.is_string()) {
+        const auto src = v.get<std::string>();
+        if (const auto f = wexpr::cached(src)) return (*f)(wexpr::Scope{ &s, &u, nullptr }).truthy();
+        const auto r = js(root_.scriptKey, "__condition", layoutScriptArguments(src, s, u, nullptr).dump(), { "s, ui, m", src });
+        result = json::parse(r.empty() ? "null" : r, nullptr, false);
+    }
+    return !result.is_discarded() && !result.is_null() && !(result.is_boolean() && !result.get<bool>()) && !(result.is_number() && result.get<double>() == 0) &&
+           !(result.is_string() && result.get_ref<const std::string&>().empty());
+}
+
+json Core::arrangeEvaluated(const json& L, const json& s, const json& u)
+{
+    const auto a = L.is_object() ? L.find("arrange") : L.end();
+    if (!L.is_object() || a == L.end() || !a->is_object()) return L;
+    json out = L;
+    json& o = out["arrange"];
+    for (auto& [k, v] : o.items())
+        if (v.is_string()) v = num(v, s, u, 0);
+    if (auto t = o.find("target"); t != o.end() && t->is_object())
+        for (auto& [k, v] : t->items())
+            if (v.is_string()) v = num(v, s, u, 0);
+    return out;
+}
+
+// a component as its presentation k shows it: the presentation's layout, children and layers in place of the widget's,
+// its size the presentation's, and its id and detail for ui.presentation and ui.detail
+const json& Core::presentedDef(const json& def, int k)
+{
+    const uint64_t h = defHashOf(def);
+    auto& slot = presented_[{ &def, k }];
+    if (slot.second.is_null() || slot.first != h) {
+        json d = def;
+        const json& p = def["presentations"][(size_t)k];
+        for (const char* m : { "layout", "children", "layers" })
+            if (p.contains(m)) d[m] = p[m];
+        if (p.contains("prefer")) d["size"] = p["prefer"];
+        else if (p.contains("min")) d["size"] = p["min"];
+        d["__presentation"] = { { "id", p.value("id", std::string()) }, { "detail", p.value("detail", json::object()) } };
+        slot = { h, std::move(d) };
+    }
+    return slot.second;
+}
+
+// an entry's "bind": "*" - its view its parent's, whole (its own state, props and items aside): a page that only passes
+// its window's state on to its parts, with no thousand binds to look up a frame
+static bool bindsAll(const json& entry)
+{
+    const auto bs = entry.find("bind");
+    return bs != entry.end() && bs->is_string() && bs->get_ref<const std::string&>() == "*";
+}
+
+static const json* rootBindings(const json& entry)
+{
+    const auto bindings = entry.find("bindRoot");
+    return bindings != entry.end() && bindings->is_object() && !bindings->empty() ? &*bindings : nullptr;
+}
+
+// Root references are addresses, evaluated from the instance's ordinary view, never copies of parameter values.
+static std::string rootBindingKey(const json& binding, const json& view)
+{
+    if (binding.is_string()) return binding.get<std::string>();
+    if (!binding.is_object() || !binding.contains("keyExpr") || !binding["keyExpr"].is_string()) return {};
+    const std::string source = binding["keyExpr"].get<std::string>();
+    json value;
+    if (const auto expression = wexpr::cached(source)) value = (*expression)(wexpr::Scope{ &view, nullptr, nullptr }).toJson();
+    else {
+        thread_local ooidget_ui::Script script;
+        if (!script.loaded("rootBinding")) script.load("rootBinding", "({})");
+        const std::string result = script.callWith("rootBinding", "value", "s", source, json::array({ view }).dump());
+        value = json::parse(result.empty() ? "null" : result, nullptr, false);
+    }
+    return value.is_string() ? value.get<std::string>() : std::string();
+}
+
+// viewFrom's and viewKey's sources, in the order a later one wins: the definition's state, its entry's props, its own state
+// under "#children", its entry's binds, its item's fields, its root bindings
+
+// (a repeated child's item in its parent's view: null when the array has none at its index)
+static const json* itemOf(const json& entry, int item, const json& pv)
+{
+    const std::string each = entry.value("each", std::string());
+    if (pv.contains(each) && pv[each].is_array() && item < (int)pv[each].size()) return &pv[each][(size_t)item];
+    return nullptr;
+}
+
+// (its entry's fixed values: an icon, a label)
+static void entryProps(const json& entry, json& v)
+{
+    if (const auto pr = entry.find("props"); pr != entry.end() && pr->is_object())
+        for (const auto& [k, x] : pr->items()) v[k] = x;
+}
+
+// A child's own state - what its click or input returned for keys nothing binds, kept between frames - is kept under the
+// root's "#children" by the child's identity, never its place alone: the component it uses, and its entry's "key" (else
+// "id": a string or number) among its parent's children when it has one, else its place. A different component or
+// identity at a place is another child, starting without the old one's state (a switch flipped in one tab is not the
+// next tab's switch there); a keyed child moved among its siblings takes its state along; an unchanged one keeps it
+
+// (an entry's identity among its siblings: its key, else its id - "" none)
+static std::string entryIdentity(const json& entry)
+{
+    for (const char* field : { "key", "id" })
+        if (const auto it = entry.find(field); it != entry.end()) {
+            if (it->is_string() && !it->get_ref<const std::string&>().empty()) return it->get<std::string>();
+            if (it->is_number()) return it->dump();
+        }
+    return {};
+}
+
+// (where under "#children" a child's own state is: its identity, then the component it uses - "0/3|switch",
+// "0/key:wifi|switch"; a repeated keyed child's item index after its key, "0/key:row.2|cell")
+static std::string ownKey(const std::string& path, const json& entry, int item)
+{
+    const std::string identity = entryIdentity(entry);
+    const std::string at = identity.empty() ? path : parentOf(path) + "/key:" + identity + (item >= 0 ? "." + std::to_string(item) : "");
+    return at + "|" + entry.value("use", std::string());
+}
+
+// (a child's own state: null - none)
+static const json* ownStateOf(const json& state, const std::string& path, const json& entry, int item)
+{
+    const auto own = state.find("#children");
+    if (own == state.end() || own->empty()) return nullptr;
+    const auto slot = own->find(ownKey(path, entry, item));
+    return slot == own->end() ? nullptr : &*slot;
+}
+
+static void ownState(const json& state, const std::string& path, const json& entry, int item, json& v)
+{
+    if (const json* own = ownStateOf(state, path, entry, item))
+        for (const auto& [k, x] : own->items()) v[k] = x;
+}
+
+static void entryBinds(const json& entry, const json& pv, json& v)
+{
+    if (const auto bs = entry.find("bind"); bs != entry.end() && bs->is_object())
+        for (const auto& [ck, p] : bs->items())
+            if (p.is_string())
+                if (const auto it = pv.find(p.get_ref<const std::string&>()); it != pv.end()) v[ck] = *it;
+}
+
+// (a repeated child: its item's fields, its index)
+static void itemFields(const json& entry, int item, const json& pv, json& v)
+{
+    if (item < 0) return;
+    v["index"] = item;
+    if (const json* it = itemOf(entry, item, pv); it && it->is_object() && entry.contains("bindItem"))
+        for (const auto& [ck, f] : entry["bindItem"].items())
+            if (f.is_string() && it->contains(f.get<std::string>())) v[ck] = (*it)[f.get<std::string>()];
+}
+
+static void rootBound(const json& bindings, const json& state, json& v)
+{
+    const bool literal = std::all_of(bindings.begin(), bindings.end(), [](const json& binding) { return binding.is_string(); });
+    // Literal addresses ignore the view; dynamic addresses keep the original snapshot.
+    const json addressView = literal ? json() : v;
+    for (const auto& [member, binding] : bindings.items()) {
+        const std::string key = rootBindingKey(binding, addressView);
+        if (!key.empty() && key != "#children")
+            if (const auto value = state.find(key); value != state.end()) v[member] = *value;
+    }
+}
+
+json Core::viewFrom(const Node& n, const json& pv) const
+{
+    if (n.path.empty()) return state;
+    if (bindsAll(*n.entry) && !rootBindings(*n.entry)) return pv;
+    json v = bindsAll(*n.entry) ? pv : n.def->value("state", json::object());
+    if (!bindsAll(*n.entry)) {
+        entryProps(*n.entry, v);
+        ownState(state, n.path, *n.entry, n.item, v);
+        entryBinds(*n.entry, pv, v);
+        itemFields(*n.entry, n.item, pv, v);
+    }
+    if (const auto bindings = rootBindings(*n.entry)) rootBound(*bindings, state, v);
+    return v;
+}
+
+// (one key of a source: v, where it has it)
+static void keyFrom(const json& from, const std::string& k, json& v)
+{
+    if (const auto it = from.find(k); it != from.end()) v = *it;
+}
+
+static void bindKey(const json& entry, const json& pv, const std::string& k, json& v)
+{
+    if (const auto bs = entry.find("bind"); bs != entry.end() && bs->is_object())
+        if (const auto p = bs->find(k); p != bs->end() && p->is_string()) keyFrom(pv, p->get_ref<const std::string&>(), v);
+}
+
+static void itemKey(const json& entry, int item, const json& pv, const std::string& k, json& v)
+{
+    if (item < 0) return;
+    if (k == "index") v = item;
+    if (const json* it = itemOf(entry, item, pv))
+        if (const auto bi = entry.find("bindItem"); it->is_object() && bi != entry.end())
+            if (const auto f = bi->find(k); f != bi->end() && f->is_string() && it->contains(f->get_ref<const std::string&>())) v = (*it)[f->get_ref<const std::string&>()];
+}
+
+// one key of a node's view, as viewFrom makes it - the last of its sources that has it (null: none has)
+json Core::viewKey(const Node& n, const json& pv, const std::string& k) const
+{
+    if (rootBindings(*n.entry)) {
+        const json view = viewFrom(n, pv);
+        const auto value = view.find(k);
+        return value == view.end() ? json() : *value;
+    }
+    if (bindsAll(*n.entry)) {
+        const auto it = pv.find(k);
+        return it == pv.end() ? json() : *it;
+    }
+    json v;
+    if (const auto st = n.def->find("state"); st != n.def->end() && st->is_object()) keyFrom(*st, k, v);
+    if (const auto pr = n.entry->find("props"); pr != n.entry->end() && pr->is_object()) keyFrom(*pr, k, v);
+    if (const json* own = ownStateOf(state, n.path, *n.entry, n.item)) keyFrom(*own, k, v);
+    bindKey(*n.entry, pv, k, v);
+    itemKey(*n.entry, n.item, pv, k, v);
+    return v;
+}
+
+const json Core::Node::noEntry = json::object();
+
+const json& Core::Node::view() const
+{
+    static const json none = json::object();
+    return viewP ? *viewP : none;
+}
+
+// a root key's share of what reads it: its fingerprint, as a root reference records it (0: no such key)
+uint64_t Core::rootKeyShare(const std::string& key) const
+{
+    const auto value = rootKeys_->find(key);
+    return value == rootKeys_->end() ? 0 : hashMix(value->second, 1);
+}
+
+// what a child's view is made from, key by key in order: its definition's state, its entry's props, its own state, what it
+// binds of its parent's view (with its parent's fingerprints), its item's
+struct Core::ViewSources {
+    const json& def;
+    const std::string& path;
+    const json& entry;
+    int item;
+    const json& parentView;
+    const std::map<std::string, uint64_t>& parentKeys;
+};
+
+// (each of a child's view's keys with its fingerprint, as viewFrom makes them - a key twice: the later wins, as in its view)
+template <class F> void Core::eachViewKey(const ViewSources& v, const F& f) const
+{
+    if (const auto st = v.def.find("state"); st != v.def.end() && st->is_object())
+        for (const auto& [k, x] : st->items()) f(k, hashJson(x));
+    if (const auto pr = v.entry.find("props"); pr != v.entry.end() && pr->is_object())
+        for (const auto& [k, x] : pr->items()) f(k, hashJson(x));
+    if (const json* own = ownStateOf(state, v.path, v.entry, v.item))
+        for (const auto& [k, x] : own->items()) f(k, hashJson(x));
+    eachBoundKey(v, f);
+    if (v.item >= 0) eachItemKey(v, f);
+}
+
+// (what a child binds of its parent's view: each key with its parent's fingerprint of it)
+template <class F> void Core::eachBoundKey(const ViewSources& v, const F& f)
+{
+    const auto bs = v.entry.find("bind");
+    if (bs == v.entry.end() || !bs->is_object()) return;
+    for (const auto& [ck, p] : bs->items())
+        if (p.is_string())
+            if (const auto pv = v.parentView.find(p.get_ref<const std::string&>()); pv != v.parentView.end()) {
+                const auto it = v.parentKeys.find(p.get_ref<const std::string&>());
+                f(ck, it != v.parentKeys.end() ? it->second : hashJson(*pv));
+            }
+}
+
+// (a repeated child's: its index, and the fields of its item it binds)
+template <class F> void Core::eachItemKey(const ViewSources& v, const F& f)
+{
+    static const std::string index = "index";
+    f(index, (size_t)v.item * 2654435761u + 7);
+    const std::string each = v.entry.value("each", std::string());
+    if (v.parentView.contains(each) && v.parentView[each].is_array() && v.item < (int)v.parentView[each].size()) {
+        const json& it = v.parentView[each][(size_t)v.item];
+        if (const auto bi = v.entry.find("bindItem"); it.is_object() && bi != v.entry.end())
+            for (const auto& [ck, f2] : bi->items())
+                if (f2.is_string() && it.contains(f2.get_ref<const std::string&>())) f(ck, hashJson(it[f2.get_ref<const std::string&>()]));
+    }
+}
+
+Core::ViewOut Core::makeView(const json& def, const std::string& path, const json& entry, int item, const ViewOut* parent)
+{
+    OOIDGET_UI_TRACE("core.makeView");
+    diagnostics::CorePhaseScope phaseTrace("core.instance.view", path);
+    if (path.empty() || !parent) return rootView();
+    // A root view already contains its same-named root references. Sharing it
+    // preserves the entry's write-back mapping without copying the entire state.
+    const auto rootRefs = rootBindings(entry);
+    const auto redundantRootRefs = [&] {
+        if (parent->view.get() != &state) return false;
+        for (const auto& [member, binding] : rootRefs->items())
+            if (!binding.is_string() || binding.get_ref<const std::string&>() != member) return false;
+        return true;
+    };
+    if (bindsAll(entry) && (!rootRefs || redundantRootRefs())) {   // (all of its parent's: its parent's view and keys themselves)
+        ViewOut o;
+        o.view = parent->view;
+        o.keys = parent->keys;
+        o.hash = hashMix(parent->hash, hashText("*"));
+        return o;
+    }
+    if (rootRefs) return rootBoundView(def, path, entry, item, *parent);
+    return childView({ def, path, entry, item, *parent->view, *parent->keys });
+}
+
+// a root key's share of the root's hash: the root's hash is a sum over its keys, each key's share taken out and put back
+// only when it changes, so an unchanged key's name is not hashed again
+static uint64_t rootShare(const std::string& k, uint64_t fingerprint) { return hashMix(hashText(k), fingerprint); }
+
+// the root's: the state itself - not copied - its keys' fingerprints kept in the same map each frame, updated in place.
+// A host that reports its writes has only those keys fingerprinted again; any other has the whole state walked
+Core::ViewOut Core::rootView()
+{
+    OOIDGET_UI_TRACE("core.makeView.root");
+    ++rootFrame_;
+    changedRootKeys_.clear();
+    if (reportsChanges && !walkWhole_) {
+        for (const auto& key : reported_) refreshRootKey(key);
+        if (verifyChanges) walkRootKeys(true);
+    } else {
+        walkRootKeys(false);
+        for (const auto& key : changedRootKeys_) stampKey(key);   // (changes found, not reported: their versions raised)
+    }
+    reported_.clear();
+    walkWhole_ = !reportsChanges;
+    const auto own = state.find("#children");
+    const uint64_t ownHash = own != state.end() ? hashJson(*own) : 0;
+    childStateChanged_ = ownHash != childStateHash_;
+    childStateHash_ = ownHash;
+    ViewOut o;
+    o.hash = hashMix(kHashSeed, rootHashSum_);
+    o.keys = rootKeys_;
+    o.view = std::shared_ptr<const json>(std::shared_ptr<const json>(), &state);
+    return o;
+}
+
+// a root key's fingerprint changed (or it came or went): in this frame's list, and in the misses when a reporting host's
+// walk found it unreported
+void Core::rootKeyChanged(const std::string& key, bool missed)
+{
+    changedRootKeys_.push_back(key);
+    if (!missed) return;
+    defaultsHeld_ = false;   // (a write missed may have been an erase)
+    missedChanges.push_back(key);
+    stampKey(key);
+}
+
+// The state and the kept fingerprints are both ordered by key, so they are walked side by side - a key added, changed or
+// gone found in one pass, no lookups. verifying: after the reported keys' update, so what it finds was missed
+void Core::walkRootKeys(bool verifying)
+{
+    auto& keys = *rootKeys_;
+    const auto gone = [&](std::map<std::string, uint64_t>::iterator at) {
+        rootKeyChanged(at->first, verifying);
+        rootHashSum_ -= rootShare(at->first, at->second);
+        return keys.erase(at);
+    };
+    auto at = keys.begin();
+    for (const auto& [k, v] : state.items()) {
+        if (k == "#children") continue;
+        while (at != keys.end() && at->first < k) at = gone(at);
+        const uint64_t fingerprint = hashJson(v);
+        if (at != keys.end() && at->first == k) {
+            if (at->second != fingerprint) {
+                rootKeyChanged(k, verifying);
+                rootHashSum_ += rootShare(k, fingerprint) - rootShare(k, at->second);
+                at->second = fingerprint;
+            }
+        } else {
+            at = keys.emplace_hint(at, k, fingerprint);
+            rootKeyChanged(k, verifying);
+            rootHashSum_ += rootShare(k, fingerprint);
+        }
+        ++at;
+    }
+    while (at != keys.end()) at = gone(at);
+}
+
+// one reported key's fingerprint made again from the state: a change listed only where it differs (a key reported twice
+// is listed once)
+void Core::refreshRootKey(const std::string& key)
+{
+    if (key == "#children") return;
+    auto& keys = *rootKeys_;
+    const auto value = state.find(key);
+    const auto at = keys.find(key);
+    if (value == state.end()) {
+        if (at == keys.end()) return;
+        rootHashSum_ -= rootShare(key, at->second);
+        keys.erase(at);
+        rootKeyChanged(key, false);
+        return;
+    }
+    const uint64_t fingerprint = hashJson(*value);
+    if (at != keys.end() && at->second == fingerprint) return;
+    rootHashSum_ += rootShare(key, fingerprint) - (at != keys.end() ? rootShare(key, at->second) : 0);
+    keys.insert_or_assign(at, key, fingerprint);
+    rootKeyChanged(key, false);
+}
+
+// A child with root references (bindRoot). Literal root addresses and selected ordinary bindings have known inputs: a
+// static one - no inherited view, no item - reuses its view before copying default state (which can contain large tables).
+// Dynamic addresses, inherited views and repeated items retain the full path: the view made, its addresses resolved.
+Core::ViewOut Core::rootBoundView(const json& def, const std::string& path, const json& entry, int item, const ViewOut& parent)
+{
+    const auto& bindings = *rootBindings(entry);
+    const bool staticRoot = !bindsAll(entry) && item < 0 && !entry.contains("bindItem") && !entry.contains("each") &&
+                            std::all_of(bindings.begin(), bindings.end(), [](const json& binding) { return binding.is_string(); });
+    ooidget_ui::trace::Scope rootViewTrace(staticRoot ? "core.makeView.root.static" : "core.makeView.root.general", &path);
+    uint64_t inputs = 0;
+    uint64_t localInputs = 0;
+    auto& cached = viewCache_[path];
+    if (staticRoot && staticRootKept(cached, def, path, entry, parent, inputs, localInputs)) {   // (its view as its cache holds it, current this frame)
+        cached.staticRootFrame = rootFrame_;
+        ViewOut o;
+        o.view = cached.view;
+        o.keys = cached.keys;
+        o.hash = cached.hash;
+        o.rootRefs = cached.staticRootRefs;
+        return o;
+    }
+    cached.staticRootValid = false;
+    OOIDGET_UI_TRACE("core.makeView.root.resolve");
+    const json& pvj = *parent.view;
+    Node probe;
+    probe.def = &def;
+    probe.path = path;
+    probe.entry = &entry;
+    probe.item = item;
+    json view = viewFrom(probe, pvj);
+    const bool literal = std::all_of(bindings.begin(), bindings.end(), [](const json& binding) { return binding.is_string(); });
+    json ordinary;
+    if (!literal) {
+        json ordinaryEntry = entry;
+        ordinaryEntry.erase("bindRoot");
+        probe.entry = &ordinaryEntry;
+        ordinary = viewFrom(probe, pvj);
+    }
+    const auto refs = rootRefsOf(bindings, ordinary);
+    auto keys = std::make_shared<std::map<std::string, uint64_t>>();
+    uint64_t hash = kHashSeed;
+    for (const auto& [key, value] : view.items()) {
+        const auto h = hashJson(value);
+        (*keys)[key] = h;
+        hash = hashMix(hash, hashText(key));
+        hash = hashMix(hash, h);
+    }
+    if (!cached.view || cached.hash != hash) {
+        cached.view = std::make_shared<const json>(std::move(view));
+        cached.keys = keys;
+        cached.hash = hash;
+        cached.sources = keys->size();
+    }
+    if (staticRoot) {
+        cached.staticRootValid = true;
+        cached.staticRootInputs = inputs;
+        cached.staticRootLocalInputs = localInputs;
+        cached.staticRootFrame = rootFrame_;
+        cached.staticRootRefs = refs;
+    }
+    ViewOut o;
+    o.rootRefs = refs;
+    o.view = cached.view;
+    o.keys = cached.keys;
+    o.hash = cached.hash;
+    return o;
+}
+
+// (the root keys a child's addresses name - evaluated from its ordinary view, when they are expressions - each with its share)
+std::shared_ptr<const std::map<std::string, uint64_t>> Core::rootRefsOf(const json& bindings, const json& ordinaryView) const
+{
+    auto refs = std::make_shared<std::map<std::string, uint64_t>>();
+    for (const auto& [member, binding] : bindings.items()) {
+        const std::string key = rootBindingKey(binding, ordinaryView);
+        if (!key.empty() && key != "#children") (*refs)[key] = rootKeyShare(key);
+    }
+    return refs;
+}
+
+// (a static root child kept, its cache current - true - or its inputs: its local ones - its definition, entry, own state and
+// ordinary bindings - and those with the root keys it addresses. The order of these checks is the fast path's: cheapest first)
+bool Core::staticRootKept(ViewCache& cached, const json& def, const std::string& path, const json& entry, const ViewOut& parent, uint64_t& inputs, uint64_t& localInputs)
+{
+    const uint64_t defHash = defHashOf(def);
+    if (staticRootCurrent(cached, entry, parent, defHash)) return true;
+    OOIDGET_UI_TRACE("core.makeView.root.inputs");
+    inputs = localInputs = staticRootLocalInputs(cached, path, entry, parent, defHash);
+    if (staticRootUntouched(cached, localInputs)) return true;
+    for (const auto& [member, binding] : rootBindings(entry)->items()) {
+        const auto& key = binding.get_ref<const std::string&>();
+        if (key.empty() || key == "#children") continue;
+        inputs = hashMix(inputs, rootKeyShare(key));
+    }
+    if (cached.staticRootValid && cached.staticRootInputs == inputs && cached.view) {
+        cached.staticRootLocalInputs = localInputs;
+        return true;
+    }
+    return false;
+}
+
+// (a root child as it was last frame - the same entry, definition and own state, and none of the root keys it binds, by root
+// address or ordinary binding, changed: it keeps its view without hashing its inputs again)
+bool Core::staticRootCurrent(const ViewCache& cached, const json& entry, const ViewOut& parent, uint64_t defHash) const
+{
+    return cached.staticRootValid && cached.view && cached.staticRootRefs && cached.staticRootFrame + 1 == rootFrame_ && parent.keys.get() == rootKeys_.get() && !childStateChanged_ &&
+           parent.definitionHash && cached.entry == &entry && cached.entryOwnerHash == parent.definitionHash && cached.defHash == defHash && !readsChanged(nullptr, *cached.staticRootRefs, entry);
+}
+
+// (its local inputs as they were, current this frame - or the last, none of the root keys it addresses changed since)
+bool Core::staticRootUntouched(const ViewCache& cached, uint64_t localInputs) const
+{
+    if (!cached.staticRootValid || cached.staticRootLocalInputs != localInputs || !cached.view || !cached.staticRootRefs) return false;
+    if (cached.staticRootFrame == rootFrame_) return true;
+    return cached.staticRootFrame + 1 == rootFrame_ && std::none_of(changedRootKeys_.begin(), changedRootKeys_.end(), [&](const std::string& key) { return cached.staticRootRefs->contains(key); });
+}
+
+// (a static root child's local inputs: its definition and entry - the entry's hash kept while its owner's is the same -,
+// its own state, what its ordinary bindings read of its parent's view)
+uint64_t Core::staticRootLocalInputs(ViewCache& cached, const std::string& path, const json& entry, const ViewOut& parent, uint64_t defHash)
+{
+    // The parent definition owns this entry. Its content fingerprint
+    // also covers in-place edits and state-selected layout profiles.
+    if (!parent.definitionHash || cached.entry != &entry || cached.entryOwnerHash != parent.definitionHash) {
+        cached.entry = &entry;
+        cached.entryOwnerHash = parent.definitionHash;
+        cached.entryHash = hashJson(entry);
+    }
+    cached.defHash = defHash;
+    uint64_t inputs = hashMix(defHash, cached.entryHash);
+    if (const json* own = ownStateOf(state, path, entry, -1)) inputs = hashMix(inputs, hashMix(hashJson(*own), 1));   // (a static one: no item)
+    const json& pvj = *parent.view;
+    const auto& pk = *parent.keys;
+    if (const auto ordinary = entry.find("bind"); ordinary != entry.end() && ordinary->is_object())
+        for (const auto& [member, source] : ordinary->items())
+            if (source.is_string()) {
+                const auto& key = source.get_ref<const std::string&>();
+                const auto value = pvj.find(key);
+                if (value == pvj.end()) inputs = hashMix(inputs, 0);
+                else {
+                    const auto fingerprint = pk.find(key);
+                    inputs = hashMix(inputs, hashMix(fingerprint == pk.end() ? hashJson(*value) : fingerprint->second, 1));
+                }
+            }
+    return inputs;
+}
+
+// A child's view: its fingerprint streamed - no map made - from what it is made of; unchanged, last frame's view and keys
+// as they were; changed, patched in place where it can be, else made anew
+Core::ViewOut Core::childView(const ViewSources& v)
+{
+    ViewOut o;
+    {
+        OOIDGET_UI_TRACE("core.makeView.fingerprint");
+        uint64_t hsh = kHashSeed;
+        eachViewKey(v, [&](const std::string& k, uint64_t x) {
+            hsh = hashMix(hsh, hashText(k));
+            hsh = hashMix(hsh, x);
+        });
+        o.hash = hsh;
+    }
+    ViewCache& c = viewCache_[v.path];
+    c.staticRootValid = false;
+    if (c.view && c.keys && c.hash == o.hash) {
+        o.view = c.view;
+        o.keys = c.keys;
+        return o;
+    }
+    Node probe;
+    probe.def = &v.def;
+    probe.path = v.path;
+    probe.entry = &v.entry;
+    probe.item = v.item;
+    if (!patchView(c, v, probe, o.hash)) {
+        auto keys = std::make_shared<std::map<std::string, uint64_t>>();
+        size_t sources = 0;
+        eachViewKey(v, [&](const std::string& k, uint64_t x) {
+            (*keys)[k] = x;
+            ++sources;
+        });
+        c.hash = o.hash;
+        c.view = std::make_shared<const json>(viewFrom(probe, v.parentView));
+        c.keys = keys;
+        c.sources = sources;
+    }
+    o.view = c.view;
+    o.keys = c.keys;
+    return o;
+}
+
+// (changed, its keys the same and its view and keys held by no more than its cache and its node: the keys that moved
+// written into both in place - a view binding a thousand keys, one of them moving each frame, is not made anew each
+// frame. A key not there, or not as many as before: its keys changed - false, made anew)
+bool Core::patchView(ViewCache& c, const ViewSources& v, const Node& probe, uint64_t hash)
+{
+    if (!c.view || !c.keys || c.view.use_count() > 2 || c.keys.use_count() > 2) return false;
+    OOIDGET_UI_TRACE("core.makeView.patch");
+    auto& keys = const_cast<std::map<std::string, uint64_t>&>(*c.keys);   // (made here, shared with no one else - as counted)
+    std::vector<const std::string*> moved;
+    size_t count = 0;
+    bool same = true;
+    eachViewKey(v, [&](const std::string& k, uint64_t x) {
+        ++count;
+        if (!same) return;
+        const auto it = keys.find(k);
+        if (it == keys.end()) {
+            same = false;
+            return;
+        }
+        if (it->second != x) {
+            it->second = x;
+            moved.push_back(&it->first);
+        }
+    });
+    if (!same || count != c.sources) return false;
+    json& view = const_cast<json&>(*c.view);
+    for (const std::string* k : moved) {
+        json x = viewKey(probe, v.parentView, *k);
+        if (x.is_null()) view.erase(*k);
+        else view[*k] = std::move(x);
+    }
+    c.hash = hash;
+    return true;
+}
+
+// (the profile a "layoutProfile" names: its name as written, else its expression's value - "" none)
+std::string Core::profileName(const json& def, const json& profiles, const json& view, const std::string& source, Rect box, float zoom)
+{
+    if (profiles.contains(source)) return source;
+    std::string name;
+    const json u = { { "w", box.w / zoom }, { "h", box.h / zoom } };
+    if (const auto f = wexpr::cached(source)) {
+        const auto value = (*f)(wexpr::Scope{ &view, &u, nullptr });
+        if (value.k != wexpr::Val::Undef && value.k != wexpr::Val::Null) name = value.toString();
+    } else {
+        const std::string value = js(ensureScript(def), "__layoutProfile", json::array({ view, u, json::object() }).dump(), { "s, ui, m", source });
+        const json result = json::parse(value.empty() ? "null" : value, nullptr, false);
+        if (result.is_string()) name = result.get<std::string>();
+    }
+    return name;
+}
+
+const json& Core::profiledDef(const json& def, const json& view, Rect box, float zoom)
+{
+    const auto profiles = def.find("layoutProfiles"), selection = def.find("layoutProfile");
+    if (profiles == def.end() || !profiles->is_object() || selection == def.end() || !selection->is_string()) return def;
+    const std::string name = profileName(def, *profiles, view, selection->get<std::string>(), box, zoom);
+    if (name.empty() || !profiles->contains(name)) return def;
+    const uint64_t hash = defHashOf(def);
+    auto& cached = profiled_[{ &def, name }];
+    if (cached.second.is_null() || cached.first != hash) {
+        json result;
+        std::string why;
+        if (!layout::applyProfile(def, name, result, why)) error = why;
+        cached = { hash, std::move(result) };
+    }
+    return cached.second;
+}
+
+const std::unordered_set<std::string>& Core::subtreeRefsOf(Node& n)
+{
+    if (!n.subtreeRefs) {
+        auto refs = std::make_shared<std::unordered_set<std::string>>();
+        if (n.rootRefs)
+            for (const auto& [key, hash] : *n.rootRefs) refs->insert(key);
+        for (auto& child : n.kids)
+            if (!child.hidden) {
+                const auto& below = subtreeRefsOf(child);
+                refs->insert(below.begin(), below.end());
+            }
+        n.subtreeRefs = std::move(refs);
+    }
+    return *n.subtreeRefs;
+}
+
+namespace {
+using KeySet = std::unordered_set<std::string>;
+
+// (the state keys one value reads, added to keys: true when that is known - a number, or an expression the evaluator
+// compiles reading s.name only; false for one the script evaluates, or one reading s some other way)
+bool addReads(const json& v, KeySet& keys)
+{
+    if (!v.is_string()) return true;
+    const auto* r = wexpr::readsOf(v.get_ref<const std::string&>());
+    if (!r || r->all) return false;
+    keys.insert(r->keys.begin(), r->keys.end());
+    return true;
+}
+
+bool addEachReads(const json& o, KeySet& keys)
+{
+    return !o.is_object() || std::all_of(o.begin(), o.end(), [&](const json& v) { return addReads(v, keys); });
+}
+
+// (what a child entry's place reads: its when, basis, x, y and frame; false for a repeated one, laid out by its count and
+// its own views)
+bool addEntryReads(const json& e, KeySet& keys)
+{
+    if (e.contains("each")) return false;
+    for (const char* k : { "when", "basis", "x", "y" })
+        if (const auto v = e.find(k); v != e.end() && !addReads(*v, keys)) return false;
+    const auto f = e.find("frame");
+    return f == e.end() || addEachReads(*f, keys);
+}
+
+// (a layout that keeps state of its own - arranged, in regions, virtual: never held)
+bool layoutKeepsState(const json& def)
+{
+    if (flag(def, "virtual")) return true;
+    const auto L = def.find("layout");
+    return L != def.end() && L->is_object() && (L->contains("arrange") || L->contains("regions"));
+}
+}   // namespace
+
+const std::unordered_set<std::string>* Core::layoutReadsOf(const json& def)
+{
+    const uint64_t hash = defHashOf(def);
+    auto& [madeFrom, reads] = layoutReads_[&def];
+    if (madeFrom == hash && madeFrom) return reads.get();
+    madeFrom = hash;
+    reads.reset();
+    if (layoutKeepsState(def)) return nullptr;
+    auto keys = std::make_shared<KeySet>();
+    if (const auto sc = def.find("scroll"); sc != def.end() && !addEachReads(*sc, *keys)) return nullptr;
+    const auto children = def.find("children");
+    if (children != def.end() && children->is_array() && !std::all_of(children->begin(), children->end(), [&](const json& e) { return addEntryReads(e, *keys); })) return nullptr;
+    reads = std::move(keys);
+    return reads.get();
+}
+
+Core::ViewCache* Core::heldView(const Node& k, const json& def, const json& entry, uint64_t ownerHash)
+{
+    const auto c = viewCache_.find(k.path);
+    if (c == viewCache_.end()) return nullptr;
+    auto& cached = c->second;
+    const bool current = cached.staticRootValid && cached.staticRootRefs && cached.staticRootFrame + 1 == rootFrame_ && cached.view == k.viewP;
+    const bool same = cached.entry == &entry && cached.entryOwnerHash == ownerHash && cached.defHash == defHashOf(def);
+    return current && same ? &cached : nullptr;
+}
+
+// (a key that changed this frame read by subtree - when there is one - or bound: by root address, or by the entry's ordinary binding)
+bool Core::readsChanged(const std::unordered_set<std::string>* subtree, const std::map<std::string, uint64_t>& bound, const json& entry) const
+{
+    const auto bind = entry.find("bind");
+    const auto binds = [&](const std::string& key) {
+        return bind != entry.end() && bind->is_object() &&
+               std::any_of(bind->begin(), bind->end(), [&](const json& source) { return source.is_string() && source.get_ref<const std::string&>() == key; });
+    };
+    return std::any_of(changedRootKeys_.begin(), changedRootKeys_.end(), [&](const std::string& key) { return (subtree && subtree->contains(key)) || bound.contains(key) || binds(key); });
+}
+
+bool Core::untouched(Node& k, const json& def, const json& entry, uint64_t ownerHash)
+{
+    // (current last frame, its view reused then by the root-binding path, and still the same definition and entry)
+    if (childStateChanged_ || !k.buildKey || k.def != &def || k.laidOut + 1 != rootFrame_ || k.referencesFrame + 1 != rootFrame_) return false;
+    ViewCache* cached = heldView(k, def, entry, ownerHash);
+    // (and no key that changed is one its subtree reads, or one its view binds - by root address or ordinary binding)
+    if (!cached || readsChanged(&subtreeRefsOf(k), *cached->staticRootRefs, entry)) return false;
+    cached->staticRootFrame = rootFrame_;
+    k.referencesFrame = k.laidOut = rootFrame_;
+    ++subtreesKept;
+    return true;
+}
+
+// A node being built: its definition and path, its box and zoom, its view (s), its size in its own units, the ui its layout
+// reads (u: w and h; presentation and detail, the one its parent arranged it in; its layout profile), and its children -
+// each entry once, or once an item of its array - with their views, whether hidden, and its scroll
+struct Core::BuildPass {
+    using Kid = ListedKid;
+    Node& n;
+    const json& def;
+    const std::string& path;
+    const Rect r;
+    const float z;
+    const json& s;
+    const double W, H;
+    json u;
+    std::vector<Kid> kids;
+    std::vector<ViewOut> vouts;
+    std::vector<bool> hidden;
+    json sc;
+    double sx = 0, sy = 0;
+    bool virt = false;   // (a long list: only the children it shows are built)
+    BuildPass(Node& node, const json& d, const std::string& p, Rect box, float zoom)
+        : n(node), def(d), path(p), r(box), z(zoom), s(*node.viewP), W(box.w / zoom), H(box.h / zoom), u({ { "w", W }, { "h", H } })
+    {
+        if (const auto pr = def.find("__presentation"); pr != def.end()) {
+            u["presentation"] = (*pr)["id"];
+            u["detail"] = (*pr)["detail"];
+        }
+        if (def.contains("__layoutProfile")) u["layoutProfile"] = def["__layoutProfile"];
+    }
+    const json& views(size_t i) const { return *vouts[i].view; }
+    const json& basisView(size_t i) const { return kids[i].item >= 0 ? views(i) : s; }   // (what a child's basis reads: a repeated one's own view)
+};
+
+// A container's regions laid out: declared in order, each by its id (names), those shown - their when true - as items of a
+// column, their boxes (rectangles); each region's plan - its layout, its track set, the children shown in it as items - and
+// the widths auto tracks share across regions using the same track set and width
+struct Core::RegionLayout {
+    struct Plan {
+        size_t index;
+        std::array<double, 4> box;
+        json layout;
+        std::string track;
+        std::vector<size_t> shown;
+        std::vector<layout::Item> items;
+    };
+    const json& declared;
+    std::map<std::string, size_t> names;
+    std::vector<size_t> shownRegions;
+    std::vector<layout::Item> regionItems;
+    std::map<size_t, std::array<double, 4>> rectangles;
+    std::vector<Plan> plans;
+    std::map<std::tuple<std::string, double, double>, std::vector<double>> shared;
+};
+
+// (a collapsing child's opacity: its share of its room above least, squared - faint as it goes)
+static float collapsedOpacity(double fade, double least) { return fade < 1 ? (float)std::pow(std::max(0.0, (fade - least) / (1 - least)), 2) : 1.f; }
+
+namespace {
+// (a draw node moved by dx, dy - a node laid out the same elsewhere: a scroll moved it - each op's place with it)
+void moveRect(Rect& r, float dx, float dy)
+{
+    r.x += dx;
+    r.y += dy;
+}
+void moveNode(DrawNode& n, float dx, float dy);
+void moveOp(DrawOp& op, float dx, float dy)
+{
+    moveRect(op.rect, dx, dy);
+    if (auto* s = std::get_if<ShapeOp>(&op.as)) {
+        moveRect(s->box, dx, dy);
+        moveRect(s->clip, dx, dy);
+        for (size_t i = 0; i + 1 < s->outline.size(); i += 2) {
+            s->outline[i] += dx;
+            s->outline[i + 1] += dy;
+        }
+    } else if (auto* t = std::get_if<TextOp>(&op.as)) moveRect(t->box, dx, dy);
+    else if (auto* r = std::get_if<RunsOp>(&op.as)) {
+        for (auto& g : r->glyphs) moveRect(g.at, dx, dy);
+        for (auto& f : r->fills) moveRect(f.r, dx, dy);
+        moveRect(r->clipBox, dx, dy);
+    } else if (auto* g = std::get_if<GroupOp>(&op.as); g && g->node) {
+        auto moved = std::make_shared<DrawNode>(*g->node);
+        moveNode(*moved, dx, dy);
+        g->node = std::move(moved);
+    }   // (an SVG's texts, an image, the host's ops: placed by the op's rect)
+}
+DrawSegments movedSegments(const DrawSegments& segs, float dx, float dy)
+{
+    DrawSegments out = segs;
+    for (auto& s : out)
+        if (s.ops) {
+            auto ops = std::make_shared<DrawOps>(*s.ops);
+            for (auto& op : *ops) moveOp(op, dx, dy);
+            s.ops = std::move(ops);
+        }
+    return out;
+}
+void moveNode(DrawNode& n, float dx, float dy)
+{
+    moveRect(n.rect, dx, dy);
+    if (n.body) n.body = std::make_shared<const DrawSegments>(movedSegments(*n.body, dx, dy));
+    n.text = movedSegments(n.text, dx, dy);
+    for (auto& k : n.kids) moveNode(k, dx, dy);
+}
+// (a place's fraction of a device pixel, exactly - negative places too: two places share it only a whole number of device
+// pixels apart, and are snapped to the pixels alike; no bucket of nearby fractions, which could straddle a snap's edge)
+float devicePhase(float v, float scale)
+{
+    const float d = v * scale;
+    return d - std::floor(d);
+}
+}
+
+// (what a node's children's places are worked out from - its definition, path, box and zoom, the children's own states and
+// the frame's settings: its layout's key. With its view, its build key. Of its place, its fraction of a device pixel alone:
+// moved whole pixels - scrolled - it is laid out the same, its subtree kept and moved there - moveBuilt)
+uint64_t Core::layoutKeyOf(const json& def, const std::string& path, Rect r, float z)
+{
+    uint64_t lk = hashMix(defHashOf(def), ownHash_);
+    lk = hashMix(lk, hashText(path));
+    for (const float v : { devicePhase(r.x, pixelScale_), devicePhase(r.y, pixelScale_), r.w, r.h, z }) lk = hashMix(lk, hashFloat(v));
+    if (envHash_) lk = hashMix(lk, envHash_);
+    if (resizing) lk = hashMix(lk, 1);   // (a resize's end: arranged containers settle to their best, so nothing built during it is kept)
+    if (!glideFrom_.empty()) lk = hashMix(lk, hashFloat(glideE_));
+    return lk;
+}
+
+// (every root key a subtree read - it and its shown descendants - as it read it)
+bool Core::referencesCurrent(const Node& node) const
+{
+    if (node.rootRefs)
+        for (const auto& [key, hash] : *node.rootRefs)
+            if (rootKeyShare(key) != hash) return false;
+    for (const auto& child : node.kids)
+        if (!child.hidden && !referencesCurrent(child)) return false;
+    return true;
+}
+
+// (checked last frame and none of the keys changed since read anywhere in it: still current, with no walk)
+bool Core::referencesUnchanged(Node& n)
+{
+    if (!n.referencesFrame || n.referencesFrame + 1 != rootFrame_) return false;
+    if (changedRootKeys_.empty()) return true;
+    const auto& refs = subtreeRefsOf(n);
+    return std::none_of(changedRootKeys_.begin(), changedRootKeys_.end(), [&](const std::string& key) { return refs.contains(key); });
+}
+
+// (its subtree kept as it was built: this frame's view, entry and item its own)
+void Core::keepBuilt(Node& n, const json& entry, int item, const ViewOut& vo)
+{
+    n.referencesFrame = rootFrame_;
+    if (n.rootRefs != vo.rootRefs) n.subtreeRefs.reset();
+    n.rootRefs = vo.rootRefs;
+    n.viewP = vo.view;
+    n.viewHash = vo.hash;
+    n.keyHash = vo.keys;
+    n.entry = &entry;
+    n.item = item;
+    n.hidden = false;
+    n.overlay = flag(entry, "overlay");
+    n.laidOut = rootFrame_;
+    ++subtreesKept;
+}
+
+// (its layout as last frame left it - the same layout key and definition, at the same place, laid out then, no glide on its way)
+bool Core::laidOutLastFrame(const Node& n, const json& def, uint64_t lk, Rect r) const
+{ return n.layoutKey == lk && n.r.x == r.x && n.r.y == r.y && n.laidOut && n.laidOut + 1 == rootFrame_ && n.def == &def && glideFrom_.empty(); }
+
+// (a subtree kept as built, moved by dx, dy: its nodes' boxes - the hidden's too -, their last evaluations and the places
+// they drew; what each kept of its own, Retained, moved as it is evaluated - Retained::At)
+void Core::moveBuilt(Node& n, float dx, float dy)
+{
+    if (dx == 0 && dy == 0) return;
+    n.r.x += dx;
+    n.r.y += dy;
+    moveNode(n.evaluated.d, dx, dy);
+    for (auto& d : n.evaluated.drawn) moveRect(d.r, dx, dy);
+    for (auto& k : n.kids) moveBuilt(k, dx, dy);
+}
+
+namespace {
+// (build's last act: each child as it leaves them - built again or kept, its entry, item and fade set - numbered anew, so
+// evaluated again; not when its layout was held, a child then numbered anew only where its own view was made anew)
+template <class N> struct Renumber {
+    N& n;
+    uint64_t& serial;
+    bool all = true;
+    ~Renumber()
+    {
+        if (all)
+            for (auto& k : n.kids) k.built = ++serial;
+    }
+};
+}
+
+void Core::build(Node& n, const json& sourceDef, const std::string& path, const json& entry, int item, const ViewOut& vo, Rect r, float z)
+{
+    const json& def = profiledDef(sourceDef, *vo.view, r, z);
+    ooidget_ui::trace::Scope buildTrace("core.build", &path);
+    diagnostics::CorePhaseScope phaseTrace("core.instance.build", path);
+    // (its subtree kept as it was built when what it was built from is the same: its definition, its view - every key -,
+    // its box and zoom, and the children's own states; a change anywhere else costs it nothing)
+    // (its layout's key: all of that but its view - the same, and its layout reading none of the keys that changed, its
+    // children keep their places)
+    const uint64_t lk = layoutKeyOf(def, path, r, z);
+    const uint64_t bk = hashMix(lk, vo.hash);
+    const bool referencesKept = referencesUnchanged(n);
+    if (n.buildKey == bk && n.def == &def && n.path == path && (referencesKept || referencesCurrent(n))) {
+        moveBuilt(n, r.x - n.r.x, r.y - n.r.y);   // (the same but moved whole pixels: scrolled)
+        keepBuilt(n, entry, item, vo);
+        return;
+    }
+    // (its layout as last frame left it, read before this build changes it)
+    const bool layoutHeld = laidOutLastFrame(n, def, lk, r);
+    const float heldW = n.contentW, heldH = n.contentH;
+    n.layoutKey = lk;
+    n.laidOut = rootFrame_;
+    n.referencesFrame = 0;
+    n.subtreeRefs.reset();
+    n.buildKey = bk;
+    ++subtreesBuilt;
+    // (changed: it, and each child as this leaves it - built again or kept, its entry, item and fade set here - evaluated again)
+    n.built = ++buildSerial_;
+    Renumber<Node> renumber{ n, buildSerial_ };
+    const Grid heldGrid = path.empty() ? rootGrid_ : Grid{};
+    if (path.empty()) rootGrid_ = {};   // (the root built again: its grid, if it has one, set as it is laid out)
+    // (its children kept, not cleared: each is built again only where what it was built from changed - a value moving at the
+    // root rebuilds the parts that read it, not the whole tree under it)
+    n.def = &def;
+    n.path = path;
+    n.r = r;
+    n.z = z;
+    n.entry = &entry;
+    n.item = item;
+    n.hidden = false;
+    n.contentW = n.contentH = 0;
+    n.overlay = flag(entry, "overlay");
+    n.scriptKey = ensureScript(def);
+    n.defKey = defKeyOf(def, n.scriptKey);
+    n.viewP = vo.view;
+    n.viewHash = vo.hash;
+    n.keyHash = vo.keys;
+    n.rootRefs = vo.rootRefs;
+    BuildPass b(n, def, path, r, z);
+    listChildren(b);
+    if (layoutHeld && layoutHolds(b)) {
+        renumber.all = false;
+        holdLayout(b, heldW, heldH, heldGrid);
+        return;
+    }
+    layOut(b);
+}
+
+// (the children listed for a node still its children: listed under its definition, each repeated entry's array as long)
+bool Core::listedStill(const BuildPass& b, const ListedKids& l) const
+{
+    if (l.def != &b.def) return false;
+    return std::all_of(l.each.begin(), l.each.end(), [&](const auto& each) {
+        const auto items = b.s.find((*each.first)["each"].template get_ref<const std::string&>());
+        return (items != b.s.end() && items->is_array() ? items->size() : 0) == each.second;
+    });
+}
+
+// (its children: each entry once, or once an item of its array, resolved in the scope it is used in; an unknown one left
+// out. As last listed while the definitions are held and its own are the same - listedStill)
+void Core::listChildren(BuildPass& b)
+{
+    ListedKids* listed = listsHeld_ ? &listed_[b.path] : nullptr;
+    if (listed && listedStill(b, *listed)) {
+        b.kids = listed->kids;
+        return;
+    }
+    ListedKids made{ &b.def, {}, {} };
+    static const json noKids = json::array();
+    const json& children = b.def.contains("children") ? b.def["children"] : noKids;
+    for (size_t i = 0; i < children.size(); ++i) {
+        const json& k = children[i];
+        const json* cd = resolveIn_ ? resolveIn_(k.value("use", std::string()), scopeOf(b.def), k.contains("tokenOverrides") ? &k["tokenOverrides"] : nullptr) : nullptr;
+        if (!cd) continue;
+        const std::string base = b.path.empty() ? std::to_string(i) : b.path + "/" + std::to_string(i);
+        if (k.contains("each")) {
+            const std::string each = k["each"].get<std::string>();
+            const size_t cnt = b.s.contains(each) && b.s[each].is_array() ? b.s[each].size() : 0;
+            made.each.emplace_back(&k, cnt);
+            for (size_t j = 0; j < cnt; ++j) b.kids.push_back({ cd, &k, base + "." + std::to_string(j), (int)j });
+        } else b.kids.push_back({ cd, &k, base, -1 });
+    }
+    if (!listed) return;
+    made.kids = b.kids;
+    *listed = std::move(made);
+}
+
+// (its layout held as last frame left it: the same children, at the root's view, its layout reading none of the keys that changed)
+bool Core::layoutHolds(BuildPass& b)
+{
+    const Node& n = b.n;
+    const auto& kids = b.kids;
+    if (n.kids.size() != kids.size() || n.viewP.get() != &state) return false;
+    for (size_t i = 0; i < kids.size(); ++i)
+        if (n.kids[i].def != kids[i].def || n.kids[i].path != kids[i].path) return false;
+    const auto* reads = layoutReadsOf(b.def);
+    return reads && std::none_of(changedRootKeys_.begin(), changedRootKeys_.end(), [&](const std::string& key) { return reads->contains(key); });
+}
+
+// (laid out as last frame: each child shown keeps its box, built again only where its own view changed; the hidden stay
+// hidden, their when reading nothing that changed)
+void Core::holdLayout(BuildPass& b, float heldW, float heldH, const Grid& heldGrid)
+{
+    Node& n = b.n;
+    const auto& kids = b.kids;
+    n.contentW = heldW;
+    n.contentH = heldH;
+    if (b.path.empty()) rootGrid_ = heldGrid;
+    const ViewOut self{ n.viewP, n.viewHash, n.keyHash, {}, defHashOf(b.def) };
+    for (size_t i = 0; i < kids.size(); ++i) {
+        Node& k = n.kids[i];
+        if (k.hidden || untouched(k, *kids[i].def, *kids[i].entry, self.definitionHash)) continue;
+        const json* viewWas = k.viewP.get();
+        build(k, *kids[i].def, kids[i].path, *kids[i].entry, kids[i].item, makeView(*kids[i].def, kids[i].path, *kids[i].entry, kids[i].item, &self), k.r, k.z);
+        if (k.viewP.get() != viewWas) k.built = ++buildSerial_;   // (a view of its own made anew: what its evaluation held of the old one goes)
+    }
+    ++layoutsHeld;
+}
+
+// (its children laid out afresh: their views, whether shown, its scroll; then in its regions, at their frames - no layout -,
+// or in its row, column, grid or arrangement)
+void Core::layOut(BuildPass& b)
+{
+    b.n.kids.resize(b.kids.size());
+    b.vouts.resize(b.kids.size());
+    b.hidden.assign(b.kids.size(), false);
+    const ViewOut self{ b.n.viewP, b.n.viewHash, b.n.keyHash, {}, defHashOf(b.def) };
+    for (size_t i = 0; i < b.kids.size(); ++i) {
+        const auto& kid = b.kids[i];
+        b.vouts[i] = makeView(*kid.def, kid.path, *kid.entry, kid.item, &self);
+        if (kid.entry->contains("when")) b.hidden[i] = !condition((*kid.entry)["when"], kid.item >= 0 ? *b.vouts[i].view : b.s, b.u);
+    }
+    b.sc = b.def.value("scroll", json::object());
+    b.sx = b.sc.contains("x") ? num(b.sc["x"], b.s, b.u, 0) : 0;
+    b.sy = b.sc.contains("y") ? num(b.sc["y"], b.s, b.u, 0) : 0;
+    b.virt = flag(b.def, "virtual");
+    json L = b.def.value("layout", json());
+    if (L.is_object() && L.contains("regions") && L["regions"].is_array() && !L["regions"].empty()) {
+        if (layoutRegions(b, L)) return;
+        error = "layout.regions requires unique nonempty ids";
+    }
+    L = trackLayout(L, L);
+    if (!L.is_object()) layoutFrames(b);   // (each at its frame - anchored - or x / y at its own size)
+    else layoutFlow(b, L);
+}
+
+// (a child placed: its box from x, y, w, h in its parent's units - laid out at w x h, drawn scale that much smaller about its
+// centre; gliding, from where it was toward its place - and built there; a virtual list's child out of sight placed, not built)
+void Core::placeChild(BuildPass& b, size_t i, double x, double y, double w, double h, double scale)
+{
+    Node& n = b.n;
+    n.contentW = std::max(n.contentW, (float)(x + b.sx + w));
+    n.contentH = std::max(n.contentH, (float)(y + b.sy + h));
+    const double cx = x + w / 2, cy = y + h / 2, dw = w * scale, dh = h * scale;
+    Rect kr{ b.r.x + (float)((cx - dw / 2) * b.z), b.r.y + (float)((cy - dh / 2) * b.z), (float)(dw * b.z), (float)(dh * b.z) };
+    if (const auto from = glideFrom_.find(b.kids[i].path); from != glideFrom_.end()) {
+        const Rect& f = from->second;
+        const float rz = root_.z, e = glideE_;
+        kr = { root_.r.x + f.x * rz + (kr.x - root_.r.x - f.x * rz) * e, root_.r.y + f.y * rz + (kr.y - root_.r.y - f.y * rz) * e, f.w * rz + (kr.w - f.w * rz) * e, f.h * rz + (kr.h - f.h * rz) * e };
+    }
+    const float kz = b.z * (float)scale;
+    const Rect& r = b.r;
+    if (b.virt && (kr.y + kr.h < r.y || kr.y > r.y + r.h || kr.x + kr.w < r.x || kr.x > r.x + r.w)) {
+        Node& k = hideChild(b, i);
+        k.r = kr;
+        k.z = kz;
+        k.entry = b.kids[i].entry;
+        k.item = b.kids[i].item;
+        k.viewP = b.vouts[i].view;
+        k.viewHash = b.vouts[i].hash;
+        k.keyHash = b.vouts[i].keys;
+        return;
+    }
+    build(n.kids[i], *b.kids[i].def, b.kids[i].path, *b.kids[i].entry, b.kids[i].item, b.vouts[i], kr, kz);
+}
+
+// (a child not built this frame - its when false, given way, out of sight - holds nothing of an earlier one: its subtree
+// and its key gone, as a node never built, so nothing walking the tree finds, hits or draws a part of it as it was; its
+// definition and path its own. In a layout, its fade and opacity reset)
+Core::Node& Core::hideChild(BuildPass& b, size_t i, bool inLayout)
+{
+    Node& k = b.n.kids[i];
+    k.hidden = true;
+    k.kids.clear();
+    k.buildKey = 0;
+    k.def = b.kids[i].def;
+    k.path = b.kids[i].path;
+    if (inLayout) k.fade = k.opacity = 1;
+    return k;
+}
+
+// (a child's box in a box w x h: at its frame - anchored - or at x / y at its own size; a repeated one's frameItem read in
+// its own view; u, the ui its expressions read)
+std::array<double, 4> Core::childFrame(BuildPass& b, size_t i, const json& u, double w, double h)
+{
+    const json& e = *b.kids[i].entry;
+    const json size = b.kids[i].def->value("size", json::array({ 32, 32 }));
+    std::array<double, 4> f{ num(e.value("x", json(0)), b.s, u, 0), num(e.value("y", json(0)), b.s, u, 0), size[0].get<double>(), size[1].get<double>() };
+    if (e.contains("frame")) f = frameBox(e["frame"], w, h, [&](const json& v) { return num(v, b.s, u, 0); });
+    if (e.contains("frameItem") && b.kids[i].item >= 0) f = frameBox(e["frameItem"], w, h, [&](const json& v) { return num(v, b.views(i), u, 0); });
+    return f;
+}
+
+// Named tracks align related regions without inserting containers into the child tree: a grid's columns or rows named, the
+// track set of that name in the container's layout (from)
+json Core::trackLayout(json layout, const json& from)
+{
+    if (!layout.is_object() || !layout.contains("grid") || !layout["grid"].is_object()) return layout;
+    for (const char* axis : { "columns", "rows" })
+        if (layout["grid"].contains(axis) && layout["grid"][axis].is_string()) {
+            const std::string name = layout["grid"][axis].get<std::string>();
+            const json tracks = from.is_object() ? from.value("tracks", json::object()) : json::object();
+            if (tracks.is_object() && tracks.contains(name) && tracks[name].is_array()) layout["grid"][axis] = tracks[name];
+            else error = "unknown layout track set: " + name;
+        }
+    return layout;
+}
+
+// (each child at its frame, or x / y at its own size: no layout here, so none collapsing)
+void Core::layoutFrames(BuildPass& b)
+{
+    for (size_t i = 0; i < b.kids.size(); ++i) {
+        if (b.hidden[i]) {
+            hideChild(b, i);
+            continue;
+        }
+        b.n.kids[i].fade = b.n.kids[i].opacity = 1;
+        const auto f = childFrame(b, i, b.u, b.W, b.H);
+        placeChild(b, i, f[0] - b.sx, f[1] - b.sy, f[2], f[3]);
+    }
+}
+
+// (an arranged container's choice - its lines, presentations, places - kept under key. While the host resizes, what it showed
+// is held for a margin; a new arrangement glides there from where the parts were - built again next frame: its key was taken
+// before the glide began. Each child shown in the presentation chosen: its own content)
+layout::Arranged Core::arrangeChildren(BuildPass& b, const std::string& key, const layout::Container& c, double w, double h, const std::vector<size_t>& shown, const std::vector<layout::Item>& items)
+{
+    auto& last = arranged_[key];
+    const bool same = last.kids == shown;
+    auto a = layout::arrangeBoxes(c, w, h, items, resizing && same ? &last.a : nullptr);
+    if (same && !last.a.lines.empty() && (a.lines != last.a.lines || a.shown != last.a.shown || a.placed != last.a.placed)) {
+        startGlide();
+        b.n.buildKey = 0;
+    }
+    last.kids = shown;
+    last.a = a;
+    for (size_t j = 0; j < shown.size(); ++j)
+        if (a.shown[j] >= 0) b.kids[shown[j]].def = &presentedDef(*b.kids[shown[j]].def, a.shown[j]);
+    return a;
+}
+
+// (a row or column that scrolls along its length: laid out as long as its items need, never squeezed to its box (w x h) -
+// what goes past it is scrolled to, as a CSS overflow container's content)
+static void scrolledLength(const layout::Container& C, const json& scroll, const std::vector<layout::Item>& items, double& w, double& h)
+{
+    const bool col = C.dir == layout::Dir::Column;
+    double need = (col ? C.rowGap : C.colGap) * std::max(0.0, (double)items.size() - 1) + (col ? C.pad[0] + C.pad[2] : C.pad[1] + C.pad[3]);
+    for (const auto& it : items) need += it.basis ? *it.basis : it.size[col ? 1 : 0];
+    if (col && scroll.contains("y")) h = std::max(h, need);
+    else if (!col && scroll.contains("x")) w = std::max(w, need);
+}
+
+// (rows, columns and grids by layoutBoxes; a collapsing child laid out at its own size, centred on what is left of its
+// room, and drawn scaled about that centre)
+void Core::layoutFlow(BuildPass& b, const json& L)
+{
+    layout::Container C = layout::containerOf(arrangeEvaluated(L, b.s, b.u), &tokens);
+    C.arrange.orientation = orientation_;
+    std::vector<size_t> shown;
+    std::vector<layout::Item> items;
+    flowItems(b, C, shown, items);
+    double lw = b.W, lh = b.H;
+    if (b.def.contains("scroll") && !C.grid) scrolledLength(C, b.sc, items, lw, lh);
+    // (an arranged container: its choice, laid out at its scale - each child at its size, drawn that much smaller)
+    double scale = 1;
+    std::vector<layout::Placed> boxes;
+    if (C.arrange.on && C.wrap && !C.grid) {
+        auto a = arrangeChildren(b, b.path, C, lw, lh, shown, items);
+        scale = a.scale;
+        boxes = std::move(a.boxes);
+    } else boxes = layout::layoutBoxes(C, lw, lh, items);
+    if (b.path.empty() && C.grid) keepRootGrid(b, C, lw, lh, items);
+    placeFlowed(b, shown, items, boxes, scale);
+}
+
+// (a flowed container's children shown, as items: each at its size, its basis read in its view, its presentations offered
+// when it is arranged; the hidden out)
+void Core::flowItems(BuildPass& b, const layout::Container& C, std::vector<size_t>& shown, std::vector<layout::Item>& items)
+{
+    static const json defaultSize = json::array({ 32, 32 });
+    shown.reserve(b.kids.size());
+    items.reserve(b.kids.size());
+    for (size_t i = 0; i < b.kids.size(); ++i) {
+        if (b.hidden[i]) {
+            hideChild(b, i, true);
+            continue;
+        }
+        const json& e = *b.kids[i].entry;
+        const auto sz = b.kids[i].def->find("size");
+        const json& size = sz != b.kids[i].def->end() ? *sz : defaultSize;
+        const auto basisAt = e.find("basis");
+        std::optional<double> basis;
+        if (basisAt != e.end() && !basisAt->is_null()) basis = num(*basisAt, b.basisView(i), b.u, 0);
+        items.push_back(layout::itemOf(e, size[0].get<double>(), size[1].get<double>(), basis));
+        shown.push_back(i);
+        if (C.arrange.on)
+            if (const auto p = b.kids[i].def->find("presentations"); p != b.kids[i].def->end()) items.back().presentations = layout::presentationsOf(&*p);
+    }
+}
+
+// (the root's grid, kept for tools: its lines on the canvas)
+void Core::keepRootGrid(BuildPass& b, const layout::Container& C, double w, double h, const std::vector<layout::Item>& items)
+{
+    const auto g = layout::gridTracks(C, w, h, items);
+    const Rect& r = b.r;
+    const float z = b.z;
+    Grid& G = rootGrid_;
+    G.on = true;
+    G.inner = { r.x + (float)((g.inner[0] - b.sx) * z), r.y + (float)((g.inner[1] - b.sy) * z), (float)(g.inner[2] * z), (float)(g.inner[3] * z) };
+    for (const auto& s : g.columns) G.columns.push_back({ G.inner.x + (float)(s.at * z), (float)(s.size * z) });
+    for (const auto& s : g.rows) G.rows.push_back({ G.inner.y + (float)(s.at * z), (float)(s.size * z) });
+}
+
+// (a flowed container's children placed: an arranged one's each at its size, scaled; a collapsing one faint, centred on its
+// room and scaled, gone below its minScale - its opacity's floor)
+void Core::placeFlowed(BuildPass& b, const std::vector<size_t>& shown, const std::vector<layout::Item>& items, const std::vector<layout::Placed>& boxes, double scale)
+{
+    for (size_t j = 0; j < shown.size(); ++j) {
+        const size_t i = shown[j];
+        const auto& r = boxes[j].rect;
+        const double fade = boxes[j].fade;
+        if (scale != 1 && fade > 0) {
+            b.n.kids[i].fade = b.n.kids[i].opacity = 1;
+            const double fw = r[2] / scale, fh = r[3] / scale;
+            placeChild(b, i, r[0] + r[2] / 2 - fw / 2 - b.sx, r[1] + r[3] / 2 - fh / 2 - b.sy, fw, fh, scale);
+            continue;
+        }
+        const double least = items[j].minScale.value_or(0.7);   // (its opacity's floor, and the share below which it is gone)
+        if (fade < least || fade <= 0) {
+            hideChild(b, i, true);
+            continue;
+        }
+        Node& k = b.n.kids[i];
+        k.fade = (float)fade;
+        k.opacity = collapsedOpacity(fade, least);
+        if (fade < 1) {
+            const double fw = r[2] / fade, fh = r[3] / fade;
+            placeChild(b, i, r[0] + r[2] / 2 - fw / 2 - b.sx, r[1] + r[3] / 2 - fh / 2 - b.sy, fw, fh, fade);
+        } else placeChild(b, i, r[0] - b.sx, r[1] - b.sy, r[2], r[3]);
+    }
+}
+
+// (laid out in its regions: false when their ids are not unique and nonempty - laid out as if it had none)
+bool Core::layoutRegions(BuildPass& b, const json& L)
+{
+    RegionLayout R{ L["regions"] };
+    if (!listRegions(b, R)) return false;
+    json outer = L;
+    outer.erase("regions");
+    outer.erase("grid");
+    outer.erase("arrange");
+    outer["wrap"] = false;
+    if (!outer.contains("dir")) outer["dir"] = "column";
+    const auto frames = layout::layoutBoxes(layout::containerOf(outer, &tokens), b.W, b.H, R.regionItems);
+    for (size_t j = 0; j < R.shownRegions.size(); ++j) R.rectangles[R.shownRegions[j]] = frames[j].rect;
+    for (const auto& [index, box] : R.rectangles) planRegion(b, R, index, box, L);
+    shareTrackWidths(R);
+    for (size_t p = 0; p < R.plans.size(); ++p) placeRegion(b, R, p);
+    placeOutsideRegions(b, R);
+    return true;
+}
+
+// (its regions, each by its id: those shown - their when true - as items of a column; false at an id missing or not unique)
+bool Core::listRegions(BuildPass& b, RegionLayout& R)
+{
+    for (size_t j = 0; j < R.declared.size(); ++j) {
+        const auto& region = R.declared[j];
+        if (!region.is_object() || !region.contains("id") || !region["id"].is_string() || region["id"].get<std::string>().empty() || !R.names.emplace(region["id"].get<std::string>(), j).second)
+            return false;
+        if (region.contains("when") && !condition(region["when"], b.s, b.u)) continue;
+        std::optional<double> basis;
+        if (region.contains("basis")) basis = num(region["basis"], b.s, b.u, 0);
+        R.regionItems.push_back(layout::itemOf(region, 0, 0, basis));
+        R.shownRegions.push_back(j);
+    }
+    return true;
+}
+
+// (a region's plan: its layout - its named tracks resolved - its track set, and the children shown in it as items, their
+// basis read with the region's size as ui)
+void Core::planRegion(BuildPass& b, RegionLayout& R, size_t index, const std::array<double, 4>& box, const json& L)
+{
+    const json& region = R.declared[index];
+    json regional = region.value("layout", json());
+    std::string track;
+    if (regional.is_object() && regional.contains("grid") && regional["grid"].is_object() && regional["grid"].value("columns", json()).is_string())
+        track = regional["grid"]["columns"].get<std::string>();
+    RegionLayout::Plan plan{ index, box, trackLayout(regional, L), track, {}, {} };
+    json ru = b.u;
+    ru["w"] = box[2];
+    ru["h"] = box[3];
+    for (size_t i = 0; i < b.kids.size(); ++i)
+        if (b.kids[i].entry->value("region", std::string()) == region["id"].get<std::string>()) {
+            if (b.hidden[i]) continue;
+            const auto& e = *b.kids[i].entry;
+            const json size = b.kids[i].def->value("size", json::array({ 32, 32 }));
+            std::optional<double> basis;
+            if (e.contains("basis")) basis = num(e["basis"], b.basisView(i), ru, 0);
+            plan.items.push_back(layout::itemOf(e, size[0].get<double>(), size[1].get<double>(), basis));
+            plan.shown.push_back(i);
+        }
+    R.plans.push_back(std::move(plan));
+}
+
+// Auto tracks share the largest intrinsic measurement across rows using the same track set and width.
+void Core::shareTrackWidths(RegionLayout& R)
+{
+    for (const auto& plan : R.plans)
+        if (!plan.track.empty() && plan.layout.is_object()) {
+            const auto c = layout::containerOf(plan.layout, &tokens);
+            const auto measured = layout::gridTracks(c, plan.box[2], plan.box[3], plan.items);
+            auto& widths = R.shared[{ plan.track, measured.inner[2], c.colGap }];
+            widths.resize(measured.columns.size(), 0);
+            for (size_t j = 0; j < measured.columns.size(); ++j) widths[j] = std::max(widths[j], measured.columns[j].size);
+        }
+}
+
+// (a region's children placed in its box: by its layout - its auto tracks the widths shared, an arrangement its choice -
+// collapsing as a flowed container's do; with none, each at its frame)
+void Core::placeRegion(BuildPass& b, RegionLayout& R, size_t p)
+{
+    auto& plan = R.plans[p];
+    const auto& box = plan.box;
+    json ru = b.u;
+    ru["w"] = box[2];
+    ru["h"] = box[3];
+    if (!plan.layout.is_object()) {
+        for (const size_t i : plan.shown) {
+            const auto f = childFrame(b, i, ru, box[2], box[3]);
+            b.n.kids[i].fade = b.n.kids[i].opacity = 1;
+            placeChild(b, i, box[0] + f[0] - b.sx, box[1] + f[1] - b.sy, f[2], f[3]);
+        }
+        return;
+    }
+    auto c = layout::containerOf(arrangeEvaluated(plan.layout, b.s, ru), &tokens);
+    if (!plan.track.empty()) {
+        const auto measured = layout::gridTracks(c, box[2], box[3], plan.items);
+        const auto& widths = R.shared[{ plan.track, measured.inner[2], c.colGap }];
+        auto& columns = plan.layout["grid"]["columns"];
+        for (size_t j = 0; j < columns.size() && j < widths.size(); ++j)
+            if (columns[j] == "auto") columns[j] = widths[j];
+        c = layout::containerOf(arrangeEvaluated(plan.layout, b.s, ru), &tokens);
+    }
+    double regionalScale = 1;
+    std::vector<layout::Placed> placed;
+    if (c.arrange.on && c.wrap && !c.grid) {
+        c.arrange.orientation = orientation_;
+        for (size_t j = 0; j < plan.shown.size(); ++j)
+            if (const auto pr = b.kids[plan.shown[j]].def->find("presentations"); pr != b.kids[plan.shown[j]].def->end()) plan.items[j].presentations = layout::presentationsOf(&*pr);
+        auto arranged = arrangeChildren(b, b.path + "@region:" + R.declared[plan.index]["id"].get<std::string>(), c, box[2], box[3], plan.shown, plan.items);
+        placed = std::move(arranged.boxes);
+        regionalScale = arranged.scale;
+    } else placed = layout::layoutBoxes(c, box[2], box[3], plan.items);
+    placeInRegion(b, R, p, placed, regionalScale);
+}
+
+// (a region's children at their places in its box: collapsing - faint, scaled - as a flowed container's do, gone below
+// their minScale; an arranged region's each at its scale)
+void Core::placeInRegion(BuildPass& b, RegionLayout& R, size_t p, const std::vector<layout::Placed>& placed, double regionalScale)
+{
+    const auto& plan = R.plans[p];
+    const auto& box = plan.box;
+    for (size_t j = 0; j < plan.shown.size(); ++j) {
+        const size_t i = plan.shown[j];
+        const auto& at = placed[j];
+        b.n.kids[i].fade = b.n.kids[i].opacity = 1;
+        const double least = plan.items[j].minScale.value_or(.7);
+        if (at.fade < least || at.fade <= 0) {
+            hideChild(b, i, true);
+            continue;
+        }
+        const double scale = regionalScale != 1 ? regionalScale : at.fade;
+        b.n.kids[i].fade = (float)at.fade;
+        b.n.kids[i].opacity = collapsedOpacity(at.fade, least);
+        const double width = at.rect[2] / scale, height = at.rect[3] / scale;
+        placeChild(b, i, box[0] + at.rect[0] + at.rect[2] / 2 - width / 2 - b.sx, box[1] + at.rect[1] + at.rect[3] / 2 - height / 2 - b.sy, width, height, scale);
+    }
+}
+
+// (the children in no region at their frames; those in a region not shown, and the hidden, gone; an unknown region an error)
+void Core::placeOutsideRegions(BuildPass& b, RegionLayout& R)
+{
+    for (size_t i = 0; i < b.kids.size(); ++i) {
+        const std::string region = b.kids[i].entry->value("region", std::string());
+        const auto named = R.names.find(region);
+        const bool declared = !region.empty() && named != R.names.end();
+        if (b.hidden[i] || (declared && !R.rectangles.contains(named->second))) {
+            hideChild(b, i, true);
+            continue;
+        }
+        if (declared) continue;
+        if (!region.empty()) error = "unknown layout region: " + region;
+        const auto f = childFrame(b, i, b.u, b.W, b.H);
+        b.n.kids[i].fade = b.n.kids[i].opacity = 1;
+        placeChild(b, i, f[0] - b.sx, f[1] - b.sy, f[2], f[3]);
+    }
+}
+
+const Core::Node* Core::find(const std::string& path) const
+{
+    const auto it = index_.find(path);
+    return it == index_.end() ? nullptr : it->second;
+}
+
+json Core::viewOf(const Node& n) const
+{
+    if (n.path.empty()) return state;
+    const Node* p = find(parentOf(n.path));
+    return viewFrom(n, p ? viewOf(*p) : json::object());
+}
+
+// write's routes for a node's keys: each to a root key, its parent's view, its item's fields, or its own state
+struct Core::WriteRoutes {
+    const json* binds;   // (its entry's "bind", an object; null: none)
+    const json bi;   // (its entry's "bindItem")
+    const json addressView;   // (its view with no root bindings: what a dynamic root address reads)
+    json up = json::object(), itemUp = json::object();   // (the keys its parent is written, and its item's fields)
+};
+
+// (a node's view as it is without its root bindings: the view its root addresses are evaluated from)
+json Core::rootAddressView(const Node& n) const
+{
+    json entry = *n.entry;
+    entry.erase("bindRoot");
+    Node probe;
+    probe.def = n.def;
+    probe.path = n.path;
+    probe.entry = &entry;
+    probe.item = n.item;
+    const Node* parent = find(parentOf(n.path));
+    return viewFrom(probe, parent ? viewOf(*parent) : json::object());
+}
+
+// (one key written: to the root key its binding addresses, its parent's, its item's, else its own state's)
+void Core::writeKey(const Node& n, WriteRoutes& w, const std::string& k, const json& v)
+{
+    if (const auto bindings = rootBindings(*n.entry); bindings && bindings->contains(k)) {
+        const std::string key = rootBindingKey((*bindings)[k], w.addressView);
+        if (!key.empty() && key != "#children" && state.contains(key)) setState(key, v);
+    } else if (bindsAll(*n.entry)) w.up[k] = v;   // (all of its parent's: each key its parent's own)
+    else if (const auto b = w.binds ? w.binds->find(k) : json::const_iterator(); w.binds && b != w.binds->end() && b->is_string()) w.up[b->get_ref<const std::string&>()] = v;
+    else if (n.item >= 0 && w.bi.contains(k)) w.itemUp[w.bi[k].get<std::string>()] = v;
+    else state["#children"][ownKey(n.path, *n.entry, n.item)][k] = v;
+}
+
+// (a repeated child's item changed: the parent's array, that item's fields replaced)
+void Core::writeItem(const Node& n, const Node& p, WriteRoutes& w)
+{
+    const std::string each = n.entry->value("each", std::string());
+    json arr = viewOf(p).value(each, json::array());
+    if (arr.is_array() && n.item < (int)arr.size()) {
+        for (const auto& [k, v] : w.itemUp.items()) arr[(size_t)n.item][k] = v;
+        w.up[each] = arr;
+    }
+}
+
+void Core::write(const Node& n, const json& partial)
+{
+    if (!partial.is_object()) return;
+    if (n.path.empty()) {
+        for (const auto& [k, v] : partial.items()) setState(k, v);
+        return;
+    }
+    const auto bs = n.entry->find("bind");
+    WriteRoutes w{ bs != n.entry->end() && bs->is_object() ? &*bs : nullptr, n.entry->value("bindItem", json::object()), rootBindings(*n.entry) ? rootAddressView(n) : json() };
+    for (const auto& [k, v] : partial.items()) writeKey(n, w, k, v);
+    const Node* p = find(parentOf(n.path));
+    if (!w.itemUp.empty() && p) writeItem(n, *p, w);
+    if (!w.up.empty() && p) write(*p, w.up);
+}
+
+// a node's box for input: a collapsing one's full box, about the centre it is drawn scaled about, not what is drawn of it
+template <class N> static Rect inputBoxOf(const N& n)
+{
+    if (n.fade >= 1) return n.r;
+    const float w = n.r.w / n.fade, h = n.r.h / n.fade;
+    return { n.r.x + n.r.w / 2 - w / 2, n.r.y + n.r.h / 2 - h / 2, w, h };
+}
+
+bool Core::pointerExcluded(const Node& n) const
+{
+    for (const Node* p = &n; p; p = p->path.empty() ? nullptr : find(parentOf(p->path))) {
+        if (!p->def) return true;   // Native window input can arrive before the first layout, or after forget().
+        const json& source = p->entry->contains("pointerEvents") ? *p->entry : *p->def;
+        if (source.value("pointerEvents", std::string("auto")) == "none") return true;
+    }
+    return false;
+}
+
+const Core::Node* Core::at(float x, float y, bool pointer) const
+{
+    std::function<const Node*(const Node&, float, float)> walk = [&](const Node& n, float px, float py) -> const Node* {
+        if (!n.def || n.hidden || n.fade < .5f || (pointer && pointerExcluded(n))) return nullptr;
+        if (!inputBoxOf(n).contains(px, py)) return nullptr;
+        // (its own parts are placed as it is drawn, scaled: the point mapped to them)
+        const float cx = n.r.x + n.r.w / 2, cy = n.r.y + n.r.h / 2, kx = cx + (px - cx) * n.fade, ky = cy + (py - cy) * n.fade;
+        for (auto it = n.kids.rbegin(); it != n.kids.rend(); ++it)
+            if (!it->overlay)
+                if (const Node* k = walk(*it, kx, ky)) return k;
+        return &n;
+    };
+    for (auto it = overlays_.rbegin(); it != overlays_.rend(); ++it)
+        if (const Node* k = walk(**it, x, y)) return k;   // (overlays first: they are on top)
+    return walk(root_, x, y);
+}
+
+std::string Core::regionAt(float x, float y) const
+{
+    const Node* n = at(x, y);
+    return n && n->def ? regionOf(*n, x, y) : std::string();
+}
+
+std::string Core::regionOf(const Node& n, float x, float y) const
+{
+    const float lx = (x - n.r.x) / n.z, ly = (y - n.r.y) / n.z;
+    const double W = n.r.w / n.z, H = n.r.h / n.z;
+    const json regions = n.def->value("regions", json::object());
+    for (const auto& [name, r0] : regions.items()) {
+        const auto r = regionBox(r0, W, H);
+        if (!r) continue;
+        if (lx >= (*r)[0] && ly >= (*r)[1] && lx < (*r)[0] + (*r)[2] && ly < (*r)[1] + (*r)[3]) return name;
+    }
+    return {};
+}
+
+// (states forced - a dev tool's :hover, :active, :focus - for every node, or one path's: "force": { "*": {...}, "0/1": {...} })
+void Core::forcedUi(const Node& n, bool& h, bool& d, bool& f) const
+{
+    const bool unforced = n.def && n.def->value("unforced", false);   // (a frame round forced contents - a card - not forced by "*" itself)
+    for (const char* scope : { "*", n.path.c_str() })
+        if ((!unforced || scope[0] != '*' || scope[1]) && force.contains(scope) && force[scope].is_object()) {
+            const json& fs = force[scope];
+            h = fs.value("hover", h);
+            d = fs.value("down", d);
+            f = fs.value("focus", f);
+        }
+}
+
+Core::UiOf Core::uiOf(const Node& n) const
+{
+    bool h = hoverSet_ && hover_ == n.path, d = downSet_ && down_ == n.path, f = edit_.active && edit_.path == n.path;
+    forcedUi(n, h, d, f);
+    static const std::string none;
+    const bool pointer = (h || d) && pointerX_ > -1e8f;
+    return { h,
+             d,
+             f,
+             focusSet_ && focus_ == n.path,
+             pointer,
+             d ? &downRegion_ :
+             h ? &hoverRegion_ :
+                 &none,
+             n.r.w / n.z,
+             n.r.h / n.z,
+             std::max(n.r.w / n.z, n.contentW),
+             std::max(n.r.h / n.z, n.contentH),
+             pointer ? (pointerX_ - n.r.x) / n.z : 0,
+             pointer ? (pointerY_ - n.r.y) / n.z : 0 };
+}
+
+uint64_t Core::uiHash(const Node& n, uint32_t reads) const
+{
+    const UiOf u = uiOf(n);
+    uint64_t k = reads & UiRegion ? hashText(*u.region) : kHashSeed;
+    const auto bit = [&](uint32_t read, bool on, uint32_t value) { return reads & read && on ? value : 0u; };
+    k = hashMix(k, bit(UiHover, u.hover, 1) | bit(UiDown, u.down, 2) | bit(UiFocus, u.focus, 4) | bit(UiFocused, u.focused, 8) | bit(UiFocusVisible, u.focused && focusVisible_, 16) |
+                       bit(UiShift, shiftHeld, 32) | bit(UiPointer, u.pointer, 64) | bit(UiCtrl, ctrlHeld, 128) | bit(UiAlt, altHeld, 256) | bit(UiButton, true, (uint32_t)pressButton << 9));
+    return uiHashGeometry(n, u, reads, k);
+}
+
+// (uiHash's sizes, pointer, root box and item, each read, mixed into k in that order)
+uint64_t Core::uiHashGeometry(const Node& n, const UiOf& u, uint32_t reads, uint64_t k) const
+{
+    if (reads & UiSize)
+        for (const float v : { u.w, u.h, u.contentW, u.contentH }) k = hashMix(k, hashFloat(v));
+    if (reads & UiPointer)
+        for (const float v : { u.px, u.py }) k = hashMix(k, hashFloat(v));
+    if (reads & UiRootPointer) {
+        k = hashMix(k, u.pointer ? 1 : 0);
+        if (u.pointer)
+            for (const float v : { (pointerX_ - root_.r.x) / root_.z, (pointerY_ - root_.r.y) / root_.z }) k = hashMix(k, hashFloat(v));
+    }
+    if (reads & UiRootBox)
+        for (const float v : { (n.r.x - root_.r.x) / root_.z, (n.r.y - root_.r.y) / root_.z, n.r.w / root_.z, n.r.h / root_.z, root_.r.w / root_.z, root_.r.h / root_.z }) k = hashMix(k, hashFloat(v));
+    if (reads & UiItem) k = hashMix(k, hashFloat((float)n.item));
+    return k;
+}
+
+// (the ui a node reads, as ui(n) has it: its own of the hover, the press, the edit and the focus, the modifiers, the pointer and
+// region while it is under it or pressed - its size, item and root box are its build's and the frame's. Never with a state forced)
+uint64_t Core::uiStamp(const Node& n, uint32_t reads) const
+{
+    if (!reads) return 0;
+    const bool h = hoverSet_ && hover_ == n.path, d = downSet_ && down_ == n.path, f = edit_.active && edit_.path == n.path, focused = focusSet_ && focus_ == n.path;
+    uint64_t k = hashMix(kHashSeed, (uint64_t)h | (uint64_t)d << 1 | (uint64_t)f << 2 | (uint64_t)focused << 3 | (uint64_t)(focused && focusVisible_) << 4 | (uint64_t)shiftHeld << 5 |
+                                        (uint64_t)ctrlHeld << 6 | (uint64_t)altHeld << 7 | (uint64_t)(uint32_t)pressButton << 8);
+    if (h || d) {
+        k = hashMix(k, hashText(d ? downRegion_ : hoverRegion_));
+        k = hashMix(k, hashFloat(pointerX_));
+        k = hashMix(k, hashFloat(pointerY_));
+    }
+    if (reads & UiRootBox)   // (where it is in the root: a subtree moved - kept as built, moveBuilt - evaluated again where it reads it)
+        for (const float v : { n.r.x - root_.r.x, n.r.y - root_.r.y }) k = hashMix(k, hashFloat(v));
+    return k;
+}
+
+uint64_t Core::defHashOf(const json& def)
+{
+    auto dh = defHashes_.find(&def);
+    if (dh == defHashes_.end()) dh = defHashes_.emplace(&def, hashJson(def)).first;
+    return dh->second;
+}
+
+uint64_t Core::defKeyOf(const json& def, const std::string& scriptKey) { return hashMix(defHashOf(def), hashText(scriptKey)); }
+
+const detail::DefExprs& Core::exprsOf(const Node& n)
+{
+    auto it = compiled_.find(n.defKey);
+    if (it == compiled_.end()) it = compiled_.emplace(n.defKey, std::make_shared<DefExprsHolder>(DefExprsHolder{ compileDef(*n.def) })).first;
+    return it->second->d;
+}
+
+json Core::ui(const Node& n) const
+{
+    const UiOf o = uiOf(n);
+    json::object_t members;
+    members.emplace("hover", o.hover);
+    members.emplace("down", o.down);
+    members.emplace("focus", o.focus);
+    members.emplace("editing", o.focus);
+    members.emplace("focused", o.focused);
+    members.emplace("focusVisible", o.focused && focusVisible_);
+    members.emplace("region", *o.region);
+    members.emplace("w", o.w);
+    members.emplace("h", o.h);
+    members.emplace("shift", shiftHeld);
+    members.emplace("ctrl", ctrlHeld);
+    members.emplace("alt", altHeld);
+    members.emplace("button", pressButton);
+    // Content extents are CSS scrollWidth/scrollHeight, in the node's units.
+    members.emplace("contentW", o.contentW);
+    members.emplace("contentH", o.contentH);
+    json u(std::move(members));
+    if (n.item >= 0) u["item"] = n.item;
+    if (const auto p = n.def ? n.def->find("__presentation") : json::const_iterator(); n.def && p != n.def->end()) {
+        u["presentation"] = (*p)["id"];
+        u["detail"] = (*p)["detail"];
+    }
+    if (n.def && n.def->contains("__layoutProfile")) u["layoutProfile"] = (*n.def)["__layoutProfile"];
+    // Build object members directly: initializer lists first allocate temporary
+    // JSON arrays for each pair, on every script-context construction.
+    json::object_t rootBox;
+    rootBox.emplace("x", (n.r.x - root_.r.x) / root_.z);
+    rootBox.emplace("y", (n.r.y - root_.r.y) / root_.z);
+    rootBox.emplace("w", n.r.w / root_.z);
+    rootBox.emplace("h", n.r.h / root_.z);
+    u["rootBox"] = json(std::move(rootBox));
+    json::object_t rootSize;
+    rootSize.emplace("w", root_.r.w / root_.z);
+    rootSize.emplace("h", root_.r.h / root_.z);
+    u["rootSize"] = json(std::move(rootSize));
+    if (o.pointer) {
+        u["px"] = u["x"] = o.px;
+        u["py"] = u["y"] = o.py;
+    }   // (the pointer inside it, its own units: px, py - and x, y, the web's names for them too)
+    if (o.pointer) {
+        u["rootX"] = (pointerX_ - root_.r.x) / root_.z;
+        u["rootY"] = (pointerY_ - root_.r.y) / root_.z;
+    }
+    return u;
+}
+
+// a function of the definition's script, called when it is there ("" when it is not - a definition whose code failed
+// to compile has no script: its error is shown, nothing drawn from it crashes)
+std::string Core::js(const std::string& key, const char* fn, const std::string& args, const std::pair<const char*, std::string>& compiled)
+{
+    if (!script_->has(key, fn)) return std::string();
+    const double t0 = clockMs();
+    std::string r = compiled.first ? script_->callWith(key, fn, compiled.first, compiled.second, args) : script_->call(key, fn, args);
+    jsMs += (float)(clockMs() - t0);
+    jsCalls[fn]++;
+    jsBytes += args.size() + r.size();
+    return r;
+}
+
+Core::json Core::work() const
+{
+    size_t calls = 0;
+    for (const auto& [fn, k] : jsCalls) calls += (size_t)k;
+    return { { "built", subtreesBuilt },     { "kept", subtreesKept },       { "planned", nodesPlanned }, { "evaluated", nodesEvaluated },
+             { "nativeViews", nativeViews }, { "scriptViews", scriptViews }, { "jsCalls", calls },        { "jsBytes", jsBytes } };
+}
+
+bool Core::call(const Node& n, const char* fn, const json& args)
+{
+    if (!script_->has(n.scriptKey, fn)) return false;
+    const std::string r = script_->call(n.scriptKey, fn, args.dump());
+    if (r.empty()) {
+        if (!script_->lastError.empty()) error = script_->lastError;
+        return false;
+    }
+    return applyResult(n, json::parse(r, nullptr, false)), true;
+}
+
+bool Core::applyResult(const Node& n, json j)
+{
+    if (!j.is_object()) return false;
+    if (const auto f = j.find("$focus"); f != j.end()) {
+        requestFocus(n, *f);
+        j.erase(f);
+    }
+    const bool dismissed = j.value("$dismiss", false);
+    j.erase("$dismiss");
+    if (const auto c = j.find("$menu"); c != j.end()) {   // (a menu, the host's to show: its answer through menuChosen)
+        emitCommand({ { "method", "$menu" }, { "params", { { "items", *c }, { "x", (pointerX_ - root_.r.x) / root_.z }, { "y", (pointerY_ - root_.r.y) / root_.z } } }, { "from", n.path } });
+        j.erase(c);
+    }
+    if (const auto c = j.find("$cmd"); c != j.end()) {   // (a command: the host's - with its arguments and where it came from)
+        json cmd = { { "method", *c }, { "params", j.value("$args", json::object()) }, { "from", n.path } };
+        j.erase("$cmd");
+        j.erase("$args");
+        emitCommand(std::move(cmd));
+    }
+    if (!j.empty()) write(n, j);
+    if (dismissed) dismiss(n);
+    return true;
+}
+
+void Core::dismiss(const Node& n)
+{
+    const json dm = n.entry->value("dismiss", json());
+    const Node* p = find(parentOf(n.path));
+    if (!p) p = &root_;
+    if (dm.is_string()) write(*p, { { dm.get<std::string>(), json() } });
+    else if (dm.is_object()) applyResult(*p, dm);
+}
+
+void Core::requestFocus(const Node& n, const json& target)
+{
+    if (target.is_boolean() && !target.get<bool>()) {   // (back to where it was)
+        if (focusReturns_.empty()) return;
+        focus_ = focusReturns_.back().back;
+        focusSet_ = focusReturns_.back().backSet;
+        focusReturns_.pop_back();
+        focusAsked_ = true;
+        return;
+    }
+    std::string to = n.path;
+    if (target.is_string()) {
+        const std::string under = target.get<std::string>();
+        if (!under.empty()) to = to.empty() ? under : to + "/" + under;
+    } else if (!target.is_boolean()) return;
+    if (focusSet_ && focus_ == to) return;
+    focusReturns_.push_back({ to, focus_, focusSet_ });
+    focus_ = to;
+    focusSet_ = true;
+    focusAsked_ = true;
+}
+
+// (a path shown: it and each part above it there, none hidden)
+bool Core::focusThere(const std::string& path) const
+{
+    for (std::string p = path;; p = parentOf(p)) {
+        const Node* n = find(p);
+        if (!n || n->hidden) return false;
+        if (p.empty()) return true;
+    }
+}
+
+// (each overlay shown since last settled: its "shown" called - whether any ran - and the overlays shown kept)
+bool Core::callShown()
+{
+    std::vector<std::string> now;
+    for (const Node* o : overlays_) now.push_back(o->path);
+    bool ran = false;
+    for (const std::string& p : now)
+        if (std::find(overlaysShown_.begin(), overlaysShown_.end(), p) == overlaysShown_.end()) {
+            const Node* n = find(p);
+            if (n && script_->has(n->scriptKey, "shown")) ran = call(*n, "shown", json::array({ viewOf(*n), ui(*n) })) || ran;
+        }
+    overlaysShown_ = std::move(now);
+    return ran;
+}
+
+// (what took the focus has gone: back, if the focus is still within it)
+void Core::returnFocus()
+{
+    for (size_t k = focusReturns_.size(); k-- > 0;) {
+        const FocusReturn fr = focusReturns_[k];
+        if (focusThere(fr.owner)) continue;
+        if (focusSet_ && (focus_ == fr.owner || focus_.rfind(fr.owner + "/", 0) == 0)) {
+            focus_ = fr.back;
+            focusSet_ = fr.backSet;
+            focusAsked_ = true;
+        }   // (the host's own focus too)
+        focusReturns_.erase(focusReturns_.begin() + (std::ptrdiff_t)k);
+    }
+}
+
+bool Core::settleFocus()
+{
+    const bool ran = callShown();
+    returnFocus();
+    if (focusSet_ && !focusThere(focus_)) {
+        focusSet_ = false;
+        focus_.clear();
+    }
+    return ran;
+}
+
+void Core::reset()
+{
+    releaseInputs();
+    state = def_.value("state", json::object());
+    stateReplaced();
+}
+void Core::forget()
+{
+    releaseInputs();
+    trees_.clear();   // (everyone's: built from the definitions replaced)
+    root_ = Node{};
+    index_.clear();
+    overlays_.clear();
+    indexedOverlays_.clear();
+    drawn_.clear();
+    viewCache_.clear();
+    retained_.clear();
+    layerRuns_.clear();
+    layerKinds_.clear();
+    compiled_.clear();
+    motionTargets_.clear();
+    lights_.clear();
+    profiled_.clear();
+    hoverSet_ = downSet_ = focusSet_ = focusVisible_ = false;
+    hover_.clear();
+    down_.clear();
+    focus_.clear();
+    focusReturns_.clear();
+    heldKeys_.clear();
+    overlaysShown_.clear();
+    edit_ = Edit{};
+    defHash_ = 0;
+    listed_.clear();
+}
+
+void Core::swapTree(Tree& t)
+{
+    std::swap(root_, t.root);
+    std::swap(drawn_, t.drawn);
+    std::swap(viewCache_, t.viewCache);
+    std::swap(retained_, t.retained);
+    std::swap(layerRuns_, t.layerRuns);
+    std::swap(arranged_, t.arranged);
+    std::swap(motionTargets_, t.motionTargets);
+    std::swap(lights_, t.lights);
+    std::swap(edgeMemo_, t.edgeMemo);
+    ++evalEpoch_;   // (the motions are everyone's, stepped by the others' frames: no evaluation kept from before reused)
+}
+
+void Core::treeFor(const std::string& who)
+{
+    if (who == treeOf_) return;
+    releaseInputs();
+    swapTree(trees_[treeOf_]);   // (the one leaving: kept as it is)
+    const auto it = trees_.find(who);
+    if (it != trees_.end()) {
+        swapTree(it->second);
+        trees_.erase(it);
+    }   // (theirs back - a new one's: nothing kept, built whole)
+    treeOf_ = who;
+    stateReplaced();   // (the host puts their state in: walked whole)
+    reindex();
+}
+
+void Core::treeDrop(const std::string& who)
+{
+    if (who != treeOf_) {
+        trees_.erase(who);
+        return;
+    }
+    releaseInputs();
+    Tree gone;
+    swapTree(gone);
+    stateReplaced();
+    reindex();   // (the one shown: an empty tree in its place, built whole at its next frame)
+}
+
+void Core::reindex()
+{
+    index_.clear();
+    overlays_.clear();
+    std::function<void(const Node&, bool)> indexOf = [&](const Node& n, bool shown) {
+        index_[n.path] = &n;
+        shown = shown && !n.hidden;
+        if (shown && n.overlay) overlays_.push_back(&n);
+        for (const auto& k : n.kids) indexOf(k, shown);
+    };
+    indexOf(root_, true);
+    indexedOverlays_ = overlays_;
+}
+
+void Core::stepHeadless(const json& widget, Rect area, const Resolve& resolve, float zoom, float pixelScale, double nowMs)
+{
+    layoutAt(widget, area, resolve, zoom, pixelScale, nowMs);
+    animating_ = false;   // (not drawn - headless -: its motions stepped all the same, so it eases as a drawn one and says so)
+    std::function<void(const Node&)> step = [&](const Node& n) {
+        if (n.hidden) return;
+        stepMotions(n, n.viewP ? *n.viewP : state);
+        for (const auto& k : n.kids) step(k);
+    };
+    step(root_);
+    if (!glideFrom_.empty()) animating_ = true;
+}
+
+// ({group.token}: a letter first, at least one dot, words between - anything else in braces is no reference) where the
+// name after the brace at a ends, and whether it has its dot
+static size_t referenceEnd(const std::string& text, size_t a, bool& dot)
+{
+    const auto wordy = [](char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '-'; };
+    size_t e = a + 1;
+    dot = false;
+    if (e < text.size() && std::isalpha((unsigned char)text[e]))
+        while (e < text.size() && (wordy(text[e]) || (text[e] == '.' && e + 1 < text.size() && wordy(text[e + 1])))) dot |= text[e++] == '.';
+    return e;
+}
+
+std::string Core::tokenMarkup(const std::string& text, const json& tokens)
+{
+    if (!tokens.is_object() || tokens.empty() || text.find('{') == std::string::npos) return text;
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        const size_t a = text.find('{', i);
+        if (a == std::string::npos) {
+            out.append(text, i, std::string::npos);
+            break;
+        }
+        out.append(text, i, a - i);
+        i = a;
+        bool dot;
+        const size_t e = referenceEnd(text, a, dot);
+        const auto it = dot && e < text.size() && text[e] == '}' ? tokens.find(text.substr(a + 1, e - a - 1)) : tokens.end();
+        if (it == tokens.end()) {
+            out += '{';
+            ++i;
+            continue;
+        }
+        out += it->is_string() ? it->get<std::string>() : it->dump();
+        i = e + 1;
+    }
+    return out;
+}
+
+// a member whose string is an expression (expressions.md): its references read by it, token("…"), not pasted in as text
+static bool exprKey(const std::string& k) { return k == "when" || (k.size() > 4 && k.compare(k.size() - 4, 4, "Expr") == 0); }
+
+// "{name}" alone: a token reference (styles-tokens.md); the name between the braces
+static bool tokenAlias(const json& v)
+{
+    if (!v.is_string()) return false;
+    return ooidget_ui::isWholeReference(v.get_ref<const std::string&>());
+}
+// whether a definition has a token reference - a member's whole value, or in an expression, which applyTokens makes the
+// expression read: applyTokens to run even with no tokens, so a reference to nothing is an absent member
+static bool tokenRefs(const json& v)
+{
+    if (tokenAlias(v)) return true;
+    if (v.is_object()) {
+        for (const auto& [k, x] : v.items())
+            if (exprKey(k) && x.is_string() ? x.get_ref<const std::string&>().find('{') != std::string::npos : tokenRefs(x)) return true;
+    } else if (v.is_array()) {
+        for (const auto& x : v)
+            if (tokenRefs(x)) return true;
+    }
+    return false;
+}
+
+// a reference's value, its aliases followed; null when it resolves to nothing - no such token, or a cycle
+static json resolveAlias(json v, const json& tokens)
+{
+    std::vector<std::string> seen;
+    while (tokenAlias(v)) {
+        std::string name = v.get<std::string>();
+        name = name.substr(1, name.size() - 2);
+        if (std::find(seen.begin(), seen.end(), name) != seen.end()) return nullptr;
+        seen.push_back(name);
+        const auto it = tokens.find(name);
+        if (it == tokens.end()) return nullptr;
+        v = *it;
+    }
+    return v;
+}
+
+// (a formula over tokens: its value; one reading a token there is none of, absent; one with no value, as written)
+static json formulaTokens(const json& v, const json& tokens)
+{
+    for (const auto& r : ooidget_ui::values::references(v))
+        if (!tokens.is_object() || !tokens.contains(r)) return nullptr;
+    const auto got = ooidget_ui::values::evaluate(v, [&](const std::string& r) -> std::optional<json> { return tokens[r]; });
+    return got ? *got : v;
+}
+
+// (an expression's references made reads, token("…") - literal: each one's value written in, where the tokens have it)
+static std::string expressionTokens(const std::string& x, const json& tokens, bool literal)
+{
+    const ooidget_ui::exprtokens::TokenLiteral own = [&](const std::string& name) -> std::optional<std::string> {
+        const auto t = tokens.is_object() ? tokens.find(name) : tokens.end();
+        return t == tokens.end() ? std::nullopt : std::optional<std::string>(t->dump(-1, ' ', false, json::error_handler_t::replace));
+    };
+    return ooidget_ui::exprtokens::expand(x, literal ? &own : nullptr);
+}
+
+static json objectTokens(const json& v, const json& tokens, bool literal)
+{
+    json o = json::object();
+    for (const auto& [k, x] : v.items()) {
+        if (exprKey(k) && x.is_string()) {
+            o[k] = expressionTokens(x.get<std::string>(), tokens, literal);
+            continue;
+        }
+        json r = Core::applyTokens(x, tokens, literal);
+        if (!r.is_null() || x.is_null()) o[k] = std::move(r);
+    }
+    return o;
+}
+
+static json arrayTokens(const json& v, const json& tokens, bool literal)
+{
+    json a = json::array();
+    for (const auto& x : v) {
+        json r = Core::applyTokens(x, tokens, literal);
+        if (!r.is_null() || x.is_null()) a.push_back(std::move(r));
+    }
+    return a;
+}
+
+json Core::applyTokens(const json& v, const json& tokens, bool literal)
+{
+    // ("{name}": the token's value - a number stays a number, a colour a string; one that resolves to nothing is an absent
+    // member, its default applying - styles-tokens.md - left out of its object or list)
+    if (tokenAlias(v)) return resolveAlias(v, tokens);
+    if (ooidget_ui::values::isFormula(v)) return formulaTokens(v, tokens);
+    if (v.is_object()) return objectTokens(v, tokens, literal);
+    if (v.is_array()) return arrayTokens(v, tokens, literal);
+    return v;
+}
+
+// a layer drawn as its fallback (extensions.md's Fallbacks): one of a kind this runtime does not know - none of layers.md's
+// kinds - or, for a host that draws no slots, a slot
+static bool fallsBack(const json& l, bool slots)
+{
+    if (!l.is_object() || !l.contains("fallback") || !l["fallback"].is_object()) return false;
+    if (slots && l.contains("slot")) return true;
+    // (an extension's kind, named: its host's to draw where it has one - the core's extension point falls back itself, in its box)
+    for (const char* kind : { "kind", "use", "slot", "primitive", "paint", "image", "svg", "svgExpr", "shape", "style", "pathExpr", "text", "runs" })
+        if (l.contains(kind)) return false;
+    return true;
+}
+static bool hasFallbacks(const json& widget, bool slots)
+{
+    const auto ls = widget.is_object() ? widget.find("layers") : widget.end();
+    if (!widget.is_object() || ls == widget.end() || !ls->is_array()) return false;
+    for (const auto& l : *ls)
+        if (fallsBack(l, slots)) return true;
+    return false;
+}
+static json withFallbacks(const json& widget, bool slots)
+{
+    if (!hasFallbacks(widget, slots)) return widget;
+    json w = widget;
+    for (auto& l : w["layers"]) {
+        if (!fallsBack(l, slots)) continue;
+        json f = l["fallback"];
+        for (const char* k : { "box", "frame", "when", "name" })
+            if (l.contains(k) && !f.contains(k)) f[k] = l[k];   // (where and when the layer is)
+        l = std::move(f);
+    }
+    return w;
+}
+
+json Core::slotsToFallbacks(const json& widget) { return withFallbacks(widget, true); }
+
+// the scope below `parent` where a component's own "tokenOverrides" and then its entry's apply (styles-tokens.md, Overriding tokens for a
+// subtree): each value resolved against the tokens the parent has, so an override reads none beside it; one that resolves to nothing is ignored
+uint32_t Core::scopeWith(uint32_t parent, const json* own, const json* entry)
+{
+    const auto some = [](const json* o) { return o && o->is_object() && !o->empty(); };
+    if (!some(own) && !some(entry)) return parent;
+    const uint64_t key = hashMix(hashMix(parent, own ? hashJson(*own) : 0), entry ? hashJson(*entry) : 0);
+    if (const auto known = tokenScopeIds_.find(key); known != tokenScopeIds_.end()) return known->second;
+    const json& inherited = tokensIn(parent);
+    json eff = inherited;
+    for (const json* o : { own, entry }) {
+        if (!some(o)) continue;
+        for (const auto& [name, value] : o->items()) {
+            json r = applyTokens(value, inherited);
+            if (!r.is_null()) eff[name] = std::move(r);
+        }
+    }
+    uint32_t id = parent;
+    if (eff != inherited) {
+        tokenScopes_.push_back(std::move(eff));
+        id = (uint32_t)tokenScopes_.size();
+    }
+    tokenScopeIds_[key] = id;
+    return id;
+}
+
+void Core::startGlide()
+{
+    if (reducedMotion || !root_.def) return;
+    glideFrom_.clear();
+    glideT0_ = now_;
+    glideE_ = 0;
+    const float z = root_.z > 0 ? root_.z : 1;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden) return;
+        for (const auto& k : n.kids) {
+            if (!k.hidden) glideFrom_[k.path] = { (k.r.x - root_.r.x) / z, (k.r.y - root_.r.y) / z, k.r.w / z, k.r.h / z };
+            walk(k);
+        }
+    };
+    walk(root_);
+}
+
+// (the tokens' fingerprint - with slotFallbacks, walked, not written out: each frame, each host -, what was made of the
+// tokens before dropped when it changed; the tokens with motion's built-ins under them, which a motion's duration may name)
+uint64_t Core::refreshTokens()
+{
+    const uint64_t th = tokens.empty() && !slotFallbacks ? 0 : hashMix(tokens.empty() ? 0 : hashJson(tokens), slotFallbacks ? 1 : 0);
+    if (th != tokensHash_) {
+        releaseInputs();
+        tokensHash_ = th;
+        tokenUses_.clear();
+        tokenScopes_.clear();
+        tokenScopeIds_.clear();
+        tokensEff_ = ooidget_ui::motion::tokensWithBuiltins(tokens);
+    }
+    if (tokensEff_.empty()) tokensEff_ = ooidget_ui::motion::tokensWithBuiltins(tokens);
+    return th;
+}
+
+// (a definition's own "tokenOverrides": null none)
+static const json* tokenOverridesOf(const json& d)
+{
+    const auto o = d.is_object() ? d.find("tokenOverrides") : d.end();
+    return o != d.end() ? &*o : nullptr;
+}
+
+// (as it is when there is nothing to apply - no tokens, no reference in an expression, no fallbacks: the definition itself,
+// which the host may know by its address, a font file beside it)
+bool Core::plainDef(const json& d, uint32_t scope) const { return !scope && tokens.empty() && !slotFallbacks && !tokenRefs(d) && !hasFallbacks(d, false); }
+
+// (in a scope of overridden tokens - 0 is none: below a component or an entry with "tokenOverrides" - it has the scope's own, its descendants' scope marked)
+json Core::preparedDef(const json& d, uint32_t scope) const
+{
+    json t = !scope && tokens.empty() && !tokenRefs(d) ? d : applyTokens(d, tokensIn(scope), scope != 0);
+    if (scope) t["__tokenScope"] = scope;
+    return withFallbacks(t, slotFallbacks);
+}
+
+// (a component used: its tokens applied and the references in its expressions read by them, its slots' fallbacks in - kept
+// while it and they are the same; with no tokens too, as an expression's reference still reads env.tokens, a host's)
+void Core::setResolver(const Resolve& resolve)
+{
+    resolveIn_ = [this, resolve](const std::string& n, uint32_t scope, const json* entry) -> const json* {
+        const json* d = resolve ? resolve(n) : nullptr;
+        if (!d) return nullptr;
+        const uint32_t sc = scopeWith(scope, tokenOverridesOf(*d), entry);
+        auto& slot = tokenUses_[sc ? n + '\x1f' + std::to_string(sc) : n];
+        if (slot.first != d) {
+            slot.first = d;
+            slot.second = plainDef(*d, sc) ? json() : preparedDef(*d, sc);
+        }
+        return slot.second.is_null() ? d : &slot.second;
+    };
+}
+
+// (the definitions the same as last frame - the host's version unchanged, and the tokens with it -: their hashes and
+// scripts, kept by address, still hold; else the widget hashed)
+bool Core::definitionsHeld(const json& widget)
+{
+    const bool held = definitionVersion && &widget == versionedAt_ && definitionVersion == versionedIs_;
+    if (!held) {
+        versionedHash_ = hashJson(widget);
+        versionedAt_ = definitionVersion ? &widget : nullptr;
+        versionedIs_ = definitionVersion;
+    }
+    return held;
+}
+
+// (a new definition - or new tokens: the state it starts with, what it had kept where it still has those keys)
+void Core::newDefinition(const json& widget, uint64_t h)
+{
+    releaseInputs();
+    const uint32_t rootScope = scopeWith(0, tokenOverridesOf(widget), nullptr);
+    defHash_ = h;
+    def_ = plainDef(widget, rootScope) ? widget : preparedDef(widget, rootScope);
+    trees_.clear();   // (the others' trees: of the definition gone)
+    json s = def_.value("state", json::object());
+    const bool first = !root_.def;   // (never laid out: what the host set before it is all kept)
+    if (state.is_object())
+        for (const auto& [k, v] : state.items())
+            if (first || s.contains(k) || k == "#children") s[k] = v;
+    state = s;
+    stateReplaced();
+}
+
+// (a state put back by its host - kept from before it was laid out - gets the defaults it lacks, its own values kept)
+// (both ordered by key: walked side by side, each default looked for once, not searched for - a page's state has
+// thousands. An insertion leaves the walk's place in the state where it was)
+void Core::mergeDefaults()
+{
+    const auto st = def_.find("state");
+    if (st == def_.end() || !st->is_object()) return;
+    const json::object_comparator_t before{};
+    auto at = state.begin();
+    for (auto d = st->begin(); d != st->end(); ++d) {
+        while (at != state.end() && before(at.key(), d.key())) ++at;
+        if (at == state.end() || before(d.key(), at.key())) {
+            state[d.key()] = *d;
+            stateChanged(d.key());
+        }
+    }
+}
+
+// (an app, or anything that says how it adapts: as big as its area, laid out in it)
+static bool adaptsToArea(const json& def)
+{ return def.contains("layout") || flag(def, "fit") || def.contains("minSize") || def.contains("maxSize") || def.contains("scaling") || def.contains("aspect"); }
+
+// (an app in its window, or any root a page fits to its element (fitArea): minSize, maxSize, scaling and aspect, shown centred, as
+// layout.md's fit has it; else, a preview, its design size fitted with a margin)
+Core::RootFit Core::rootFit(Rect area, float zoom) const
+{
+    const json sz = def_.value("size", json::array({ 100, 40 }));
+    if (!sz.is_array() || sz.size() != 2 || !sz[0].is_number() || !sz[1].is_number()) throw std::runtime_error("Widget size must resolve to two numbers");
+    RootFit f{ sz[0].get<float>(), sz[1].get<float>(), 0 };
+    f.z = zoom > 0 ? zoom : std::min(area.w / f.w, area.h / f.h) * .9f;
+    if (((adaptsToArea(def_) && fillArea) || fitArea) && zoom <= 0) {
+        const layout::Fit fit = layout::fitOf(def_, area.w, area.h);
+        f.w = (float)fit.w;
+        f.h = (float)fit.h;
+        f.z = fit.scale > 0 ? (float)fit.scale : 1;   // (an empty area shows nothing: no zoom of 0 to divide by)
+    }
+    return f;
+}
+
+// (a resize glide begun when the root's size changes, and stepped)
+void Core::stepGlide(const RootFit& f, double nowMs)
+{
+    if (resizeGlide && root_.def && glideW_ > 0 && (f.w != glideW_ || f.h != glideH_)) startGlide();
+    glideW_ = f.w;
+    glideH_ = f.h;
+    if (!glideFrom_.empty()) {
+        const float u = std::min(1.f, (float)(nowMs - glideT0_) / 220);
+        glideE_ = 1 - std::pow(1 - u, 3.f);
+        if (u >= 1) glideFrom_.clear();
+    }
+}
+
+// (the frame's pixel scale and env: its size, density and orientation, told to the scripts that read it)
+void Core::frameEnv(Rect area, float z, float pixelScale)
+{
+    pixelScale_ = pixelScale > 0 ? pixelScale : 1;
+    envW_ = area.w / z;
+    envH_ = area.h / z;
+    envDensity_ = z * pixelScale_;
+    if (area.h > 0) {   // (env.orientation: from the area's proportions, held while the host resizes)
+        const auto tok = [&](const char* k, double d) {
+            const auto t = tokens.find(k);
+            return t != tokens.end() && t->is_number() ? t->get<double>() : d;
+        };
+        frameAspect_ = area.w / area.h;
+        orientation_ = layout::orientationOf(frameAspect_, orientation_, resizing, tok("layout.orientation.threshold", 1.15), tok("layout.orientation.hold", 0.05));
+    }
+    if (usesEnv_) pushEnv();
+}
+
+// (the root's box, centred in the area; at a set zoom on whole device pixels - so edges on the design grid stay crisp at any DPI)
+static Rect centredBox(Rect area, float w, float hh, float z, float zoom, float pixelScale)
+{
+    float ox = area.x + (area.w - w * z) / 2, oy = area.y + (area.h - hh * z) / 2;
+    if (zoom > 0) {
+        const float s = pixelScale > 0 ? pixelScale : 1.f;
+        ox = std::round(ox * s) / s;
+        oy = std::round(oy * s) / s;
+    }
+    return { ox, oy, w * z, hh * z };
+}
+
+// (what is kept by definition: dropped when the definitions changed; the root's hash and its script)
+void Core::holdDefinitions(bool held, uint64_t h)
+{
+    if (!held || h != heldDefHash_) {
+        scriptKeys_.clear();
+        defHashes_.clear();
+        listed_.clear();
+        heldDefHash_ = h;
+    }
+    listsHeld_ = held;
+    defHashes_[&def_] = defHash_;   // (the root's: the widget's and the tokens', made above - not walked again)
+    root_.scriptKey = ensureScript(def_);
+}
+
+void Core::buildTree(Rect box, float z)
+{
+    ownHash_ = state.contains("#children") ? hashJson(state["#children"]) : 0;
+    const ViewOut rootView = makeView(def_, "", json::object(), -1, nullptr);
+    const size_t built = subtreesBuilt;
+    build(root_, def_, "", Node::noEntry, -1, rootView, box, z);
+    // (the whole tree kept - nothing it was built from changed since the last frame -: its nodes where they were, so
+    // their index too; the overlays as it last listed them, for evaluate makes its own list, of those it drew)
+    if (subtreesBuilt != built) reindex();
+    else overlays_ = indexedOverlays_;
+}
+
+void Core::layoutAt(const json& widget, Rect area, const Resolve& resolve, float zoom, float pixelScale, double nowMs)
+{
+    OOIDGET_UI_TRACE("core.layoutAt");
+    now_ = nowMs;
+    const uint64_t th = refreshTokens();
+    setResolver(resolve);
+    const double th0 = clockMs();
+    const bool held = definitionsHeld(widget);
+    const uint64_t h = hashMix(versionedHash_, th);
+    const double hashMs = clockMs() - th0;
+    if (h != defHash_) newDefinition(widget, h);
+    // (not walked for the defaults while a reporting host's state holds them all: nothing erased since they were merged)
+    else if (state.is_object() && !(defaultsHeld_ && reportsChanges && !walkWhole_)) mergeDefaults();
+    defaultsHeld_ = state.is_object();
+    const RootFit f = rootFit(area, zoom);
+    stepGlide(f, nowMs);
+    frameEnv(area, f.z, pixelScale);
+    const Rect box = centredBox(area, f.w, f.h, f.z, zoom, pixelScale);
+    parts_ = {};
+    parts_.hash = hashMs;
+    drawn_.clear();
+    holdDefinitions(held, h);
+    const double tb = clockMs();
+    buildTree(box, f.z);
+    if (settleFocus()) buildTree(box, f.z);   // (what an overlay did on coming into being: in this frame, not the next)
+    parts_.build = clockMs() - tb;
+}
+
+// what a script's answer about a node hangs on: its script, its view, the ui it reads, env. 0: nothing to go by, ask
+uint64_t Core::askedKey(const Node& n, uint32_t reads) const
+{
+    if (!n.viewP && !n.path.empty()) return 0;
+    uint64_t k = hashMix(hashText(n.scriptKey), n.viewHash);
+    k = hashMix(k, uiHash(n, reads));
+    k = hashMix(k, envHash_);
+    return k ? k : 1;
+}
+
+// (its motions' targets, as its script says them: asked again only when what they hang on changed)
+const json& Core::motionTargetsOf(const Node& n, const json& nv)
+{
+    const uint64_t asked = askedKey(n, exprsOf(n).uiAside);
+    AskedOf& memo = motionTargets_[n.path];
+    if (!memo.key || memo.key != asked) {
+        const std::string r = js(n.scriptKey, "__motion", json::array({ nv, ui(n), json::object() }).dump());
+        memo.value = json::parse(r.empty() ? "{}" : r, nullptr, false);
+        memo.key = script_->lastError.empty() ? asked : 0;
+    }
+    return memo.value;
+}
+
+// (the spec's: eased by a CSS easing over its duration, or a spring; reduced motion: at its target at once)
+float Core::specMotion(Tween& t, const json& spec, float to, double nowMs)
+{
+    const motion::Spec ms = motion::specOf(spec);
+    if (reducedMotion) {
+        t.st = {};
+        motion::moveTo(t.st, ms, to, nowMs);
+        return to;
+    }
+    if (motion::moveTo(t.st, ms, to, nowMs)) animating_ = true;
+    return (float)t.st.value;
+}
+
+// (an old "ease" over u, 0 to 1)
+static float easeOf(const std::string& ease, float u)
+{
+    float e = u;
+    if (ease == "easeOut") e = 1 - (1 - u) * (1 - u) * (1 - u);
+    else if (ease == "easeIn") e = u * u * u;
+    else if (ease == "easeInOut") e = u < .5f ? 4 * u * u * u : 1 - std::pow(-2 * u + 2, 3.f) / 2;
+    else if (ease == "spring") e = u >= 1 ? 1 : 1 - std::exp(-6 * u) * std::cos(12 * u);   // (an overshoot, settling)
+    return e;
+}
+
+// (an old "ease", as it was: from where it is toward its target over its duration)
+float Core::easedMotion(Tween& t, const json& spec, float to, bool fresh, double now)
+{
+    if (fresh) {
+        t.from = t.to = t.value = to;
+        t.t0 = now;
+    } else if (to != t.to) {
+        t.from = t.value;
+        t.to = to;
+        t.t0 = now;
+    }   // (a new target: from where it is now, so a reversal is smooth)
+    const float dur = std::max(1.f, spec.value("duration", 300.f));
+    const float u = reducedMotion ? 1.f : std::min(1.f, (float)(now - t.t0) / dur);
+    const float e = easeOf(spec.value("ease", std::string("easeOut")), u);
+    t.value = t.from + (t.to - t.from) * e;
+    if (u < 1) animating_ = true;
+    return t.value;
+}
+
+// its motions stepped to now - each value toward its target (the spec's motion, Motion.h; an old "ease" as it was) -
+// whether it is drawn or only laid out: a headless host eases as a drawn one
+json Core::stepMotions(const Node& n, const json& nv)
+{
+    OOIDGET_UI_TRACE("core.evalNode.motion");
+    const json& def = *n.def;
+    json m = json::object();
+    if (!def.contains("motions") && !def.contains("motion")) return m;
+    auto& tw = tweens_[n.path];
+    const json& targets = motionTargetsOf(n, nv);
+    const json& specs = def.contains("motions") ? def["motions"] : def["motion"];
+    for (const auto& [k, spec] : specs.items()) {
+        const float to = targets.is_object() && targets.contains(k) && targets[k].is_number() ? targets[k].get<float>() : 0.f;
+        auto [it, fresh] = tw.try_emplace(k);
+        m[k] = spec.contains("ease") ? easedMotion(it->second, spec, to, fresh, now_) : specMotion(it->second, spec, to, now_);
+    }
+    return m;
+}
+
+std::string Core::slotAt(float x, float y, Rect* r) const
+{
+    const Node* top = at(x, y);
+    if (!top) return {};
+    for (auto it = drawn_.rbegin(); it != drawn_.rend(); ++it)
+        if (it->path == top->path && it->kind.rfind("slot ", 0) == 0 && it->r.contains(x, y)) {
+            if (r) *r = it->r;
+            return it->kind.substr(5);
+        }
+    return {};
+}
+
+std::vector<std::string> Core::uncompiled() { return { uncompiledSources().begin(), uncompiledSources().end() }; }
+
+Core::Pick Core::pick(float x, float y) const
+{
+    const Node* n = at(x, y, false);
+    if (!n) return {};
+    Pick pk{ true, n->entry->value("use", std::string()), n->path, n->r };
+    for (auto it = drawn_.rbegin(); it != drawn_.rend(); ++it)   // (the last drawn - the topmost - under the pointer)
+        if (it->path == n->path && it->r.contains(x, y)) {
+            pk.layer = it->layer;
+            pk.layerR = it->r;
+            pk.layerKind = it->kind;
+            break;
+        }
+    return pk;
+}
+
+bool Core::pointerMove(float x, float y, double nowMs)
+{
+    now_ = nowMs;
+    pointerX_ = x;
+    pointerY_ = y;
+    if (edit_.selecting) {
+        edit_.caret = placeAt(x);
+        return true;
+    }   // (dragging across the text: selecting)
+    if (downSet_) {   // (pressed: a drag - from the state it had when pressed, by how far in its own units)
+        const Node* n = find(down_);
+        if (!n) return false;
+        const float dx = (x - pressX_) / n->z, dy = (y - pressY_) / n->z;
+        if (std::abs(dx) + std::abs(dy) > 2 / n->z) dragged_ = true;
+        if (dragged_) call(*n, "drag", json::array({ pressState_, dx, dy, ui(*n), viewOf(*n) }));   // (its state as pressed, how far, and its state now - the web's five)
+        return true;
+    }
+    const Node* n = at(x, y);
+    const bool set = n != nullptr;
+    const std::string path = n ? n->path : std::string(), region = n ? regionOf(*n, x, y) : std::string();
+    if (set == hoverSet_ && path == hover_ && region == hoverRegion_)
+        return n && (exprsOf(*n).uiLayers | exprsOf(*n).uiAside) & UiPointer;   // (the same part: a change only to what reads where the pointer is)
+    hoverSet_ = set;
+    hover_ = path;
+    hoverRegion_ = region;
+    return true;
+}
+
+// (an instance with no handler lets an event pass to its parent. A field or a focusable part keeps its press)
+const Core::Node* Core::pressTarget(const Node* n) const
+{
+    for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
+        for (const char* h : { "press", "drag", "release", "click", "dblclick" })
+            if (script_->has(p->scriptKey, h)) return p;
+        if (p->def->value("focusable", false) || p->entry->value("focusable", false) || inputOf(*p).n) return p;
+    }
+    return n;
+}
+
+// (a press outside the topmost modal overlay: that overlay dismissed, nothing else pressed)
+bool Core::pressOutsideModal(float x, float y)
+{
+    for (auto overlay = overlays_.rbegin(); overlay != overlays_.rend(); ++overlay)
+        if (!pointerExcluded(**overlay) && flag(*(*overlay)->entry, "modal")) {
+            if (!(*overlay)->r.contains(x, y)) {
+                downSet_ = false;
+                down_.clear();
+                dismiss(**overlay);
+                return true;
+            }
+            break;
+        }
+    return false;
+}
+
+// (a click noted where and when it was: the first of a double click on a field)
+void Core::noteClick(float x, float y)
+{
+    lastClick_ = now_;
+    lastClickX_ = x;
+    lastClickY_ = y;
+}
+
+// (a press while editing: on the field, the caret there - a second click soon after selects it all - and taken; elsewhere,
+// what was typed set and the press goes on)
+bool Core::pressWhileEditing(float x, float y)
+{
+    const Node* on = at(x, y);
+    if (!edit_.line.contains(x, y) && !(on && on->path == edit_.path && regionOf(*on, x, y).empty())) {
+        endEdit(true);
+        return false;
+    }
+    const bool twice = now_ - lastClick_ < 400 && std::abs(x - lastClickX_) <= 4 && std::abs(y - lastClickY_) <= 4;   // (as Windows counts one: SM_CXDOUBLECLK)
+    noteClick(x, y);
+    if (twice) {
+        edit_.anchor = 0;
+        edit_.caret = (int)edit_.text.size();
+    } else {
+        edit_.caret = edit_.anchor = placeAt(x);
+        edit_.selecting = true;
+    }
+    edit_.since = now_;
+    return true;
+}
+
+bool Core::pointerDown(float x, float y, double nowMs)
+{
+    utf8input::reset(this);
+    now_ = nowMs;
+    if (pressOutsideModal(x, y)) return true;
+    if (edit_.active && pressWhileEditing(x, y)) return true;
+    pointerX_ = x;
+    pointerY_ = y;
+    for (const Node* o : std::vector<const Node*>(overlays_))
+        if (!pointerExcluded(*o) && !o->r.contains(x, y)) dismiss(*o);   // (a press outside an overlay: as its entry says - a menu closes)
+    focusVisible_ = false;
+    const Node* n = pressTarget(at(x, y));
+    if (!n) return false;
+    focus_ = n->path;
+    focusSet_ = true;   // (the node last pressed: keys are its)
+    downSet_ = true;
+    down_ = n->path;
+    downRegion_ = regionOf(*n, x, y);
+    pressX_ = x;
+    pressY_ = y;
+    pressState_ = viewOf(*n);
+    dragged_ = false;
+    call(*n, "press", json::array({ viewOf(*n), ui(*n) }));
+    return true;
+}
+
+bool Core::modalOpen() const
+{
+    return std::any_of(overlays_.begin(), overlays_.end(), [](const Node* node) { return flag(*node->entry, "modal"); });
+}
+
+Rect Core::findWhere(const std::string& key, const json& value) const
+{
+    std::function<const Node*(const Node&)> walk = [&](const Node& n) -> const Node* {
+        // (its state as this frame laid it out, as its box: viewOf would make it again from every parent's, at each node)
+        if (!n.hidden) {
+            const json& v = n.path.empty() ? state : n.view();
+            if (v.is_object())
+                if (const auto it = v.find(key); it != v.end() && *it == value) return &n;
+        }
+        for (const auto& k : n.kids)
+            if (const Node* r = walk(k)) return r;
+        return nullptr;
+    };
+    const Node* n = walk(root_);
+    return n ? n->r : Rect{};
+}
+
+template <class F> void Core::eachViewWith(const std::string& key, const F& f) const
+{
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden) return;
+        if (const json& v = n.path.empty() ? state : n.view(); v.is_object() && v.contains(key)) f(v, n.r);
+        for (const auto& k : n.kids) walk(k);
+    };
+    walk(root_);
+}
+
+std::vector<std::pair<Core::json, Rect>> Core::findAll(const std::string& key) const
+{
+    std::vector<std::pair<json, Rect>> found;
+    eachViewWith(key, [&](const json& view, Rect box) { found.emplace_back(view, box); });
+    return found;
+}
+
+std::vector<Core::FoundView> Core::findViews(const std::string& key) const
+{
+    std::vector<FoundView> found;
+    eachViewWith(key, [&](const json& view, Rect box) { found.push_back({ view, box }); });
+    return found;
+}
+
+std::vector<Rect> Core::kidBoxes(size_t child) const
+{
+    std::vector<Rect> out;
+    const std::string one = std::to_string(child), many = one + ".";
+    for (const auto& k : root_.kids)
+        if (!k.hidden && (k.path == one || k.path.rfind(many, 0) == 0)) out.push_back(k.r);
+    return out;
+}
+
+bool Core::contextMenu(float x, float y, double nowMs)
+{
+    now_ = nowMs;
+    pointerX_ = x;
+    pointerY_ = y;
+    // (on a text field: its menu, the app's to show - "input.menu" with what it can do now; the pick back via editCommand)
+    if (const Node* f = at(x, y); f && (edit_.active ? f->path == edit_.path :
+                                                       (f->def->value("focusable", false) && inputOf(*f).n != nullptr &&
+                                                        (*f->def)["layers"][inputOf(*f).layer]["input"].value("activate", std::string("click")) != "doubleClick"))) {
+        const bool begun = edit_.active;   // (begun by this press: the caret goes where it is, nothing selected)
+        if (!begun) {
+            const InputHit h = inputOf(*f);
+            beginEdit(*h.n, h.layer);
+            edit_.placeX = x;
+        }
+        const bool sel = begun && edit_.caret != edit_.anchor;
+        const json params = {
+            { "x", x }, { "y", y }, { "cut", sel }, { "copy", sel }, { "paste", clipboardGet && !clipboardGet().empty() }, { "selectAll", !edit_.text.empty() }, { "undo", !edit_.undo.empty() }
+        };
+        emitCommand({ { "method", "input.menu" }, { "params", params }, { "from", f->path } });
+        return true;
+    }
+    for (const Node* n = at(x, y); n;) {
+        // A secondary press supplies its own position, even without a prior
+        // hover event. Bubble in each receiver's coordinates; do not synthesize
+        // pointerMove, which could invoke an unrelated active drag.
+        json contextUi = ui(*n);
+        contextUi["px"] = contextUi["x"] = (x - n->r.x) / n->z;
+        contextUi["py"] = contextUi["y"] = (y - n->r.y) / n->z;
+        contextUi["rootX"] = (x - root_.r.x) / root_.z;
+        contextUi["rootY"] = (y - root_.r.y) / root_.z;
+        if (call(*n, "context", json::array({ viewOf(*n), contextUi }))) return true;
+        if (n->path.empty()) break;
+        n = find(parentOf(n->path));
+        if (!n) n = &root_;
+    }
+    return false;
+}
+
+bool Core::pointerCancel(double nowMs)
+{
+    now_ = nowMs;
+    edit_.selecting = false;
+    if (!downSet_) return false;
+    const std::string path = down_;
+    downSet_ = false;
+    down_.clear();
+    downRegion_.clear();
+    pointerX_ = pointerY_ = -1e6f;
+    hoverSet_ = false;
+    hover_.clear();
+    if (const Node* n = find(path)) {
+        const char* handler = script_->has(n->scriptKey, "cancel") ? "cancel" : "release";
+        call(*n, handler, json::array({ viewOf(*n), ui(*n) }));
+    }
+    return true;
+}
+
+// (a click that begins no edit: the part's click; a second soon after, near it, its dblclick - or a double-click field's edit)
+void Core::clickPart(const Node& n, const InputHit& hit, bool doubleInput, float x, float y)
+{
+    const std::string path = n.path;
+    call(n, "click", json::array({ viewOf(n), ui(n) }));
+    const bool twice = clicked_.path == path && now_ - clicked_.at < 400 && std::abs(x - clicked_.x) <= 4 && std::abs(y - clicked_.y) <= 4;   // (as Windows counts one: SM_CXDOUBLECLK)
+    clicked_ = twice ? ClickAt{} : ClickAt{ path, now_, x, y };   // (a third click starts another pair, as the DOM's dblclick)
+    if (twice && doubleInput && !ctrlHeld) {
+        beginEdit(*hit.n, hit.layer);
+        noteClick(x, y);
+    } else if (const Node* m = !twice ? nullptr : path.empty() ? &root_ : find(path)) call(*m, "dblclick", json::array({ viewOf(*m), ui(*m) }));
+}
+
+// (a press released where it began, not dragged: a field's edit begun, else a click)
+void Core::releaseOn(const Node& n, float x, float y)
+{
+    InputHit hit = inputAt(x, y);
+    if (!hit.n && n.def->value("focusable", false) && regionOf(n, x, y).empty()) hit = inputOf(n);   // (anywhere on a field - its icon too - as a text box takes a click)
+    const bool doubleInput = hit.n && (*hit.n->def)["layers"][hit.layer]["input"].value("activate", std::string("click")) == "doubleClick";
+    if (hit.n && hit.n->path == n.path && !doubleInput) {
+        beginEdit(*hit.n, hit.layer);
+        if (!flag((*hit.n->def)["layers"][hit.layer]["input"], "selectAll")) edit_.placeX = x;
+        noteClick(x, y);
+    }   // (editing it, the caret where it was clicked; a double click's first)
+    else
+        clickPart(n, hit, doubleInput, x, y);
+}
+
+bool Core::pointerUp(float x, float y, double nowMs)
+{
+    now_ = nowMs;
+    pointerX_ = x;
+    pointerY_ = y;   // release and click observe this event, even without a preceding move
+    if (edit_.selecting) {
+        edit_.selecting = false;
+        return true;
+    }
+    if (!downSet_) return false;
+    if (const Node* n = find(down_); n && !dragged_ && inputBoxOf(*n).contains(x, y)) releaseOn(*n, x, y);
+    if (const Node* n = find(down_)) call(*n, "release", json::array({ viewOf(*n), ui(*n) }));   // Every completed press releases, including an ordinary click with no movement.
+    downSet_ = false;
+    down_.clear();
+    downRegion_.clear();
+    pointerMove(x, y, nowMs);
+    return true;
+}
+
+// --- inputs: a text layer's "input" - { mask: "___.___" (_ a digit's place, anything else a literal), value: JS (s) ->
+// its text, commit: JS (s, v) -> the state an edited text sets } - edited in place: caret, selection, the keyboard -------
+Core::InputHit Core::inputAt(float x, float y) const
+{
+    const Node* n = at(x, y);
+    if (!n || !regionOf(*n, x, y).empty()) return {};   // (a named region - a chevron - is not the text)
+    if (flag(n->view(), "disabled")) return {};   // (a disabled field: not edited)
+    const auto layers = n->def->value("layers", json::array());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const json& l = layers[i];
+        if (!l.contains("input")) continue;
+        json b = l.value("box", json::array({ 0, 0, 0, 0 }));
+        if (l.contains("frame")) {   // (anchored: its box from the node's size, as drawn)
+            const json u = { { "w", n->r.w / n->z }, { "h", n->r.h / n->z } };
+            const json& s = n->view();
+            const auto fb = frameBox(l["frame"], n->r.w / n->z, n->r.h / n->z, [&](const json& v) { return const_cast<Core*>(this)->num(v, s, u, 0); });
+            b = json::array({ fb[0], fb[1], fb[2], fb[3] });
+        }
+        const Rect r{ n->r.x + b[0].get<float>() * n->z, n->r.y + b[1].get<float>() * n->z, b[2].get<float>() * n->z, b[3].get<float>() * n->z };
+        if (r.contains(x, y)) return { n, i };
+    }
+    return {};
+}
+
+// (a mask's groups of digits' places: each run of '_' between its literals, as [start, end))
+static std::vector<std::pair<size_t, size_t>> maskGroups(const std::string& mask)
+{
+    std::vector<std::pair<size_t, size_t>> groups;
+    size_t s0 = 0;
+    for (size_t i = 0; i <= mask.size(); ++i)
+        if (i == mask.size() || mask[i] != '_') {
+            groups.push_back({ s0, i });
+            s0 = i + 1;
+        }
+    return groups;
+}
+
+// (a value's digits, split at the mask's literals)
+static std::vector<std::string> maskParts(const std::string& value, const std::string& mask)
+{
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char ch : value) {
+        if (std::isdigit((unsigned char)ch)) cur += ch;
+        else if (mask.find(ch) != std::string::npos) {
+            parts.push_back(cur);
+            cur.clear();
+        }
+    }
+    parts.push_back(cur);
+    return parts;
+}
+
+// (the value into the mask: split at the literals; the first group right-aligned in its places, the others left. firstEnd:
+// where the first group - the whole part - ends)
+static std::string maskedText(const std::string& mask, const std::string& value, size_t& firstEnd)
+{
+    std::string text(mask.size(), ' ');
+    for (size_t i = 0; i < mask.size(); ++i)
+        if (mask[i] != '_') text[i] = mask[i];
+    const auto groups = maskGroups(mask);
+    const auto parts = maskParts(value, mask);
+    for (size_t g = 0; g < groups.size() && g < parts.size(); ++g) {
+        const auto [a, b] = groups[g];
+        const std::string& p = parts[g];
+        const size_t n2 = std::min(p.size(), b - a);
+        if (g == 0)
+            for (size_t k = 0; k < n2; ++k) text[b - n2 + k] = p[p.size() - n2 + k];
+        else
+            for (size_t k = 0; k < n2; ++k) text[a + k] = p[k];
+    }
+    firstEnd = groups.front().second;
+    return text;
+}
+
+void Core::beginEdit(const Node& n, size_t layer)
+{
+    utf8input::reset(this);
+    const json& l = (*n.def)["layers"][layer];
+    const std::string r = js(n.scriptKey, "__inputValue", json::array({ (int)layer, viewOf(n) }).dump());
+    const json v = json::parse(r.empty() ? "\"\"" : r, nullptr, false);
+    const std::string value = v.is_string() ? v.get<std::string>() : std::string();
+    Edit e;
+    e.since = now_;
+    e.active = true;
+    e.path = n.path;
+    e.layer = layer;
+    if (flag(l["input"], "text")) {   // (free text: its value as it is, all selected)
+        e.free = true;
+        e.text = value;
+        e.anchor = 0;
+        e.caret = (int)e.text.size();
+    } else {
+        e.mask = l["input"].value("mask", std::string("________"));
+        size_t firstEnd = 0;
+        e.text = maskedText(e.mask, value, firstEnd);
+        // (the caret after the whole part's last digit, that digit marked; the first digit typed starts a fresh number)
+        e.caret = e.anchor = (int)firstEnd;
+        e.fresh = true;
+    }
+    edit_ = std::move(e);
+}
+
+void Core::endEdit(bool commit)
+{
+    utf8input::reset(this);
+    if (!edit_.active) return;
+    const Edit e = edit_;
+    edit_ = Edit{};
+    const Node* n = find(e.path);
+    if (!commit || !n) return;
+    if (e.free && e.undo.empty() && (*n->def)["layers"][e.layer]["input"].value("activate", std::string("click")) == "doubleClick") return;
+    std::string v;
+    for (size_t i = 0; i < e.text.size(); ++i)
+        if (e.free || e.text[i] != ' ') v += e.text[i];   // (its digits and literals; free text as typed)
+    const std::string r = js(n->scriptKey, "__inputCommit", json::array({ (int)e.layer, viewOf(*n), v }).dump());
+    const json j = json::parse(r.empty() ? "null" : r, nullptr, false);
+    if (j.is_object()) applyResult(*n, j);
+    else if (r.empty() && !script_->lastError.empty()) error = script_->lastError;   // (a command too: { $cmd })
+}
+
+int Core::placeAt(float x) const
+{
+    const auto& g = edit_.glyphs;
+    if (g.empty()) return 0;
+    int best = 0;
+    float bd = 1e9f;
+    for (int k = 0; k <= (int)g.size(); ++k) {
+        // A UTF-16 surrogate pair is one character: its middle is not a caret stop.
+        if (edit_.free && utf8input::byteToGlyph(edit_.text, utf8input::glyphToByte(edit_.text, k)) != k) continue;
+        const float bx = k == 0 ? g[0].first : k == (int)g.size() ? g.back().second : (g[k - 1].second + g[k].first) / 2;
+        if (std::abs(bx - x) < bd) {
+            bd = std::abs(bx - x);
+            best = k;
+        }
+    }
+    return edit_.free ? utf8input::glyphToByte(edit_.text, best) : best;
+}
+
+void Core::clearSelection()
+{
+    const int a = std::min(edit_.caret, edit_.anchor), b = std::max(edit_.caret, edit_.anchor);
+    if (edit_.free) {
+        edit_.text.erase((size_t)a, (size_t)(b - a));
+        edit_.caret = edit_.anchor = a;
+        return;
+    }
+    for (int i = a; i < b; ++i)
+        if (edit_.mask[i] == '_') edit_.text[i] = ' ';
+    edit_.caret = edit_.anchor = a;
+}
+
+// (where a mask's whole part - its first group - ends: at its first literal, else its end)
+static int wholePartEnd(const std::string& mask)
+{
+    int end = (int)mask.size();
+    for (int p = 0; p < (int)mask.size(); ++p)
+        if (mask[p] != '_') {
+            end = p;
+            break;
+        }
+    return end;
+}
+
+void Core::typeDigit(char d)
+{
+    const int end = wholePartEnd(edit_.mask);
+    if (edit_.fresh) {   // (the first digit typed: a new number - every place emptied, typed from the whole part's end)
+        edit_.fresh = false;
+        for (size_t k = 0; k < edit_.mask.size(); ++k)
+            if (edit_.mask[k] == '_') edit_.text[k] = ' ';
+        edit_.caret = edit_.anchor = end;
+    }
+    if (edit_.caret != edit_.anchor) clearSelection();
+    if (edit_.caret <= end && !edit_.text.empty() && edit_.text[0] == ' ') {   // (the first group - the whole part - filled from the right, as a calculator)
+        for (int p = 0; p + 1 < end; ++p) edit_.text[p] = edit_.text[p + 1];
+        edit_.text[end - 1] = d;
+        edit_.caret = edit_.anchor = end;
+        return;
+    }
+    for (int p = edit_.caret; p < (int)edit_.mask.size(); ++p)
+        if (edit_.mask[p] == '_') {
+            edit_.text[p] = d;
+            edit_.caret = edit_.anchor = p + 1;
+            return;
+        }
+}
+
+// (free text: the character before the caret, or after it)
+void Core::eraseFree(bool forward)
+{
+    if (forward) {
+        if (edit_.caret < (int)edit_.text.size()) edit_.text.erase((size_t)edit_.caret, (size_t)(utf8input::next(edit_.text, edit_.caret) - edit_.caret));
+    } else if (edit_.caret > 0) {
+        const int before = utf8input::previous(edit_.text, edit_.caret);
+        edit_.text.erase((size_t)before, (size_t)(edit_.caret - before));
+        edit_.caret = edit_.anchor = before;
+    }
+}
+
+// (a mask's digit: the whole part's last, as a calculator - the rest shifted right -, else the next place's or the one before)
+void Core::eraseMasked(bool forward)
+{
+    const int end = wholePartEnd(edit_.mask);
+    if (!forward && edit_.caret == end && end > 0) {
+        for (int p = end - 1; p > 0; --p) edit_.text[p] = edit_.text[p - 1];
+        edit_.text[0] = ' ';
+        return;
+    }
+    if (forward) {
+        for (int p = edit_.caret; p < (int)edit_.mask.size(); ++p)
+            if (edit_.mask[p] == '_') {
+                edit_.text[p] = ' ';
+                return;
+            }
+    } else
+        for (int p = edit_.caret - 1; p >= 0; --p)
+            if (edit_.mask[p] == '_') {
+                edit_.text[p] = ' ';
+                edit_.caret = edit_.anchor = p;
+                return;
+            }
+}
+
+void Core::erase(bool forward)
+{
+    edit_.fresh = false;
+    if (edit_.caret != edit_.anchor) {
+        clearSelection();
+        return;
+    }
+    if (edit_.free) eraseFree(forward);
+    else eraseMasked(forward);
+}
+
+std::vector<const Core::Node*> Core::focusables() const
+{
+    std::vector<const Node*> out;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden) return;
+        if (flag(*n.entry, "focusable") || flag(*n.def, "focusable")) out.push_back(&n);
+        for (const auto& k : n.kids) walk(k);
+    };
+    walk(root_);
+    return out;
+}
+
+void Core::moveFocus(bool back)
+{
+    const auto fs = focusables();
+    if (fs.empty()) return;
+    // (how many come before the focus in tree order: it need not be one of them - a node pressed)
+    int before = 0, self = 0;
+    bool past = false;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden || past) return;
+        const bool can = flag(*n.entry, "focusable") || flag(*n.def, "focusable");
+        if (focusSet_ && n.path == focus_) {
+            past = true;
+            self = can;
+            return;
+        }
+        before += can;
+        for (const auto& k : n.kids) walk(k);
+    };
+    walk(root_);
+    const int count = (int)fs.size(), to = !past ? (back ? count - 1 : 0) : back ? before - 1 : before + self;
+    if (to < 0 || to >= count) {
+        focus_.clear();
+        focusSet_ = false;
+        focusVisible_ = false;
+        focusLeft_ = back ? -1 : 1;
+        return;
+    }   // (past the ends: out, to the host)
+    focus_ = fs[(size_t)to]->path;
+    focusSet_ = true;
+    focusVisible_ = true;
+    revealFocus();
+}
+
+// (how far a scroller scrolls, in its units, to show [start, start + length) on its axis: it all where it fits, else its
+// start - at most to its content's end)
+static double scrolledTo(double cur, double start, double length, double edge, double extent, double z, double content)
+{
+    const double delta = length > extent || start < edge ? start - edge : std::max(0.0, start + length - edge - extent);
+    const double room = content - extent / z;
+    return std::clamp(cur + delta / z, 0.0, std::max(0.0, room));
+}
+
+// (one axis of a scroller above the focus: scrolled - into patch - so the focus shows, what shows of it moved with it)
+void Core::revealOnAxis(const Node& p, const json& ws, const json& view, bool vertical, Rect& visible, json& patch) const
+{
+    const char* axis = vertical ? "y" : "x";
+    if (!ws.contains(axis) || !ws[axis].is_string()) return;
+    const std::string key = ws[axis].get<std::string>();
+    const auto old = view.find(key);
+    if (old != view.end() && !old->is_number()) return;
+    const double cur = old == view.end() ? 0.0 : old->get<double>();
+    const double start = vertical ? visible.y : visible.x, length = vertical ? visible.h : visible.w;
+    const double edge = vertical ? p.r.y : p.r.x, extent = vertical ? p.r.h : p.r.w;
+    const double to = scrolledTo(cur, start, length, edge, extent, p.z, vertical ? p.contentH : p.contentW);
+    if (std::abs(to - cur) < 1e-5) return;
+    patch[key] = to;
+    if (vertical) visible.y -= (float)((to - cur) * p.z);
+    else visible.x -= (float)((to - cur) * p.z);
+}
+
+void Core::revealFocus()
+{
+    const Node* focused = focusSet_ ? find(focus_) : nullptr;
+    if (!focused) return;
+    Rect visible = focused->r;
+    for (const Node* p = focused->path.empty() ? nullptr : find(parentOf(focused->path)); p; p = p->path.empty() ? nullptr : find(parentOf(p->path))) {
+        const json ws = p->def->value("wheelScroll", json());
+        if (!ws.is_object() || p->z <= 0) continue;
+        json patch = json::object();
+        const json view = viewOf(*p);
+        for (const bool vertical : { false, true }) revealOnAxis(*p, ws, view, vertical, visible, patch);
+        if (!patch.empty()) write(*p, patch);
+    }
+}
+
+bool Core::focusIn(bool back)
+{
+    if (focusSet_ || focusables().empty()) return false;
+    moveFocus(back);
+    return true;
+}
+
+std::string Core::focusedComponent() const
+{
+    if (!focusSet_) return {};
+    const Node* node = find(focus_);
+    return node && node->entry ? node->entry->value("use", std::string()) : std::string();
+}
+
+void Core::focusOut()
+{
+    // Release to the original recipient before focus is cleared; later platform key-up is a no-op.
+    releaseInputs();
+
+    if (edit_.active) endEdit(true);
+    focus_.clear();
+    focusSet_ = false;
+    focusVisible_ = false;
+}
+
+bool Core::offerKey(const Node& n, const json& event, bool ctrl, bool alt)
+{
+    if (!script_->has(n.scriptKey, "key")) return false;
+    json u = ui(n);
+    u["ctrl"] = ctrl;
+    u["alt"] = alt;
+    const std::string r = script_->call(n.scriptKey, "key", json::array({ viewOf(n), event, u }).dump());
+    if (r.empty()) {
+        if (!script_->lastError.empty()) error = script_->lastError;
+        return false;
+    }
+    const bool handled = applyResult(n, json::parse(r, nullptr, false));
+    if (handled && script_->has(n.scriptKey, "keyUp")) heldKeys_.try_emplace(event.value("code", std::string()), n.path, event);
+    return handled;
+}
+
+void Core::releaseInputs()
+{
+    pointerCancel(now_);
+    releaseKeys();
+}
+
+void Core::releaseKeys()
+{
+    const auto held = heldKeys_;
+    for (const auto& [code, recipient] : held) releaseKey(code, recipient.second);
+}
+
+bool Core::releaseKey(const std::string& code, const json& event)
+{
+    auto it = heldKeys_.find(code);
+    if (it == heldKeys_.end()) return false;
+    if (it->second.second.value("__shortcut", false)) {
+        heldKeys_.erase(it);
+        return true;
+    }
+    const std::string path = it->second.first;
+    heldKeys_.erase(it);
+    const Node* n = find(path);
+    if (!n || !script_->has(n->scriptKey, "keyUp")) return false;
+    const std::string r = script_->call(n->scriptKey, "keyUp", json::array({ viewOf(*n), event, ui(*n) }).dump());
+    if (r.empty()) {
+        if (!script_->lastError.empty()) error = script_->lastError;
+        return false;
+    }
+    return applyResult(*n, json::parse(r, nullptr, false));
+}
+
+namespace {
+// a virtual key's DOM names, for a host that has only the key: { key, code } as a KeyboardEvent gives them
+void domNames(int vk, bool plainShift, std::string& key, std::string& code)
+{
+    static const std::map<int, std::pair<const char*, const char*>> named{ { 0x2E, { "Delete", "Delete" } },
+                                                                           { 0x08, { "Backspace", "Backspace" } },
+                                                                           { 0x25, { "ArrowLeft", "ArrowLeft" } },
+                                                                           { 0x26, { "ArrowUp", "ArrowUp" } },
+                                                                           { 0x27, { "ArrowRight", "ArrowRight" } },
+                                                                           { 0x28, { "ArrowDown", "ArrowDown" } },
+                                                                           { 0x0D, { "Enter", "Enter" } },
+                                                                           { 0x1B, { "Escape", "Escape" } },
+                                                                           { 0x20, { " ", "Space" } },
+                                                                           { 0x24, { "Home", "Home" } },
+                                                                           { 0x23, { "End", "End" } },
+                                                                           { 0x09, { "Tab", "Tab" } },
+                                                                           { 0x21, { "PageUp", "PageUp" } },
+                                                                           { 0x22, { "PageDown", "PageDown" } },
+                                                                           { 0x5D, { "ContextMenu", "ContextMenu" } } };
+    std::string k, c;
+    if (const auto it = named.find(vk); it != named.end()) {
+        k = it->second.first;
+        c = it->second.second;
+    } else if (vk >= 'A' && vk <= 'Z') {
+        k = std::string(1, (char)(plainShift ? vk : vk + 32));
+        c = "Key" + std::string(1, (char)vk);
+    } else if (vk >= '0' && vk <= '9') {
+        k = std::string(1, (char)vk);
+        c = "Digit" + k;
+    } else if (vk >= 0x70 && vk <= 0x7B) c = k = "F" + std::to_string(vk - 0x6F);
+    if (key.empty()) key = k;
+    if (code.empty()) code = c;
+}
+// (a shortcut's name, as the root's "keys" name it: "ctrl+alt+shift+" as held, then the key's name in lower case)
+std::string comboOf(const std::string& name, bool ctrl, bool alt, bool shift)
+{
+    std::string combo;
+    if (ctrl) combo += "ctrl+";
+    if (alt) combo += "alt+";
+    if (shift) combo += "shift+";
+    for (char ch : name) combo += char(std::tolower(static_cast<unsigned char>(ch)));
+    return combo;
+}
+}
+
+bool Core::keyUp(const KeyEvent& e, double nowMs)
+{
+    now_ = nowMs;
+    std::string name = e.key, code = e.code;
+    domNames(e.vk, e.shift && !e.ctrl && !e.alt, name, code);
+    return releaseKey(code, json{ { "key", name }, { "code", code }, { "shift", e.shift }, { "ctrl", e.ctrl }, { "alt", e.alt }, { "meta", e.meta } });
+}
+
+bool Core::hasShortcut(const KeyEvent& e) const
+{
+    std::string name = e.key, code = e.code;
+    const bool ctrl = e.ctrl || e.meta;
+    domNames(e.vk, e.shift && !ctrl && !e.alt, name, code);
+    return def_.value("keys", json::object()).contains(comboOf(name, ctrl, e.alt, e.shift));
+}
+
+// key's stages share the key offered to the parts: its DOM names, interaction.md's k, its modifiers (ctrl: Ctrl or Command)
+struct Core::KeyOffer {
+    std::string name, code;
+    json event;
+    bool shift, ctrl, alt;
+};
+
+// A held physical key belongs to its first recipient until release, including repeats after focus moves.
+bool Core::heldKeyTaken(const KeyOffer& k)
+{
+    const auto held = heldKeys_.find(k.code);
+    if (held == heldKeys_.end()) return false;
+    if (held->second.second.value("__shortcut", false)) return true;
+    if (const Node* original = find(held->second.first)) {
+        offerKey(*original, k.event, k.ctrl, k.alt);
+        return true;
+    }
+    heldKeys_.erase(held);
+    return false;
+}
+
+// (a shortcut - the root's "keys": { "ctrl+s": { "$cmd": "save" } } - before the focused widget sees it: whether it was
+// taken; none, nullopt)
+std::optional<bool> Core::shortcutKey(const KeyOffer& k)
+{
+    const std::string combo = comboOf(k.name, k.ctrl, k.alt, k.shift);
+    const json ks = def_.value("keys", json::object());
+    if (!ks.contains(combo)) return std::nullopt;
+    const auto& action = ks[combo];
+    if (!action.is_string()) return applyResult(root_, action);
+    if (modalOpen()) return false;
+    const auto handler = action.get<std::string>();
+    const bool handled = call(root_, handler.c_str(), json::array({ viewOf(root_), k.event, ui(root_) }));
+    if (handled) {
+        auto heldEvent = k.event;
+        heldEvent["__shortcut"] = true;
+        heldKeys_[k.code] = { root_.path, std::move(heldEvent) };
+    }
+    return handled;
+}
+
+// (the key offered to a part and then each part above it, the root's last: whether one took it - the focus then shown)
+bool Core::offerUp(const Node* p, const KeyOffer& k)
+{
+    for (; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_))
+        if (offerKey(*p, k.event, k.ctrl, k.alt)) {
+            focusVisible_ = true;
+            return true;
+        }
+    return false;
+}
+
+// (Tab: the focused part's and those above it first - an overlay's: Tab may close it, as an ARIA menu's does -; else the
+// next focusable one, Shift+Tab the one before)
+bool Core::tabKey(const KeyOffer& k)
+{
+    if (focusSet_ && offerUp(find(focus_), k)) return true;
+    if (focusables().empty()) return false;
+    moveFocus(k.shift);
+    return true;
+}
+
+// (Enter, Space or F2 on a field: its edit begun - a double-click field's by any of them, another's only where its part
+// has no key handler of its own, and not by F2)
+bool Core::keyEditsInput(const Node& n, const KeyOffer& k)
+{
+    if (k.ctrl || k.alt || (k.name != "Enter" && k.name != " " && k.name != "F2")) return false;
+    const InputHit hit = inputOf(n);
+    if (!hit.n) return false;
+    const bool doubleInput = (*hit.n->def)["layers"][hit.layer]["input"].value("activate", std::string("click")) == "doubleClick";
+    if (!doubleInput && (k.name == "F2" || script_->has(n.scriptKey, "key"))) return false;
+    beginEdit(*hit.n, hit.layer);
+    return true;
+}
+
+// (the key to the focused widget's behaviour - key(s, k, ui) - then its parents'; Enter or Space a focusable part's click
+// where none took it)
+bool Core::keyToFocused(const KeyOffer& k)
+{
+    if (!focusSet_) return false;
+    const Node* n = find(focus_);
+    if (!n) return false;
+    if (keyEditsInput(*n, k) || offerUp(n, k)) return true;
+    if (!k.ctrl && !k.alt && (k.name == "Enter" || k.name == " ") && n->def->value("focusable", false) && !script_->has(n->scriptKey, "key") && script_->has(n->scriptKey, "click")) {
+        focusVisible_ = true;
+        return call(*n, "click", json::array({ viewOf(*n), ui(*n) }));
+    }
+    return false;
+}
+
+// (a key while nothing is edited: a held key's, a shortcut, Tab, else the focused part's)
+bool Core::keyToParts(const KeyEvent& e, bool ctrl)
+{
+    KeyOffer k{ e.key, e.code, json(), e.shift, ctrl, e.alt };
+    domNames(e.vk, k.shift && !ctrl && !k.alt, k.name, k.code);
+    if (k.name.empty()) return false;
+    k.event = json{ { "key", k.name }, { "code", k.code }, { "shift", e.shift }, { "ctrl", e.ctrl }, { "alt", e.alt }, { "meta", e.meta } };   // (interaction.md's k)
+    if (heldKeyTaken(k)) return true;
+    if (const auto taken = shortcutKey(k)) return *taken;
+    if (e.vk == 0x09 && !ctrl && !k.alt) return tabKey(k);
+    return keyToFocused(k);
+}
+
+// (where the caret steps to: a word's edge for Ctrl - free text's words -, a character; a mask's places one at a time)
+int Core::caretStep(bool forward, bool ctrl) const
+{ return edit_.free ? (ctrl ? wordStep(edit_.caret, forward) : forward ? utf8input::next(edit_.text, edit_.caret) : utf8input::previous(edit_.text, edit_.caret)) : edit_.caret + (forward ? 1 : -1); }
+
+// (left, right - Ctrl: a word -, home, end: the caret moved, the selection with it unless Shift is held. False: not one)
+bool Core::caretKey(int vk, bool shift, bool ctrl)
+{
+    const int n = (int)edit_.text.size();
+    int to = 0;
+    switch (vk) {
+    case 0x25: to = caretStep(false, ctrl); break;
+    case 0x27: to = caretStep(true, ctrl); break;
+    case 0x24: to = 0; break;
+    case 0x23: to = n; break;
+    default: return false;
+    }
+    edit_.fresh = false;
+    edit_.caret = std::clamp(to, 0, n);
+    if (!shift) edit_.anchor = edit_.caret;
+    return true;
+}
+
+// (backspace, delete - Ctrl: the word before / up to the next one's start)
+void Core::eraseKey(bool forward, bool ctrl)
+{
+    snapshot();
+    if (edit_.free && ctrl && edit_.caret == edit_.anchor) edit_.anchor = wordStep(edit_.caret, forward);
+    erase(forward);
+    liveCommit();
+}
+
+// (Ctrl with a key while editing: select all, copy, cut, paste, undo - Shift: redo -, redo. False: none of them)
+bool Core::editShortcut(int vk, bool shift, double nowMs)
+{
+    if (vk == 'A') return editCommand("selectAll", nowMs);
+    const char* what = vk == 'C' ? "copy" : vk == 'X' ? "cut" : vk == 'V' ? "paste" : vk == 'Z' ? (shift ? "redo" : "undo") : vk == 'Y' ? "redo" : nullptr;
+    if (!what) return false;
+    editCommand(what, nowMs);
+    return true;
+}
+
+// (a key while editing: the caret, erasing, done or given up, a shortcut; other keys the field's, unused)
+bool Core::editKey(const KeyEvent& e, bool ctrl, double nowMs)
+{
+    if (!e.vk) return false;   // (a key with no place in an edit: a modifier alone, a dead key)
+    edit_.since = now_;   // (the caret shown at once: its blink starts again)
+    edit_.placeX = -1;   // (a key after a click: the caret is the key's now, not the click's still to be placed)
+    if (caretKey(e.vk, e.shift, ctrl)) return true;
+    switch (e.vk) {
+    case 0x08:
+    case 0x2E: eraseKey(e.vk == 0x2E, ctrl); return true;
+    case 0x0D: endEdit(true); return true;   // (enter)
+    case 0x1B: endEdit(false); return true;   // (escape)
+    }
+    return ctrl ? editShortcut(e.vk, e.shift, nowMs) : true;
+}
+
+bool Core::key(const KeyEvent& e, double nowMs)
+{
+    utf8input::reset(this);
+    now_ = nowMs;
+    const bool ctrl = e.ctrl || e.meta;   // (a shortcut's modifier: Ctrl, or Command)
+    if (edit_.active && e.vk == 0x09 && !ctrl && !e.alt) endEdit(true);   // (Tab: the edit done, and on, as out of a form's field)
+    return edit_.active ? editKey(e, ctrl, nowMs) : keyToParts(e, ctrl);
+}
+
+void Core::snapshot()
+{
+    if (!edit_.active) return;
+    edit_.undo.push_back({ edit_.text, edit_.caret, edit_.anchor });
+    edit_.redo.clear();
+    if (edit_.undo.size() > 200) edit_.undo.erase(edit_.undo.begin());
+}
+
+int Core::wordStep(int from, bool forward) const
+{
+    const std::string& t = edit_.text;
+    const int n = (int)t.size();
+    auto space = [&](int i) {
+        const auto ch = (unsigned char)t[(size_t)i];
+        return ch < 128 && std::isspace(ch) != 0;
+    };
+    int p = std::clamp(from, 0, n);
+    if (forward) {
+        while (p < n && !space(p)) p = utf8input::next(t, p);
+        while (p < n && space(p)) p = utf8input::next(t, p);
+    }   // (to the next word's start, as Windows' text boxes go)
+    else {
+        while (p > 0 && space(utf8input::previous(t, p))) p = utf8input::previous(t, p);
+        while (p > 0 && !space(utf8input::previous(t, p))) p = utf8input::previous(t, p);
+    }   // (to this word's start, or the one before's)
+    return p;
+}
+
+// (the selection's text: its digits and literals - a mask's empty places left out -, free text as it is)
+std::string Core::selectedText() const
+{
+    const int a = std::min(edit_.caret, edit_.anchor), b = std::max(edit_.caret, edit_.anchor);
+    std::string s;
+    for (int i = a; i < b; ++i)
+        if (edit_.free || edit_.text[(size_t)i] != ' ') s += edit_.text[(size_t)i];
+    return s;
+}
+
+// (the selection to the clipboard - cut: and taken out; nothing selected, nothing done)
+bool Core::copySelection(bool cut)
+{
+    if (edit_.caret == edit_.anchor) return false;
+    if (clipboardSet) clipboardSet(selectedText());
+    if (cut) {
+        snapshot();
+        clearSelection();
+        liveCommit();
+    }
+    return true;
+}
+
+bool Core::deleteSelection()
+{
+    if (edit_.caret == edit_.anchor) return false;
+    snapshot();
+    clearSelection();
+    liveCommit();
+    return true;
+}
+
+// (the clipboard's text in: free text over the selection, at once - one change, one undo -; a mask's typed, as keys)
+bool Core::pasteClipboard(double nowMs)
+{
+    const std::string clip = clipboardGet ? clipboardGet() : std::string();
+    if (clip.empty()) return false;
+    if (edit_.free && !utf8input::valid(clip)) return false;
+    snapshot();
+    if (edit_.free) {
+        if (edit_.caret != edit_.anchor) clearSelection();
+        std::string add;
+        for (char ch : clip)
+            if ((unsigned char)ch >= 32 || ch == '\t') add += ch;
+        edit_.text.insert((size_t)edit_.caret, add);
+        edit_.caret = edit_.anchor = edit_.caret + (int)add.size();
+    } else
+        for (char ch : clip) character((wchar_t)(unsigned char)ch, nowMs);
+    liveCommit();
+    return true;
+}
+
+// (undo - or redo: the last change of its list put back, what it replaced onto the other)
+bool Core::undoRedo(bool undo)
+{
+    auto& from = undo ? edit_.undo : edit_.redo;
+    auto& to = undo ? edit_.redo : edit_.undo;
+    if (from.empty()) return false;
+    to.push_back({ edit_.text, edit_.caret, edit_.anchor });
+    const Edit::Snap s = from.back();
+    from.pop_back();
+    edit_.text = s.text;
+    edit_.caret = s.caret;
+    edit_.anchor = s.anchor;
+    liveCommit();
+    return true;
+}
+
+bool Core::editCommand(const std::string& what, double nowMs)
+{
+    utf8input::reset(this);
+    now_ = nowMs;
+    if (!edit_.active) return false;
+    edit_.since = now_;
+    edit_.placeX = -1;
+    if (what == "selectAll") {
+        edit_.anchor = 0;
+        edit_.caret = (int)edit_.text.size();
+        return true;
+    }
+    if (what == "copy" || what == "cut") return copySelection(what == "cut");
+    if (what == "delete") return deleteSelection();
+    if (what == "paste") return pasteClipboard(nowMs);
+    if (what == "undo" || what == "redo") return undoRedo(what == "undo");
+    return false;
+}
+
+Core::InputHit Core::inputOf(const Node& n) const
+{
+    if (flag(n.view(), "disabled")) return {};   // (a disabled field: not edited)
+    const auto ls = n.def->value("layers", json::array());
+    for (size_t i = 0; i < ls.size(); ++i)
+        if (ls[i].contains("input")) return { &n, i };
+    return {};
+}
+
+// a free-text input with "live": its text committed at each change (a filter, a search), not only at Enter
+void Core::liveCommit()
+{
+    if (!edit_.active || !edit_.free) return;
+    const Node* n = find(edit_.path);
+    if (!n) return;
+    const json& l = (*n->def)["layers"][edit_.layer];
+    if (!flag(l["input"], "live")) return;
+    const std::string r = js(n->scriptKey, "__inputCommit", json::array({ (int)edit_.layer, viewOf(*n), edit_.text }).dump());
+    const json j = json::parse(r.empty() ? "null" : r, nullptr, false);
+    if (j.is_object()) applyResult(*n, j);
+}
+
+bool Core::character(wchar_t ch, double nowMs)
+{
+    now_ = nowMs;
+    if (!edit_.active) {
+        utf8input::reset(this);
+        return false;
+    }
+    if (edit_.free) {   // (free text: typed at the caret, over the selection)
+        const auto encoded = utf8input::character(ch, this, edit_.path, edit_.since, edit_.caret, edit_.anchor);
+        if (encoded.empty()) return true;
+        snapshot();
+        edit_.since = now_;
+        if (edit_.caret != edit_.anchor) clearSelection();
+        edit_.text.insert((size_t)edit_.caret, encoded);
+        edit_.caret = edit_.anchor = edit_.caret + (int)encoded.size();
+        liveCommit();
+        return true;
+    }
+    if (ch >= L'0' && ch <= L'9') {
+        typeDigit((char)ch);
+        return true;
+    }
+    if (ch < 32) return true;   // (control characters: the keys did them)
+    if (ch < 128 && edit_.mask.find((char)ch) != std::string::npos) {   // (a literal typed: the caret just past it)
+        const size_t p = edit_.mask.find((char)ch, (size_t)std::max(0, edit_.caret - 1));
+        if (p != std::string::npos) edit_.caret = edit_.anchor = (int)p + 1;
+    }
+    return true;
+}
+
+bool Core::wheel(float x, float y, float notches, double nowMs)
+{
+    now_ = nowMs;
+    const Node* n = at(x, y);
+    if (!n) return false;
+    for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
+        if (p->def->contains("wheelScroll")) break;
+        if (script_->has(p->scriptKey, "wheel")) {
+            json u = ui(*p);
+            if (!u.contains("px")) {
+                u["px"] = u["x"] = (x - p->r.x) / p->z;
+                u["py"] = u["y"] = (y - p->r.y) / p->z;
+            }
+            return call(*p, "wheel", json::array({ viewOf(*p), notches, u }));
+        }
+    }
+    // (no wheel of its own: the nearest one that scrolls - "wheelScroll": { "y": "scrollY" } - by its content past its size)
+    for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
+        const json ws = p->def->value("wheelScroll", json());
+        if (!ws.is_object()) continue;
+        const bool vert = ws.contains("y");
+        const std::string key = ws.value(vert ? "y" : "x", std::string());
+        const json v = viewOf(*p);
+        const double cur = v.value(key, 0.0);
+        const double room = vert ? p->contentH - p->r.h / p->z : p->contentW - p->r.w / p->z;
+        const double to = std::clamp(cur - notches * ws.value("step", 48.0), 0.0, std::max(0.0, room));
+        if (to == cur) continue;   // An inner viewport at its boundary yields to an enclosing scroll viewport.
+        write(*p, { { key, to } });
+        return true;
+    }
+    return false;
+}
+
+Frame Core::evaluate()
+{
+    OOIDGET_UI_TRACE("core.evaluate");
+    animating_ = false;   // (set again by any motion still on its way: the app draws another frame)
+    light_ = 270;   // (lit from the top, unless the widget says otherwise)
+    overlays_.clear();
+    frameHash_ = hashJson(styles, hashMix(kHashSeed, (uint64_t)clearText | (uint64_t)joinContours << 1 | (uint64_t)retainLayers << 2));
+    // (what every node's evaluation reads of the frame, the same for all: a node's last evaluation reused only under the same.
+    // None while a part glides, a layer is viewed alone, nothing is retained or a state is forced - evaluated as they come)
+    evalFrame_ = 0;
+    if (retain && onlyLayer < 0 && glideFrom_.empty() && (force.is_null() || force.empty())) {
+        uint64_t k = hashMix(frameHash_, defHash_);
+        k = hashMix(k, envHash_);
+        k = hashMix(k, tokensHash_);
+        k = hashMix(k, evalEpoch_);
+        k = hashMix(k, (uint64_t)compiled | (uint64_t)reducedMotion << 1 | (uint64_t)slotFallbacks << 2);
+        k = hashMix(k, svgHasText_.size());   // (a computed fragment's text gone live: every instance of its component planned again)
+        for (const float v : { pixelScale_, root_.r.x, root_.r.y, root_.r.w, root_.r.h, root_.z }) k = hashMix(k, hashFloat(v));
+        for (const void* p : { (const void*)extensions, (const void*)extension, (const void*)measure, (const void*)outlines.get() }) k = hashMix(k, reinterpret_cast<uintptr_t>(p));
+        evalFrame_ = k ? k : 1;
+    }
+    Frame f;
+    evalNode(root_, f.roots);
+    if (!glideFrom_.empty()) animating_ = true;
+    for (size_t k = 0; k < overlays_.size(); ++k) {
+        Node& o = const_cast<Node&>(*overlays_[k]);
+        o.overlay = false;
+        evalNode(o, f.roots);
+        o.overlay = true;
+    }   // (over everything, in order)
+    f.animating = animating_;
+    return f;
+}
+
+Frame Core::frame(const json& widget, Rect area, const Resolve& resolve, float zoom, float pixelScale, double nowMs)
+{
+    if (extensions != declared_) {   // (the runtime's extensions: their functions callable from expressions, each by its extension's name)
+        declared_ = extensions;
+        script_->extensionCall = [this](const std::string& name, const std::string& args) -> std::optional<std::string> {
+            if (!extensions) return std::nullopt;
+            const json a = json::parse(args, nullptr, false);
+            const auto r = extensions->function(name, a.is_discarded() ? json::array() : a);
+            return r ? std::optional<std::string>(r->dump()) : std::nullopt;
+        };
+        if (extensions) script_->declareExtensions(extensions->names());
+    }
+    layoutAt(widget, area, resolve, zoom, pixelScale, nowMs);
+    return evaluate();
+}
+
+bool Core::menuChosen(const std::string& path, const json& id, double nowMs)
+{
+    now_ = nowMs;
+    const Node* n = find(path);
+    if (!n) return false;
+    return call(*n, "menu", json::array({ viewOf(*n), id, ui(*n) }));
+}
+
+bool Core::callMethod(const std::string& modules, const std::string& source, const std::string& handler, const json& args, double nowMs)
+{
+    now_ = nowMs;
+    if (source.empty()) return call(root_, handler.c_str(), json::array({ viewOf(root_), args }));
+    const std::string src = "(() => { " + modules + "\nreturn { f: (" + source + ") } })()", key = "method" + std::to_string(hashText(src));
+    if (!usesEnv_ && readsEnv(src)) {
+        usesEnv_ = true;
+        pushEnv();
+    }
+    if (!script_->loaded(key) && !script_->load(key, src)) {
+        error = script_->lastError;
+        return false;
+    }
+    const std::string r = script_->call(key, "f", json::array({ viewOf(root_), args }).dump());
+    if (r.empty()) {
+        if (!script_->lastError.empty()) error = script_->lastError;
+        return !script_->overBudget() && script_->lastError.empty();
+    }
+    return applyResult(root_, json::parse(r, nullptr, false)), true;
+}
+
+std::string Core::runPainterScript(const std::string& key, const std::string& source, const std::string& args, const std::string& slot)
+{
+    std::string& good = goodPaints_[slot];   // (past the budget, or failing: the last calls that worked, drawn again)
+    if (!script_->loaded(key) && !script_->load(key, source)) {
+        error = script_->lastError;
+        return good;
+    }
+    std::string r = script_->call(key, "paint", args);
+    if (r.empty() && !script_->lastError.empty()) {
+        error = script_->lastError;
+        return good;
+    }
+    return good = std::move(r);
+}
+
+const Core::EdgeCode& Core::edgeCodeOf(const json& edge)
+{
+    static const EdgeCode none;
+    if (!edge.is_string()) return none;
+    const std::string& src = edge.get_ref<const std::string&>();
+    const auto it = edgeCode_.find(src);
+    if (it != edgeCode_.end()) return it->second;
+    EdgeCode code;
+    const json reads = json::parse(edgeReadsOf(src));
+    if (reads.is_array())
+        if (auto program = wexpr::compileProgram(src, { "t", "a", "x", "y" })) {
+            code.program = std::move(program);
+            code.reads = reads.get<std::vector<std::string>>();
+        }
+    return edgeCode_.emplace(src, std::move(code)).first->second;
+}
+
+// (whether a source names one of letters - s, m: the state, the motions - as a name of its own: not a member, not in a longer name)
+static bool namesScope(const std::string& src, std::string_view letters)
+{
+    const auto id = [](char ch) { return std::isalnum((unsigned char)ch) || ch == '_' || ch == '$'; };
+    for (size_t k = 0; k < src.size(); ++k)
+        if (letters.find(src[k]) != std::string_view::npos && (k == 0 || (!id(src[k - 1]) && src[k - 1] != '.')) && (k + 1 >= src.size() || !id(src[k + 1]))) return true;
+    return false;
+}
+
+// (a path's contours, each drawn as a shape of its own, joined into one where the renderer draws several contours as one
+// path and nothing here needs each alone - flat fills, centred strokes, no edge, no operations: the same geometry in one
+// element, as the web reference writes it. False: one contour, drawn as any shape)
+bool Core::evalContours(const std::string& scriptKey, const std::string& path, float z, size_t index, const json& l, Rect box, const json& s, const ShapeOp& shell, const DrawOp& head, DrawOps& out)
+{
+    const std::string d = l.value("d", std::string());
+    std::vector<size_t> at;
+    for (size_t i = 0; i < d.size(); ++i)
+        if (d[i] == 'M' || d[i] == 'm') at.push_back(i);
+    if (at.size() <= 1) return false;
+    const bool join = contoursJoin(l);
+    const size_t first = out.size();
+    for (size_t k = 0; k < at.size(); ++k) {
+        json L = l;
+        L["d"] = d.substr(at[k], (k + 1 < at.size() ? at[k + 1] : d.size()) - at[k]);
+        evalShape(scriptKey, path, z, index, L, box, s, shell, head, out);
+    }
+    if (join && out.size() > first + 1) mergeContours(out, first);
+    return true;
+}
+
+// (a path's contours drawn as one: where the renderer joins them and nothing here needs each alone)
+bool Core::contoursJoin(const json& l) const
+{
+    if (!joinContours || l.contains("edge") || !l.value("ops", json::array()).empty()) return false;
+    const json effects = l.value("effects", json::array());
+    return std::all_of(effects.begin(), effects.end(), [](const json& e) {
+        const std::string ty = e.value("type", std::string());
+        return (ty == "fill" || (ty == "stroke" && e.value("position", std::string("inside")) == "center")) && !e.contains("linear") && !e.contains("radial") && !e.contains("conic") &&
+               !e.contains("field") && !e.contains("inset");
+    });
+}
+
+// (the shapes from first on as one, when all of them are shapes, all closed or all open: their outlines one after another)
+void Core::mergeContours(DrawOps& out, size_t first)
+{
+    for (size_t k = first; k < out.size(); ++k)
+        if (!std::holds_alternative<ShapeOp>(out[k].as)) return;
+    const bool closed = std::get<ShapeOp>(out[first].as).closed;
+    for (size_t k = first + 1; k < out.size(); ++k)
+        if (std::get<ShapeOp>(out[k].as).closed != closed) return;
+    auto& one = std::get<ShapeOp>(out[first].as);
+    for (size_t k = first + 1; k < out.size(); ++k) {
+        const auto& more = std::get<ShapeOp>(out[k].as).outline;
+        one.contours.push_back((uint32_t)one.outline.size());
+        one.outline.insert(one.outline.end(), more.begin(), more.end());
+    }
+    out.erase(out.begin() + (std::ptrdiff_t)first + 1, out.end());
+}
+
+// a shape layer: its outline (the primitive, its edge formula applied) and its effects, resolved
+void Core::evalShape(const std::string& scriptKey, const std::string& path, float z, size_t index, const json& l, Rect box, const json& s, const ShapeOp& shell, DrawOp head, DrawOps& out)
+{
+    // (path data of several contours - M ... M ...: each drawn as a shape of its own)
+    if (l.value("shape", std::string()) == "path" && evalContours(scriptKey, path, z, index, l, box, s, shell, head, out)) return;
+    const float w = box.w / z, h = box.h / z;   // (its size: the box it is drawn in - a computed one's too, not the layer's own)
+    Pts P = primitive(l, w, h);
+    for (const auto& op : l.value("ops", json::array())) P = applyOp(P, op);   // (its vector operations, in order)
+    if (l.contains("edge") && P.size() >= 6) applyEdge(P, scriptKey, path, index, l, s);
+    for (size_t i = 0; i < P.size(); i += 2) {
+        P[i] = box.x + P[i] * z;
+        P[i + 1] = box.y + P[i + 1] * z;
+    }   // (to the screen)
+    const bool closed = l.value("shape", std::string()) != "path" || pathClosed(l.value("d", std::string()));
+    if (P.size() < (l.value("shape", std::string()) == "path" ? 4u : 6u)) return;   // (no outline - an empty path, an expression that failed: nothing to draw, nothing to blur)
+    for (float v : P)
+        if (!std::isfinite(v)) return;
+    ShapeOp op = shell;
+    op.closed = closed;
+    op.box = box;
+    op.outline = std::move(P);
+    op.zoom = z;
+    op.index = index;
+    op.opacity = l.value("opacity", 1.f);
+    resolveEffects(op, l, scriptKey, s);
+    head.as = std::move(op);
+    out.push_back(std::move(head));
+}
+
+// (the edge: each point moved out along its normal by the formula - evenly round it. Memoised as signals are: the result
+// kept with the outline it moved and the values the formula read - reused, no script called, while they are the same)
+void Core::applyEdge(Pts& P, const std::string& scriptKey, const std::string& path, size_t index, const json& l, const json& s)
+{
+    P = resample(P, std::clamp(l.value("edgeSamples", 256), 16, 4096));
+    uint64_t inHash = kHashSeed;
+    for (const float v : P) inHash = hashMix(inHash, (uint64_t)std::llround(v * 64));
+    auto& memo = edgeMemo_[path + "|" + std::to_string(index)];
+    if (memo.inHash == inHash && edgeReadsSame(memo.deps, s)) {
+        P = memo.out;
+        return;
+    }
+    const Pts nm = normals(P);
+    const size_t m = P.size() / 2;
+    std::vector<double> rows;
+    rows.reserve(m * 4);
+    // (a: t's turn, from the top clockwise - as the web passes it; an angle from the right, as atan2 has it, turned a
+    // circle's lobes a quarter turn from where the formula puts them)
+    for (size_t i = 0; i < m; ++i) rows.insert(rows.end(), { (double)((float)i / m), 6.283185307179586 * i / m, (double)P[2 * i], (double)P[2 * i + 1] });
+    std::vector<double> d;
+    json depsNow;
+    const bool ran = runEdge(scriptKey, index, l["edge"], rows, s, d, depsNow);
+    if (ran && d.size() == m) {
+        for (size_t i = 0; i < m; ++i) {
+            const float k = (float)d[i];
+            P[2 * i] += nm[2 * i] * k;
+            P[2 * i + 1] += nm[2 * i + 1] * k;
+        }
+        memo.inHash = inHash;
+        memo.deps = std::move(depsNow);
+        memo.out = P;
+    } else if (!ran && !script_->lastError.empty()) {
+        error = script_->lastError;
+        if (memo.out.size() == P.size()) P = memo.out;
+    }   // (the last good outline)
+}
+
+// (the values an edge formula read - "s.key" of the state, "m.key" of the motions - as they are now)
+bool Core::edgeReadsSame(const json& deps, const json& s) const
+{
+    if (!deps.is_object()) return false;
+    for (const auto& [k, v] : deps.items()) {
+        const json& src = k[0] == 's' ? s : motion_;
+        const std::string key = k.substr(2);
+        if (!src.contains(key) ? !v.is_null() : src[key] != v) return false;
+    }
+    return true;
+}
+
+// (an edge formula's distance at each row - t, a, x, y - and what it read (deps): a formula the compiler knows, with no
+// script, no crossing; else the script's. False: it did not run)
+bool Core::runEdge(const std::string& scriptKey, size_t index, const json& edge, const std::vector<double>& rows, const json& s, std::vector<double>& d, json& deps)
+{
+    const size_t m = rows.size() / 4;
+    const EdgeCode& code = edgeCodeOf(edge);
+    if (compiled && code.program) {
+        std::vector<wexpr::Val> frame((size_t)code.program->slots);
+        const wexpr::Scope sc{ &s, nullptr, &motion_, &frame };
+        d.resize(m);
+        for (size_t i = 0; i < m; ++i) {
+            for (size_t k = 0; k < 4; ++k) frame[k] = wexpr::Val::num(rows[i * 4 + k]);
+            const double v = code.program->fn(sc).toNumber();
+            d[i] = std::isfinite(v) ? v : 0;
+        }
+        deps = json::object();
+        for (const auto& k : code.reads) {
+            const json& src = k[0] == 's' ? s : motion_;
+            const auto it = src.find(k.substr(2));
+            deps[k] = it != src.end() ? *it : json();
+        }
+        return true;
+    }
+    const double t0 = clockMs();
+    std::string read;
+    const bool ran = script_->callEdges(scriptKey, (int)index, rows, json::array({ s, motion_ }).dump(), d, read);
+    jsMs += (float)(clockMs() - t0);
+    jsCalls["__edges"]++;
+    if (ran) deps = json::parse(read.empty() ? "{}" : read, nullptr, false);
+    return ran;
+}
+
+// (a colour written "$name" is the state's - a param: resolved through the effect, its stops and colors too)
+static void resolveStateRefs(json& j, const json& s)
+{
+    if (j.is_string()) {
+        const std::string v = j.get<std::string>();
+        if (v.size() > 1 && v[0] == '$' && s.contains(v.substr(1))) j = s[v.substr(1)];
+    } else if (j.is_array() || j.is_object())
+        for (auto& x : j) resolveStateRefs(x, s);
+}
+
+// (a shape's effects as drawn: only flat colours filling it - most shapes - as they are; else each resolved - its "$name"s
+// the state's, lit by the component's light, a gradient by a function sampled, a bevel its shadows)
+void Core::resolveEffects(ShapeOp& op, const json& l, const std::string& scriptKey, const json& s)
+{
+    static const json none = json::array();
+    const json& effs = l.contains("effects") ? l["effects"] : none;
+    if (flatFills(effs)) {
+        op.effects = effs;
+        return;
+    }
+    op.effects = json::array();
+    for (const auto& e0 : effs) {
+        json e = e0;
+        resolveStateRefs(e, s);
+        litByLight(e);
+        for (const char* g : { "conic", "radial", "linear" })
+            if (e.contains(g) && e[g].contains("fn")) sampleGradient(e[g], g, scriptKey, s);
+        if (e.value("type", std::string()) == "bevel") ooidget_ui::bevel::expand(e, op.effects);   // (its two shadows, or four: drawn as shadows are)
+        else op.effects.push_back(std::move(e));
+    }
+}
+
+// (lit by the component's light: a shadow's "distance" falls away from it; a gradient "relative" turns with it - as drawn
+// for light from the top, 270)
+void Core::litByLight(json& e) const
+{
+    const float L = light_ * std::numbers::pi_v<float> / 180;
+    if (e.contains("distance")) {
+        const float d = e["distance"].get<float>();
+        e["x"] = -std::cos(L) * d;
+        e["y"] = -std::sin(L) * d;
+    }
+    if (e.contains("linear") && flag(e["linear"], "relative")) e["linear"]["angle"] = e["linear"].value("angle", 180.f) + light_ - 270;
+    if (e.contains("conic") && flag(e["conic"], "relative")) e["conic"]["from"] = e["conic"].value("from", 0.f) + light_ - 270;
+    if (e.contains("radial") && flag(e["radial"], "relative")) {   // (its centre moved toward the light by its offset)
+        auto& g = e["radial"];
+        const float off = g.value("offset", 0.f);
+        g["cx"] = g.value("cx", .5f) + std::cos(L) * off;
+        g["cy"] = g.value("cy", .5f) + std::sin(L) * off;
+    }
+}
+
+// (a function's samples, 0..1 each, as stops mixing its two colours - [hex, alpha?] each - evenly over one period)
+static json mixedStops(const json& samples, const json& colors)
+{
+    const auto part = [](const json& c, int i) { return c.is_array() ? (i == 0 ? c[0] : c.size() > 1 ? c[1] : json(1)) : (i == 0 ? c : json(1)); };
+    const uint32_t c0 = colourOf(part(colors[0], 0), 0), c1 = colourOf(part(colors[1], 0), 0xffffff);
+    const float a0 = part(colors[0], 1).get<float>() * alphaOf(part(colors[0], 0)), a1 = part(colors[1], 1).get<float>() * alphaOf(part(colors[1], 0));
+    json stops = json::array();
+    char hex[8];
+    for (size_t i = 0; samples.is_array() && i < samples.size(); ++i) {
+        const float w2 = samples[i].get<float>();
+        auto mix = [&](int sh) { return (uint32_t)std::lround(((c0 >> sh) & 255) * (1 - w2) + ((c1 >> sh) & 255) * w2) << sh; };
+        std::snprintf(hex, sizeof hex, "#%06x", (unsigned)(mix(16) | mix(8) | mix(0)));
+        stops.push_back({ (float)i / std::max<size_t>(1, samples.size() - 1), hex, a0 * (1 - w2) + a1 * w2 });
+    }
+    return stops;
+}
+
+// (a gradient by a function: "fn" of u - round a conic, out along a radial, along a linear - 0..1 mixing its two "colors";
+// sampled into stops, one period, so it is drawn - and exported - as any gradient. fn sees u, and s - the state, its params:
+// its samples kept by the function, their number and the state - only as far as it names s - not asked of the script at
+// every draw of a layer that turns)
+void Core::sampleGradient(json& g, const char* kind, const std::string& scriptKey, const json& s)
+{
+    const json cs = g.value("colors", json::array({ "#000000", "#ffffff" }));
+    const int reps = std::max(1, g.value("repeat", 1));   // (fn one period of it, repeated: SVG spreadMethod="repeat")
+    const int ns = g.value("samples", reps > 1 ? 16 : std::string(kind) == "conic" ? 72 : 256);
+    const std::string fnText = g["fn"].is_string() ? g["fn"].get<std::string>() : g["fn"].dump();
+    const bool readsState = namesScope(fnText, "s") || !g["fn"].is_string();
+    uint64_t sampleKey = hashMix(hashText(scriptKey), hashText(fnText));
+    sampleKey = hashMix(sampleKey, (uint64_t)ns);
+    if (readsState) sampleKey = hashJson(s, sampleKey);
+    auto memo = sampleMemo_.find(sampleKey);
+    if (memo == sampleMemo_.end()) {
+        const std::string r = js(scriptKey, "__sample", json::array({ ns, s }).dump(), { "u, s", fnText });
+        if (sampleMemo_.size() > 4096) sampleMemo_.clear();
+        memo = sampleMemo_.emplace(sampleKey, json::parse(r.empty() ? "[]" : r, nullptr, false)).first;
+    }
+    g["stops"] = mixedStops(memo->second, cs);
+}
+
+// whether something in a node blends with what the node drew under it: a blended op of its own, a blended child, or a
+// pass-through child (or use) with blending in it - what makes an isolated node a group of its own
+static bool kidsBlend(const DrawNode& d);
+static bool blendsWithin(const DrawNode& d)
+{
+    const auto inSegments = [](const DrawSegments& ss) {
+        for (const auto& s : ss)
+            if (s.ops)
+                for (const auto& o : *s.ops) {
+                    if (o.blend && !ooidget_ui::blackMultiplySourceOver(o)) return true;
+                    if (const auto* g = std::get_if<GroupOp>(&o.as); g && g->node && (g->node->blend || (!g->node->isolated && blendsWithin(*g->node)))) return true;
+                }
+        return false;
+    };
+    if ((d.body && inSegments(*d.body)) || inSegments(d.text)) return true;
+    return !d.kidsGroup && kidsBlend(d);   // (clipped children with blending in them: a group of their own, which holds it)
+}
+// whether a node's children blend with what is under them: a blended child, or a pass-through one with blending in it
+static bool kidsBlend(const DrawNode& d)
+{
+    for (const auto& k : d.kids)
+        if (k.blend || (!k.isolated && blendsWithin(k))) return true;
+    return false;
+}
+
+void Core::evalNode(const Node& n, std::vector<DrawNode>& out)
+{
+    try {
+        evalNodeBody(n, out);
+    } catch (const std::exception& e) {   // (the innermost component's name and place added, once: the error says where)
+        const std::string what = e.what();
+        if (what.find(" [in component ") != std::string::npos) throw;
+        const std::string use = n.entry && n.entry->is_object() ? n.entry->value("use", std::string()) : std::string();
+        throw std::runtime_error(what + " [in component '" + use + "' at '" + n.path + "']");
+    }
+}
+
+// A node as evalNodeBody evaluates it: its box on the device's pixels and its size in its own units, its view and motions,
+// its layers and what each reads, its light, the view its plan made or holds, and whether anything in it is on its way
+struct Core::NodeEval {
+    Core& core;
+    const Node& n;
+    const json& def;
+    const Rect drawn;
+    const float w, h;   // (its size as laid out - a grown component's)
+    const json& nv;
+    const std::shared_ptr<const json> nvShared;
+    const float lightIn;
+    const size_t drawnFrom;
+    const json& layers;
+    const detail::DefExprs* dx = nullptr;
+    const std::vector<LayerReads>* kinds = nullptr;
+    json view = json::object();
+    json m;   // (its motions; m.light, the light its expressions see)
+    float nodeLight = 0;
+    int layerPart = 0;   // (its text in ClearType: never in a picture - drawn live onto what is under it; 0 plans all its layers, 1 all but that text, 2 that text alone)
+    bool haveView = false, madeView = false;   // (its view: made in its plan, or last frame's when nothing it reads changed)
+    const json* heldView = nullptr;
+    bool settled = true;   // (nothing on its way: no body or text planned, no motion moving, no script asked again next frame)
+    bool hasText = false, textOnTop = true;   // (its text live: over its picture when all of it is above the rest - most labels; else the node by its runs)
+    size_t svgTexts = 0;
+
+    static const json& layersOf(const json& def)
+    {
+        static const json noLayers = json::array();
+        const auto it = def.find("layers");
+        return it != def.end() ? *it : noLayers;
+    }
+    NodeEval(Core& c, const Node& node, Rect onPixels)
+        : core(c), n(node), def(*node.def), drawn(onPixels), w(onPixels.w / node.z), h(onPixels.h / node.z), nv(node.viewP ? *node.viewP : c.state),
+          nvShared(node.viewP ? node.viewP : std::shared_ptr<const json>(std::shared_ptr<const json>(), &c.state)), lightIn(c.light_), drawnFrom(c.drawn_.size()), layers(layersOf(*node.def))
+    {}
+    const LayerReads& reads(size_t k) const { return (*kinds)[k]; }
+    bool textOnly(size_t k) const { return core.clearText && reads(k).text; }
+    bool svgText(size_t k) const   // (a computed fragment that wrote text: its drawing kept, its text live)
+    {
+        if (!core.clearText || !reads(k).svgExpr) return false;
+        const auto f = core.svgHasText_.find(n.scriptKey + "#" + std::to_string(k));
+        return f != core.svgHasText_.end() && f->second;
+    }
+    bool liveText(size_t k) const { return textOnly(k) || svgText(k); }
+    bool inPart(size_t k) const { return layerPart == 0 || (layerPart == 1 ? !textOnly(k) : liveText(k)); }
+    // (its text live, and whether all of it is over the rest; its fragments' texts gone live)
+    void scanTexts()
+    {
+        for (size_t k = 0; k < layers.size(); ++k) {
+            if (svgText(k)) ++svgTexts;
+            if (liveText(k)) hasText = true;
+            else if (hasText) textOnTop = false;
+        }
+    }
+    // (blending or faint: isolated regardless, as CSS; the root always - else, its entry's isolate false, passing its children's blending through)
+    bool passesThrough(uint8_t blend) const { return n.entry->value("isolate", true) == false && !blend && n.opacity >= 1 && !n.path.empty(); }
+    Rect boxOf(const json& b) const { return Rect{ drawn.x + b[0].get<float>() * n.z, drawn.y + b[1].get<float>() * n.z, b[2].get<float>() * n.z, b[3].get<float>() * n.z }; }
+    DrawNode drawNode() const
+    {
+        DrawNode d;
+        d.path = n.path;
+        d.rect = drawn;
+        d.zoom = n.z;
+        d.margin = dx->margin;
+        d.opacity = n.opacity;
+        return d;
+    }
+};
+
+// What planning a node's layers reads of its view, each time it plans: which show, their texts, its defs and computed
+// fragments - their tokens in - and the ui its layers' frames read; the segments it plans into
+struct Core::LayerPlan {
+    NodeEval& e;
+    DrawSegments& segs;
+    const json& show;
+    const json& text;
+    const std::string defs;
+    json svgv;
+    const json uiN;
+};
+
+// (a part of a node's view, read where it is: the paths in it can be long)
+static const json& viewPart(const json& view, const char* key)
+{
+    static const json noPart = json::array();
+    const auto it = view.find(key);
+    return it != view.end() ? *it : noPart;
+}
+
+// (an instance's blend: its entry's - the parent's child entry, or a use layer)
+static uint8_t blendOf(const json& entry) { return entry.contains("blend") && entry["blend"].is_string() ? (uint8_t)ooidget_ui::blend::modeOf(entry["blend"].get_ref<const std::string&>()) : 0; }
+
+// (a layer blended with what is under it)
+static bool layerBlends(const json& l)
+{
+    if (ooidget_ui::blackMultiplyLayer(l)) return false;
+    return l.contains("blendExpr") || (l.contains("blend") && l["blend"].is_string() && l["blend"] != "normal");
+}
+
+// (a layer with a backdrop shows what is painted under it: drawn onto it every frame, never into a picture, as a blended one)
+static bool layerBackdrop(const json& l)
+{
+    const auto e = l.find("effects");
+    if (e == l.end() || !e->is_array()) return false;
+    return std::any_of(e->begin(), e->end(), [](const json& x) { return x.is_object() && x.value("type", std::string()) == "backdrop"; });
+}
+
+void Core::evalNodeBody(const Node& n, std::vector<DrawNode>& out)
+{
+    OOIDGET_UI_TRACE("core.evalNode");
+    diagnostics::CorePhaseScope phaseTrace("core.instance.evaluate", n.path);
+    if (n.hidden) return;
+    if (n.overlay) {
+        overlays_.push_back(&n);
+        return;
+    }   // (an overlay: drawn after the tree, over it)
+    ++nodesEvaluated;
+    if (reuseEvaluated(n, out)) return;
+    const_cast<Node&>(n).evaluated.built = 0;
+    // (drawn on the device's pixels - layout.md: its box's edges rounded to them, so neighbours meet on a whole pixel, no
+    // seam between them; the box as laid out stays what layout reports)
+    // (half up, not half to even: an edge half a pixel off rounds the same way wherever the widget sits - moved by whole pixels,
+    // the same picture; the epsilon keeps float error at an exact half from deciding it)
+    const auto px = [s = pixelScale_](float v) { return std::floor(v * s + 0.5f + 1e-4f) / s; };
+    NodeEval e(*this, n, { px(n.r.x), px(n.r.y), px(n.r.x + n.r.w) - px(n.r.x), px(n.r.y + n.r.h) - px(n.r.y) });
+    evalLight(e);
+    evalMotions(e);
+    e.dx = &exprsOf(n);
+    if (e.layers.empty()) evalGroup(e, out);
+    else evalLayered(e, out);
+}
+
+// (nothing it reads changed since its last evaluation, which had nothing on its way: that evaluation as it was - its light
+// passed on, its layers' places, its draw node - and its children each as they come)
+bool Core::reuseEvaluated(const Node& n, std::vector<DrawNode>& out)
+{
+    const Node::Evaluated& E = n.evaluated;
+    if (!evalFrame_ || !n.built || E.built != n.built || E.frame != evalFrame_ || E.lightIn != light_ || E.ui != uiStamp(n, E.uiReads) || editing(n)) return false;
+    ++nodesReused;
+    light_ = E.lightOut;
+    drawn_.insert(drawn_.end(), E.drawn.begin(), E.drawn.end());
+    DrawNode d = E.d;
+    evalKids(n, d, E.passThrough, true);
+    out.push_back(std::move(d));
+    return true;
+}
+
+// (its evaluation kept for the next frame, when nothing in it was on its way: what it read, its light, its draw node and places)
+void Core::keepEvaluated(const NodeEval& e, const DrawNode& d, bool passThrough, uint32_t uiReads)
+{
+    if (!e.settled || !evalFrame_ || !e.n.built) return;
+    Node::Evaluated& E = const_cast<Node&>(e.n).evaluated;
+    E.built = e.n.built;
+    E.frame = evalFrame_;
+    E.uiReads = uiReads;
+    E.ui = uiStamp(e.n, uiReads);
+    E.lightIn = e.lightIn;
+    E.lightOut = light_;
+    E.passThrough = passThrough;
+    E.d = d;
+    E.drawn.assign(drawn_.begin() + (std::ptrdiff_t)e.drawnFrom, drawn_.end());
+}
+
+// (its children evaluated - or theirs reused - in it, unless it is shown alone; and whether what they draw blends through it)
+void Core::evalKids(const Node& n, DrawNode& d, bool passThrough, bool withKids)
+{
+    if (withKids)
+        for (const auto& k : n.kids) evalNode(k, d.kids);
+    d.kidsGroup = d.clip && kidsBlend(d);
+    d.isolated = !passThrough && blendsWithin(d);
+}
+
+// (where its light comes from - screen degrees, 270 from the top; inner widgets keep their parent's: its script asked again
+// only when what it reads changed)
+void Core::evalLight(NodeEval& e)
+{
+    if (e.def.contains("light")) {
+        const uint64_t asked = askedKey(e.n, exprsOf(e.n).uiAside);
+        AskedOf& memo = lights_[e.n.path];
+        if (!memo.key || memo.key != asked) {
+            const std::string r = js(e.n.scriptKey, "__light", json::array({ e.nv, ui(e.n) }).dump());
+            memo.value = json::parse(r.empty() ? "270" : r, nullptr, false);
+            memo.key = script_->lastError.empty() ? asked : 0;
+        }
+        if (!memo.key) e.settled = false;
+        if (memo.value.is_number()) light_ = memo.value.get<float>();
+    }
+    e.nodeLight = light_;
+}
+
+// (its motions stepped: one moving, or its targets not yet known, keeps it unsettled)
+void Core::evalMotions(NodeEval& e)
+{
+    const bool animatingBefore = std::exchange(animating_, false);
+    e.m = stepMotions(e.n, e.nv);
+    if (animating_) e.settled = false;
+    animating_ |= animatingBefore;
+    if (e.def.contains("motions") || e.def.contains("motion"))
+        if (const auto t = motionTargets_.find(e.n.path); t == motionTargets_.end() || !t->second.key) e.settled = false;
+}
+
+// A group still steps its motions and carries clipping/blending, but
+// has no layer view, retention key or layer classification to prepare.
+void Core::evalGroup(NodeEval& e, std::vector<DrawNode>& out)
+{
+    DrawNode d = e.drawNode();
+    static const auto nothing = std::make_shared<const DrawSegments>();
+    d.body = nothing;
+    d.clip = flag(e.def, "clip");
+    d.blend = blendOf(*e.n.entry);
+    const bool pass = e.passesThrough(d.blend);
+    keepEvaluated(e, d, pass, e.dx->uiAside);
+    evalKids(e.n, d, pass, !(onlyLayer >= 0 && e.n.path.empty() && onlyLayer != 0));
+    out.push_back(std::move(d));
+}
+
+// A node with layers: what each reads, its retention key - its body and its live text reused while it holds, else planned -
+// and how far its effects reach past its box; then its children
+void Core::evalLayered(NodeEval& e, std::vector<DrawNode>& out)
+{
+    const Node& n = e.n;
+    e.m["light"] = e.nodeLight;   // (expressions see it as m.light; its shapes' edges see it as motion_, set as they are drawn)
+    e.kinds = &layerKindsOf(n, e.layers);
+    const uint8_t nodeBlend = blendOf(*n.entry);
+    const bool passThrough = e.passesThrough(nodeBlend);
+    out.emplace_back();
+    const size_t self = out.size() - 1;
+    DrawNode d = e.drawNode();
+    e.scanTexts();
+    // (what it reads, as one key - for a node drawn live too: its view and its body as they were while the key holds, nothing
+    // evaluated; its ops are the same, the renderer still draws a live node's every frame - its slots the host's)
+    const bool tracked = retain && onlyLayer < 0 && !editing(n);
+    const bool keepable = tracked && keepableNode(e, passThrough);
+    const uint64_t hk = tracked ? retentionKey(e, keepable) : 0;
+    Retained* R = tracked ? &retained_[n.path] : nullptr;
+    if (R) holdRetained(e, *R, hk);
+    planBody(e, d, R, hk, keepable);
+    if (e.dx->dynamicEffectReach && d.body) widenEffectReach(e, d);
+    if (R && e.madeView) R->view = e.view;
+    d.clip = flag(e.def, "clip");
+    d.blend = nodeBlend;
+    keepEvaluated(e, d, passThrough, e.dx->uiLayers | e.dx->uiAside);
+    evalKids(n, d, passThrough, !(onlyLayer >= 0 && n.path.empty() && onlyLayer != (int)e.layers.size()));   // (layer "count": its children alone)
+    out[self] = std::move(d);
+}
+
+// (what a retained node kept, planned where it was (at), moved to where it is drawn now: a body, a text, their parts' boxes)
+void Core::Retained::At::move(const Rect& drawn, std::shared_ptr<const DrawSegments>* body, DrawSegments* text, std::vector<Drawn>* parts)
+{
+    const float dx = drawn.x - x, dy = drawn.y - y;
+    x = drawn.x;
+    y = drawn.y;
+    if (dx == 0 && dy == 0) return;
+    if (body && *body) *body = std::make_shared<const DrawSegments>(movedSegments(**body, dx, dy));
+    if (text) *text = movedSegments(*text, dx, dy);
+    if (parts)
+        for (auto& d : *parts) moveRect(d.r, dx, dy);
+}
+
+// (kept: its picture while what its layers read is the same as the frame before - a hash of its state as it sees it, the
+// pointer, motion, light, box and zoom; drawn anew while that changes, so a moving part costs no picture a frame. Never with
+// its live text under the rest, a pass-through instance's blended layers - they blend with what is under it - or a backdrop)
+bool Core::keepableNode(const NodeEval& e, bool passThrough) const
+{
+    bool layersBlend = false, layersBackdrop = false;
+    for (size_t k = 0; k < e.layers.size(); ++k) {
+        layersBlend |= layerBlends(e.layers[k]);
+        layersBackdrop |= layerBackdrop(e.layers[k]);
+    }
+    return e.dx->keepable && (!e.hasText || e.textOnTop) && !(passThrough && layersBlend) && !layersBackdrop;
+}
+
+// (its retention key: the keys its layers read - or all of its view, when what it reads is unknown or the host's to read, a
+// slot's state - what it is, how the host has the core draw, the ui, motions and forcing it reads, its fragments' live text,
+// its box and zoom)
+uint64_t Core::retentionKey(const NodeEval& e, bool keepable)
+{
+    OOIDGET_UI_TRACE("core.evalNode.retentionKey");
+    const Node& n = e.n;
+    uint64_t hk = hashText(n.scriptKey);
+    if (e.dx->readsAll || !n.keyHash || !keepable) hk = hashMix(hk, n.viewHash);
+    else
+        for (const auto& k : e.dx->reads) {   // (only the keys its layers read: a change elsewhere leaves its picture as it is)
+            const auto it = n.keyHash->find(k);
+            hk = hashMix(hk, hashText(k));
+            hk = hashMix(hk, it != n.keyHash->end() ? it->second : 0);
+        }
+    if (envHash_) hk = hashMix(hk, envHash_);
+    hk = hashMix(hk, n.defKey);   // (what it is - its own definition, not the whole widget's: another definition at the same path never takes this picture, a change elsewhere in the widget leaves it)
+    hk = hashMix(hk, tokensHash_);   // (and the tokens it may be drawn with: a theme swapped, made again)
+    hk = hashMix(hk, frameHash_);   // (how the host has the core draw: styles, text, contours)
+    hk = hashMix(hk, uiHash(n, e.dx->uiLayers));
+    hk = hashJson(e.m, hk);
+    hk = hashJson(force, hk);
+    hk = hashMix(hk, e.svgTexts);   // (a fragment's text gone live: made again)
+    // (of its place, its fraction of a device pixel alone: moved whole pixels - scrolled - it is the same, its view held,
+    // its body and its picture moved with it - Retained::At - nothing evaluated or drawn again; a view that reads where
+    // it is reads ui.rootBox, which uiHash holds)
+    for (const float v : { devicePhase(e.drawn.x, pixelScale_), devicePhase(e.drawn.y, pixelScale_), e.drawn.w, e.drawn.h, n.z }) hk = hashMix(hk, hashFloat(v));
+    return hk;
+}
+
+// (how long its key has held; unchanged: last frame's view - nothing evaluated)
+void Core::holdRetained(NodeEval& e, Retained& R, uint64_t hk)
+{
+    if (R.hash == hk) ++R.stable;
+    else {
+        R.hash = hk;
+        R.stable = 0;
+    }
+    if (R.stable >= 1 && R.view.is_object()) e.heldView = &R.view;
+}
+
+// (its body: a keepable node's picture while its key holds, its live text over it; a live one reused only when planning it
+// again makes the same - no layer the host draws into a run's picture, which a changing run makes again every frame)
+void Core::planBody(NodeEval& e, DrawNode& d, Retained* R, uint64_t hk, bool keepable)
+{
+    if (!keepable) {
+        bool same = R && R->stable >= 1;
+        for (size_t k = 0; k < e.layers.size() && same; ++k) same = e.reads(k).kind != 0 || e.reads(k).slot || e.liveText(k);
+        keepBody(e, d, R, hk, same);
+        return;
+    }
+    d.keepable = true;
+    d.keep = R->stable >= 1;
+    d.hash = hk;
+    e.layerPart = e.hasText ? 1 : 0;
+    keepBody(e, d, R, hk, d.keep);
+    if (e.hasText) planLiveText(e, d, *R, hk);
+}
+
+// (its body as it was, while the key holds; else planned and kept for the next frame)
+void Core::keepBody(NodeEval& e, DrawNode& d, Retained* R, uint64_t hk, bool reuse)
+{
+    if (reuse && R->pictureHash == hk && R->body) {
+        R->bodyAt.move(e.drawn, &R->body, nullptr, nullptr);   // (scrolled: the same body, moved)
+        R->drawnAt.move(e.drawn, nullptr, nullptr, &R->drawn);
+        d.body = R->body;
+        drawn_.insert(drawn_.end(), R->drawn.begin(), R->drawn.end());
+        return;
+    }
+    const size_t d0 = drawn_.size();
+    e.settled = false;
+    auto body = std::make_shared<DrawSegments>();
+    planLayers(e, *body);
+    d.body = body;
+    ++nodesPlanned;
+    if (!R) return;
+    R->drawn.assign(drawn_.begin() + (long long)d0, drawn_.end());
+    R->drawnAt = { e.drawn.x, e.drawn.y };
+    if (reuse) {
+        R->pictureHash = hk;
+        R->body = std::move(body);
+        R->bodyAt = { e.drawn.x, e.drawn.y };
+    }
+}
+
+// (its text over its picture, live - as it was, while the key holds)
+void Core::planLiveText(NodeEval& e, DrawNode& d, Retained& R, uint64_t hk)
+{
+    e.layerPart = 2;
+    if (d.keep && R.textHash == hk) {
+        R.textAt.move(e.drawn, nullptr, &R.text, &R.textDrawn);   // (scrolled: the same text, moved)
+        d.text = R.text;
+        drawn_.insert(drawn_.end(), R.textDrawn.begin(), R.textDrawn.end());
+    } else {
+        const size_t d0 = drawn_.size();
+        planLayers(e, d.text);
+        e.settled = false;
+        if (d.keep) {
+            R.textHash = hk;
+            R.text = d.text;
+            R.textAt = { e.drawn.x, e.drawn.y };
+            R.textDrawn.assign(drawn_.begin() + (long long)d0, drawn_.end());
+        }
+    }
+    e.layerPart = 0;
+}
+
+// (its margin grown to all its shapes' effects reach past its box: blur, spread, offset, a stroke's width)
+void Core::widenEffectReach(const NodeEval& e, DrawNode& d)
+{
+    OOIDGET_UI_TRACE("core.evalNode.effectReach");
+    const Rect& drawn = e.drawn;
+    const float zoom = std::max(1e-6f, e.n.z);
+    for (const auto& segment : *d.body)
+        if (segment.ops)
+            for (const auto& op : *segment.ops)
+                if (const auto* shape = std::get_if<ShapeOp>(&op.as)) {
+                    const float past = std::max({ 0.f, (drawn.x - shape->box.x) / zoom, (drawn.y - shape->box.y) / zoom, (shape->box.x + shape->box.w - drawn.x - drawn.w) / zoom,
+                                                  (shape->box.y + shape->box.h - drawn.y - drawn.h) / zoom });
+                    for (const auto& effect : shape->effects) {
+                        const auto amount = [&](const char* key) {
+                            const auto value = effect.find(key);
+                            return value != effect.end() && value->is_number() ? value->get<float>() : 0.f;
+                        };
+                        d.margin = std::max(d.margin, 4 + past + amount("blur") * 1.5f + std::abs(amount("spread")) + std::abs(amount("x")) + std::abs(amount("y")) + std::abs(amount("distance")) +
+                                                          amount("width"));
+                    }
+                }
+}
+
+// (a layer whose drawing reads all of the state: a gradient's function of s or m - one of u alone reads nothing of it -, a
+// turn or a frame computed - expressions over the whole state - or its edge, a formula of the state and the motion)
+static bool readsWholeState(const json& layer)
+{
+    for (const auto& ef : layer.value("effects", json::array()))
+        for (const char* g : { "conic", "radial", "linear" })
+            if (ef.contains(g) && ef[g].contains("fn") && (!ef[g]["fn"].is_string() || namesScope(ef[g]["fn"].get<std::string>(), "sm"))) return true;
+    if (layer.contains("rotate") && layer["rotate"].is_string()) return true;
+    if (layer.contains("edge")) return true;
+    if (const auto f = layer.find("frame"); f != layer.end())
+        for (const auto& [fk, fv] : f->items())
+            if (fv.is_string()) return true;
+    return false;
+}
+
+// What a layer reads besides its view: kept never (0) - the host's, an input, another component; else by its view (1), the
+// "$key"s of the state it names, the light (relative, distance), or all of it (2)
+Core::LayerReads Core::layerReadsOf(const json& layer)
+{
+    const std::string d = layer.dump();
+    LayerReads r;
+    r.slot = layer.contains("slot");
+    r.text = layer.contains("text");
+    r.svgExpr = layer.contains("svgExpr");
+    r.textColourRef = (r.text || layer.contains("runs") || layer.contains("input")) && d.find("\"$") != std::string::npos;   // (a text colour "$key", maybe: resolved as drawn)
+    for (const char* never : { "\"input\"", "\"runs\"", "\"paint\"", "\"primitive\"", "\"slot\"", "\"use\"", "\"image\"" })
+        if (d.find(never) != std::string::npos) r.kind = 0;
+    if (!r.kind) return r;
+    if (readsWholeState(layer)) r.kind = 2;
+    r.light = d.find("\"relative\"") != std::string::npos || d.find("\"distance\"") != std::string::npos;
+    for (size_t at = d.find("\"$"); at != std::string::npos; at = d.find("\"$", at + 2)) {   // ("$key": a state value named)
+        const size_t e = d.find('"', at + 2);
+        if (e == std::string::npos) break;
+        const std::string key = d.substr(at + 2, e - at - 2);
+        if (!key.empty() && std::find(r.keys.begin(), r.keys.end(), key) == r.keys.end()) r.keys.push_back(key);
+    }
+    return r;
+}
+
+// (what each of a definition's layers reads, made once a definition: by its Node::defKey)
+const std::vector<Core::LayerReads>& Core::layerKindsOf(const Node& n, const json& layers)
+{
+    if (const auto kit = layerKinds_.find(n.defKey); kit != layerKinds_.end()) return kit->second;
+    std::vector<LayerReads> k;
+    k.reserve(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) k.push_back(layerReadsOf(layers[i]));
+    return layerKinds_.emplace(n.defKey, std::move(k)).first->second;
+}
+
+// A node's layers planned into segments: each drawn directly - all of them, when layers are not retained, or its live text
+// alone - or by runs (planRuns)
+void Core::planLayers(NodeEval& e, DrawSegments& segs)
+{
+    OOIDGET_UI_TRACE("core.evalNode.plan");
+    ensureView(e);
+    std::string defs = tokenMarkup(e.def.value("defs", std::string()), tokensFor(e.n));
+    json svgv = viewPart(e.view, "svg");
+    for (auto& f : svgv)
+        if (f.is_string()) f = tokenMarkup(f.get_ref<const std::string&>(), tokensFor(e.n));   // (references in what it drew, its defs other layers see too)
+    LayerPlan p{ e, segs, viewPart(e.view, "show"), viewPart(e.view, "text"), std::move(defs), std::move(svgv), { { "w", e.w }, { "h", e.h } } };
+    if (!retainLayers || !retain || onlyLayer >= 0) {
+        for (size_t i = 0; i < e.layers.size(); ++i)
+            if (e.inPart(i)) directSegment(p, i, false);
+        return;
+    }
+    if (e.layerPart == 2) {
+        for (size_t i = 0; i < e.layers.size(); ++i)
+            if (e.liveText(i)) directSegment(p, i, true);
+        return;
+    }
+    planRuns(p);
+}
+
+// (its view: last frame's, held while nothing it reads changed; else made - natively, its expressions compiled once: no
+// script call, no JSON text - or by its script)
+void Core::ensureView(NodeEval& e)
+{
+    if (!e.haveView && e.heldView) {
+        OOIDGET_UI_TRACE("core.evalNode.heldView");
+        e.view = *e.heldView;
+        e.haveView = true;
+    }
+    if (e.haveView) return;
+    e.haveView = e.madeView = true;
+    const double tv = clockMs();
+    if (e.dx->ok && compiled) {
+        OOIDGET_UI_TRACE("core.evalNode.nativeView");
+        e.view = nativeView(*e.dx, e.nv, ui(e.n), e.m);
+        ++nativeViews;
+    } else scriptView(e);
+    parts_.view += clockMs() - tv;
+}
+
+// (its view by its script - failing, past the budget too: the view it last made)
+void Core::scriptView(NodeEval& e)
+{
+    const Node& n = e.n;
+    ooidget_ui::trace::Scope scriptTrace("core.evalNode.scriptView", &n.path);
+    json viewUi;
+    {
+        OOIDGET_UI_TRACE("core.evalNode.scriptView.prepareValues");
+        viewUi = ui(n);
+    }
+    std::string r;
+    {
+        OOIDGET_UI_TRACE("core.evalNode.scriptView.invoke");
+        if (!script_->hasOwnDataFunction(n.scriptKey, "__view")) {
+            r = js(n.scriptKey, "__view", json::array({ e.nv, viewUi, e.m }).dump());
+        } else if (script_->has(n.scriptKey, "__view")) {
+            const double t0 = clockMs();
+            size_t transportedTextBytes = 0;
+            r = script_->callValues(n.scriptKey, "__view", { &e.nv, &viewUi, &e.m }, &transportedTextBytes);
+            jsMs += (float)(clockMs() - t0);
+            ++jsCalls["__view"];
+            jsBytes += transportedTextBytes + r.size();
+        } else {
+            (void)json::array({ e.nv, viewUi, e.m }).dump();
+        }
+    }
+    if (r.empty() && !script_->lastError.empty()) {
+        error = script_->lastError;
+        const auto good = goodViews_.find(n.path);
+        e.view = good != goodViews_.end() ? good->second : json::object();
+    } else {
+        e.view = json::parse(r.empty() ? "{}" : r, nullptr, false);
+        goodViews_[n.path] = e.view;
+    }
+    ++scriptViews;
+}
+
+// (a layer drawn on its own, a segment of its own)
+void Core::directSegment(LayerPlan& p, size_t i, bool countLive)
+{
+    auto ops = std::make_shared<DrawOps>();
+    evalLayer(p, i, *ops);
+    DrawSegment seg;
+    seg.countLive = countLive;
+    seg.first = i;
+    seg.count = 1;
+    seg.ops = std::move(ops);
+    p.segs.push_back(std::move(seg));
+}
+
+// (layer by layer: a run of layers unchanged since the frame before kept as one picture, the ones that change drawn anew -
+// a knob turned redraws its arc and its pointer, not its bezel, its shadows and its scale. Live text, a slot - the host's
+// to draw every frame it is shown (host.md), straight onto the frame, never into a picture, where its drawing would be the
+// frame's it was made in -, a blended layer and one showing its backdrop each drawn onto what is under it, never into a run)
+void Core::planRuns(LayerPlan& p)
+{
+    NodeEval& e = p.e;
+    LayerRuns& LS = layerRuns_[e.n.path];
+    if (LS.hash.size() != e.layers.size()) {
+        LS.hash.assign(e.layers.size(), 0);
+        LS.same.assign(e.layers.size(), 0);
+        LS.runs.clear();
+    }
+    layerKeys(e, LS);
+    // (each run a picture, as the whole node's was: the unchanged ones reused, the changing ones made again in place -
+    // so its parts, its text among them, look the same moving and still)
+    ++liveTick_;
+    for (size_t i = 0; i < e.layers.size();) {
+        if (e.liveText(i)) {   // (in the picture: a fragment's drawing, not its text)
+            if (e.layerPart == 0 || (e.layerPart == 1 && !e.textOnly(i))) directSegment(p, i, true);
+            ++i;
+        } else if (e.reads(i).slot) {
+            directSegment(p, i, true);
+            ++i;
+        } else if (layerBlends(e.layers[i]) || layerBackdrop(e.layers[i])) {
+            if (e.layerPart != 2) directSegment(p, i, true);
+            ++i;
+        } else i = keptRun(p, LS, i);
+    }
+}
+
+// (a layer's "when" as JS reads it: truthy - null, false, 0 and "" hide it)
+static bool shownValue(const json& v) { return !(v.is_null() || (v.is_boolean() && !v.get<bool>()) || (v.is_number() && v.get<double>() == 0) || (v.is_string() && v.get<std::string>().empty())); }
+
+// (a shown layer's key, from h: its computed values - va, the view's by kind -, what it reads of the state, where it is)
+template <class Eval> static uint64_t shownLayerKey(const Eval& e, size_t i, const json* const (&va)[7], uint64_t h)
+{
+    for (const json* a : va)
+        if (a && i < a->size()) h = hashJson((*a)[i], h);
+    const auto& rd = e.reads(i);
+    if (rd.kind == 2) {
+        h = hashMix(h, e.n.viewHash);
+        h = hashJson(e.m, h);
+    } else {
+        for (const auto& key : rd.keys) {
+            const auto it = e.nv.find(key);
+            h = it != e.nv.end() ? hashJson(*it, h) : hashMix(h, 7);
+        }
+        if (rd.light) h = hashMix(h, hashFloat(e.nodeLight));
+    }
+    for (const float v : { e.drawn.x, e.drawn.y, e.drawn.w, e.drawn.h, e.n.z }) h = hashMix(h, hashFloat(v));
+    return h;
+}
+
+// (each layer's inputs: its definition, its computed values, where it is - its state when it reads it - and for how many
+// frames they have been the same. A hidden one draws nothing: its key its definition's, whatever it reads)
+void Core::layerKeys(const NodeEval& e, LayerRuns& LS)
+{
+    const json* va[7] = {};
+    {
+        int k = 0;
+        for (const char* key : { "show", "text", "path", "box", "opacity", "svg", "props" }) {
+            const auto it = e.view.find(key);
+            va[k++] = it != e.view.end() && it->is_array() ? &*it : nullptr;
+        }
+    }
+    OOIDGET_UI_TRACE("core.evalNode.layerKeys");
+    const Node& n = e.n;
+    for (size_t i = 0; i < e.layers.size(); ++i) {
+        uint64_t h2 = hashMix(n.defKey, tokensHash_);   // (its own definition and script, the tokens: a change elsewhere in the widget leaves its layers)
+        h2 = hashMix(h2, reinterpret_cast<uintptr_t>(n.def));
+        h2 = hashMix(h2, i);   // (its definition too: drawn components with no script of their own share a key, another one in a use layer's place is not the last one's picture)
+        if (!va[0] || i >= va[0]->size() || shownValue((*va[0])[i])) h2 = shownLayerKey(e, i, va, h2);
+        if (LS.hash[i] == h2) ++LS.same[i];
+        else {
+            LS.hash[i] = h2;
+            LS.same[i] = 0;
+        }
+    }
+}
+
+// (a run from i: the layers after it, kept or changing as it is, up to one drawn live; its picture reused while its layers'
+// keys are the same, a changing run's made again. Where the next run starts. A layer never kept - an input, the host's, a
+// component - kept while it is hidden: it draws nothing)
+size_t Core::keptRun(LayerPlan& p, LayerRuns& LS, size_t i)
+{
+    const NodeEval& e = p.e;
+    const auto kept = [&](size_t k) { return (e.reads(k).kind != 0 || !layerShown(p, k)) && LS.same[k] >= 1; };
+    const bool still = kept(i);
+    size_t j = i;
+    uint64_t rh = kHashSeed;
+    while (j < e.layers.size() && !e.liveText(j) && !e.reads(j).slot && !layerBlends(e.layers[j]) && !layerBackdrop(e.layers[j]) && kept(j) == still) {
+        rh = hashMix(rh, LS.hash[j]);
+        ++j;
+    }
+    rh = hashMix(rh, j);
+    if (!still) rh = hashMix(rh, liveTick_);   // (a changing run: its picture made again)
+    auto& run = LS.runs[i];
+    if (run.hash != rh || !run.ops) {
+        const size_t d0 = drawn_.size();
+        auto ops = std::make_shared<DrawOps>();
+        for (size_t k = i; k < j; ++k) evalLayer(p, k, *ops);
+        run.hash = rh;
+        run.ops = std::move(ops);
+        run.drawn.assign(drawn_.begin() + (long long)d0, drawn_.end());
+    } else drawn_.insert(drawn_.end(), run.drawn.begin(), run.drawn.end());
+    DrawSegment seg;
+    seg.keep = true;
+    seg.countLive = true;
+    seg.hash = rh;
+    seg.first = i;
+    seg.count = j - i;
+    seg.ops = run.ops;
+    p.segs.push_back(std::move(seg));
+    return j;
+}
+
+// (each op its layer's blend mode, as the layer reads once its computed properties are in it - a blendExpr's too; its
+// strokes on the device's pixels when it snaps them: a turned shape's left as they are)
+void Core::evalLayer(LayerPlan& p, size_t i, DrawOps& ops)
+{
+    const size_t from = ops.size();
+    evalLayerOps(p, i, ops);
+    for (size_t k = from; k < ops.size(); ++k) {
+        if (const auto b = ops[k].layer.find("blend"); b != ops[k].layer.end() && b->is_string()) ops[k].blend = (uint8_t)ooidget_ui::blend::modeOf(b->get_ref<const std::string&>());
+        if (ops[k].layer.is_object() && ops[k].layer.value("snap", json()) == "hairline") {
+            if (auto* s = std::get_if<ShapeOp>(&ops[k].as)) s->hairline = s->turn == 0;
+            else if (auto* v = std::get_if<SvgOp>(&ops[k].as)) v->hairline = true;
+        }
+    }
+}
+
+// (a layer shown: the editor's one layer, when it shows one; its "when" as JS reads it - truthy: null, 0, "" hide)
+bool Core::layerShown(const LayerPlan& p, size_t i) const
+{
+    if (onlyLayer >= 0 && p.e.n.path.empty() && (int)i != onlyLayer) return false;
+    return i >= p.show.size() || shownValue(p.show[i]);
+}
+
+// A layer's ops: the layer as resolved, by its kind - placed by the host or by another drawing (placedLayer), else drawn here
+void Core::evalLayerOps(LayerPlan& p, size_t i, DrawOps& ops)
+{
+    OOIDGET_UI_TRACE("core.evalNode.layerOps");
+    if (!layerShown(p, i)) return;
+    NodeEval& e = p.e;
+    const json lres = resolvedLayer(p, i);   // (the layer itself, unless something is written into it)
+    const json& l = lres.is_null() ? e.layers[i] : lres;
+    DrawOp head;
+    head.layerIndex = i;
+    head.rect = e.drawn;
+    const std::string antialias = l.value("textAntialias", std::string("auto"));
+    if (antialias != "auto" && antialias != "grayscale" && antialias != "cleartype") throw std::runtime_error("textAntialias must be auto, grayscale or cleartype");
+    head.clearText = clearText && antialias != "grayscale" && (e.layers[i].contains("text") || e.layers[i].contains("svgExpr"));
+    if (placedLayer(p, i, l, head, ops)) return;
+    if (l.contains("shape") || l.contains("pathExpr")) evalShapeLayer(p, i, l, head, ops);
+    else if (l.contains("svg")) evalSvgLayer(p, l, head, ops);
+    else if (l.contains("runs")) evalRunsLayer(p, i, l, head, ops);
+    else if (l.contains("text")) evalTextLayer(p, i, l, head, ops);
+}
+
+// (a layer the host or another drawing places in its box: an extension's kind, a computed fragment, a painter's, the host's
+// primitive, an image, a slot, another component. False: none of those)
+bool Core::placedLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
+{
+    if (l.contains("kind") && l["kind"].is_string()) evalKindLayer(p, i, l, ops);
+    else if (l.contains("svgExpr")) evalSvgExprLayer(p, i, l, head, ops);
+    else if (l.contains("paint") && l["paint"].is_string()) evalPaintLayer(p, i, l, ops);
+    else if (l.contains("primitive")) evalPrimitiveLayer(p, i, l, ops);
+    else if (l.contains("image")) evalImageLayer(p, i, l, head, ops);
+    else if (l.contains("slot")) evalSlotLayer(p, i, l, ops);
+    else if (l.contains("use")) evalUseLayer(p, i, l, ops);
+    else return false;
+    return true;
+}
+
+// (a text's colours written "$key" are the view's member key, as an effect's are: its colour, its runs', its input's)
+static void stateColour(json& c, const json& nv)
+{
+    if (!c.is_string()) return;
+    const auto& t = c.get_ref<const std::string&>();
+    if (t.size() < 2 || t[0] != '$') return;
+    if (const auto v = nv.find(t.substr(1)); v != nv.end()) c = *v;
+}
+
+static void textColours(json& l, const json& nv)
+{
+    if (l.contains("color")) stateColour(l["color"], nv);
+    if (l.contains("runs") && l["runs"].is_array())
+        for (auto& r : l["runs"])
+            if (r.is_object() && r.contains("color")) stateColour(r["color"], nv);
+    if (l.contains("input") && l["input"].is_object())
+        for (const char* k : { "caret", "placeholder", "selectionText", "selection" })
+            if (l["input"].contains(k)) stateColour(l["input"][k], nv);
+}
+
+// (a layer's computed properties written in: each [JSON pointer, value]; one that does not fit it left out)
+static void writeProps(json& l, const json& props)
+{
+    for (const auto& kv : props)
+        if (kv.is_array() && kv.size() == 2 && kv[0].is_string()) {
+            try {
+                l[json::json_pointer(kv[0].get<std::string>())] = kv[1];
+            } catch (...) {}
+        }
+}
+
+// (its look: the style's radius and effects, then its own)
+static void applyStyle(json& l, const json& style)
+{
+    json eff = style.value("effects", json::array());
+    for (const auto& e : l.value("effects", json::array())) eff.push_back(e);
+    if (!l.contains("shape")) l["shape"] = "rect";
+    if (!l.contains("radius")) l["radius"] = style.value("radius", json(0));   // (a number, or each corner's)
+    l["effects"] = eff;
+}
+
+// (a layer as drawn: its text colours' "$key"s the view's, its computed properties written in, its style's look, its box
+// anchored - from the node's edges, as it grows. Null: the layer itself, nothing written into it)
+json Core::resolvedLayer(const LayerPlan& p, size_t i)
+{
+    const NodeEval& e = p.e;
+    const json& layer = e.layers[i];
+    const json& pv = viewPart(e.view, "props");
+    const bool itsProps = i < pv.size() && pv[i].is_array(), itsStyle = layer.contains("style") && styles.contains(layer["style"].get<std::string>());
+    json lres;
+    if (itsProps || itsStyle || layer.contains("frame")) lres = layer;
+    if (e.reads(i).textColourRef) {
+        if (lres.is_null()) lres = layer;
+        textColours(lres, e.nv);
+    }
+    if (itsProps) writeProps(lres, pv[i]);
+    if (itsStyle) applyStyle(lres, styles[lres["style"].get<std::string>()]);
+    if (layer.contains("frame")) {
+        const auto fb = frameBox(lres["frame"], e.w, e.h, [&](const json& v) { return num(v, e.nv, p.uiN, 0, &e.m); });
+        lres["box"] = json::array({ fb[0], fb[1], fb[2], fb[3] });
+    }
+    return lres;
+}
+
+// (the host's to draw in its box: a painter, a primitive, a slot, a component it knows - with the state it reads)
+void Core::hostOp(const NodeEval& e, size_t i, const json& l, DrawOps& ops, const char* kind, std::string name, const Rect& at, std::string source)
+{
+    DrawOp o;
+    o.layerIndex = i;
+    o.rect = at;
+    o.layer = l;
+    o.as = HostOp{ kind, std::move(name), std::move(source), e.nvShared, e.n.z };
+    ops.push_back(std::move(o));
+}
+
+// (another drawing in a layer's box - an extension kind's, a component's: drawn as a node of its own, one group op)
+void Core::evalInner(const json& def, std::string path, Rect r, float z, uint64_t viewHash, std::shared_ptr<const json> view, size_t i, const std::string& name, DrawOps& ops)
+{
+    Node inner;
+    inner.def = &def;
+    inner.path = std::move(path);
+    inner.z = z;
+    inner.r = r;
+    inner.scriptKey = ensureScript(def);
+    inner.defKey = defKeyOf(def, inner.scriptKey);
+    inner.viewHash = viewHash;
+    inner.viewP = std::move(view);
+    std::vector<DrawNode> one;
+    evalNode(inner, one);
+    if (one.empty()) return;
+    DrawOp o;
+    o.layerIndex = i;
+    o.rect = inner.r;
+    o.as = GroupOp{ name, std::make_shared<DrawNode>(std::move(one.front())) };
+    ops.push_back(std::move(o));
+}
+
+// (an extension's layer kind's drawing, as the spec's layers - else its fallback, filling its box - or none)
+std::optional<json> Core::kindDrawing(const json& l, float bw, float bh, const json& nv)
+{
+    std::optional<json> drawn = extensions && bw > 0 && bh > 0 ? extensions->layer(l["kind"].get<std::string>(), l, bw, bh, nv) : std::nullopt;
+    if (drawn && drawn->is_array()) return drawn;
+    if (!l.contains("fallback") || !l["fallback"].is_object()) return std::nullopt;
+    json f = l["fallback"];
+    if (!f.contains("box") && !f.contains("frame")) f["box"] = json::array({ 0, 0, bw, bh });
+    return json::array({ std::move(f) });
+}
+
+// (an extension's layer kind: its drawing - else its fallback - drawn as a node in its box)
+void Core::evalKindLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    const json box = l.value("box", json::array({ 0, 0, e.w, e.h }));
+    const Rect at = e.boxOf(box);
+    const bool sized = box.is_array() && box.size() == 4;
+    const float bw = sized ? box[2].get<float>() : e.w, bh = sized ? box[3].get<float>() : e.h;
+    std::optional<json> drawing = kindDrawing(l, bw, bh, e.nv);
+    if (drawing && bw > 0 && bh > 0) {
+        auto& def = kindDefs_[e.n.path + "#" + std::to_string(i)];
+        json wd = { { "size", json::array({ bw, bh }) }, { "layers", std::move(*drawing) } };
+        if (!def || *def != wd) def = std::make_shared<const json>(std::move(wd));
+        evalInner(*def, e.n.path + "#" + std::to_string(i), at, at.w / bw, hashJson(*def), std::make_shared<const json>(json::object()), i, l["kind"].get<std::string>(), ops);
+    }
+    drawn_.push_back({ e.n.path, (int)i, at, "kind " + l["kind"].get<std::string>() });
+}
+
+// (layers.md's SVG: a fragment's origin the corner of its box - the widget's when it has none - moved there in the node's
+// document, as the web moves a computed one)
+static std::string inLayerBox(const json& l, std::string frag)
+{
+    const json b = l.value("box", json());
+    if (!b.is_array() || b.size() != 4 || !b[0].is_number() || !b[1].is_number()) return frag;
+    char g[96];
+    std::snprintf(g, sizeof g, "<g transform=\"translate(%g %g)\">", b[0].get<double>(), b[1].get<double>());
+    return g + frag + "</g>";
+}
+
+// (an SVG document's head, the widget's size)
+static void svgHeadOf(char (&head)[200], float w, float h)
+{ std::snprintf(head, sizeof head, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"0 0 %g %g\">", w, h, w, h); }
+
+// (a fragment computed - a ruler, a grid, a scale: in its box's coordinates, its <use>s expanded first - Direct2D has none,
+// Skia's drops a use's opacity - its texts taken out, drawn by the canvas; the other layers' defs with it: one document on the web)
+void Core::evalSvgExprLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    if (i >= p.svgv.size() || !p.svgv[i].is_string() || p.svgv[i].get<std::string>().empty()) return;
+    std::string frag;
+    {
+        OOIDGET_UI_TRACE("core.svg.expandUses");
+        frag = inLayerBox(l, expandUses(p.svgv[i].get<std::string>()));
+    }
+    const auto texts = [&] {
+        OOIDGET_UI_TRACE("core.svg.takeTexts");
+        return takeTexts(frag);
+    }();
+    char svgHead[200];
+    svgHeadOf(svgHead, e.w, e.h);
+    if (!texts.empty()) svgHasText_[e.n.scriptKey + "#" + std::to_string(i)] = true;   // (its text live from the next frame: the node's picture made again without it)
+    SvgOp op;
+    op.w = e.w;
+    op.h = e.h;
+    op.opacity = l.value("opacity", 1.f);
+    op.zoom = e.n.z;
+    op.computed = true;
+    if (!frag.empty() && e.layerPart != 2) op.doc = std::string(svgHead) + otherDefs(p.svgv, i) + frag + "</svg>";
+    if (e.layerPart != 1) op.texts = texts;
+    head.as = std::move(op);
+    ops.push_back(std::move(head));
+}
+
+// (a painter's: JS with the Canvas's calls, in the layer's box - Paint.h)
+void Core::evalPaintLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const std::string name = l["paint"].get<std::string>();
+    const json painters = def_.value("painters", json::object());
+    if (painters.contains(name) && painters[name].is_string()) hostOp(e, i, l, ops, "paint", name, at, painters[name].get<std::string>());
+    drawn_.push_back({ e.n.path, (int)i, at, "paint " + name });
+}
+
+// (the host's drawing: a front's LCD - the layer and the state it reads)
+void Core::evalPrimitiveLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    if (!extension || !extension->emit(l.value("primitive", std::string()), l, at, e.nv, ops)) hostOp(e, i, l, ops, "primitive", l.value("primitive", std::string()), at);
+    drawn_.push_back({ e.n.path, (int)i, at, "primitive " + l.value("primitive", std::string()) });
+}
+
+// (a name - a component, an image, a slot - or "$key": the one the view's key names; none when it names no string)
+static std::string stateNamed(const json& nv, std::string name)
+{
+    if (name.empty() || name[0] != '$') return name;
+    const json u = nv.value(name.substr(1), json());
+    return u.is_string() ? u.get<std::string>() : std::string();
+}
+
+// (an asset's picture in its box: a front's plate, a part's frame - its name, or the state's "$key"; a filmstrip's the frame
+// its "frameBy" key's value 0..1 picks, the nearest)
+void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const std::string name = stateNamed(e.nv, l["image"].is_string() ? l["image"].get<std::string>() : std::string());
+    const int frames = std::max(1, l.value("frames", 1));
+    int frame = 0;
+    if (frames > 1 && l.contains("frameBy")) {
+        const json fv = e.nv.value(l["frameBy"].get<std::string>(), json());
+        if (fv.is_number()) frame = std::clamp((int)std::lround(fv.get<double>() * (frames - 1)), 0, frames - 1);
+    }
+    head.rect = at;
+    head.as = ImageOp{ name, frame, frames, l.value("opacity", 1.f) };
+    ops.push_back(std::move(head));
+    drawn_.push_back({ e.n.path, (int)i, at, "image " + name });
+}
+
+// (the host's to draw: an editor's stage, a code pane - its pointer the host's too; its name, or the state's "$key"; its
+// corners - its placeholder's, a host's - as a number or each corner's: "$key" the view's, an expression computed)
+void Core::evalSlotLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
+{
+    NodeEval& e = p.e;
+    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const std::string name = stateNamed(e.nv, l["slot"].is_string() ? l["slot"].get<std::string>() : std::string());
+    if (name.empty()) return;
+    hostOp(e, i, l, ops, "slot", name, at);
+    if (const auto rv = l.find("radius"); rv != l.end() && !rv->is_number()) {
+        const auto one = [&](const json& v) -> json {
+            if (!v.is_string()) return v;
+            const auto& t = v.get_ref<const std::string&>();
+            if (t.size() > 1 && t[0] == '$') return e.nv.value(t.substr(1), json(0));
+            return num(v, e.nv, p.uiN, 0, &e.m);
+        };
+        json r = one(*rv);
+        if (r.is_array())
+            for (auto& c : r) c = one(c);
+        ops.back().layer["radius"] = std::move(r);
+    }
+    drawn_.push_back({ e.n.path, (int)i, at, "slot " + name });
+}
+
+// (a used component's view: its state, with the layer's props - "$key" its user's view's)
+static json usedView(const json& def, const json& l, const json& nv)
+{
+    json iv = def.value("state", json::object());
+    const json lp = l.value("props", json::object());   // (kept: items() of a temporary dangles)
+    for (const auto& [k, v] : lp.items()) {
+        if (v.is_string() && !v.get<std::string>().empty() && v.get<std::string>()[0] == '$') iv[k] = nv.value(v.get<std::string>().substr(1), json());
+        else iv[k] = v;
+    }
+    return iv;
+}
+
+// (another component: a widget's - its layers drawn here, as it starts, fitted whole, centred, its aspect kept, as the web
+// runtime fits it in a box of another shape - or the app's own drawing - 2D, 2.5D - in the box; "$key": the component its
+// state names - an icon asset)
+void Core::evalUseLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const std::string use = stateNamed(e.nv, l["use"].get<std::string>());
+    const json* wd = resolveIn_ && !use.empty() ? resolveIn_(use, scopeOf(*e.n.def), l.contains("tokenOverrides") ? &l["tokenOverrides"] : nullptr) : nullptr;
+    if (wd) {
+        const json sz2 = wd->value("size", json::array({ e.w, e.h }));
+        const float sw = sz2[0].get<float>(), sh = sz2[1].get<float>(), zf = std::min(at.w / sw, at.h / sh);
+        json iv = usedView(*wd, l, e.nv);
+        const uint64_t viewHash = hashJson(iv) ^ std::hash<std::string>{}(use);
+        // (another component in the same place, as a tool's icon changes: not the picture kept of the last)
+        evalInner(*wd, e.n.path + "#" + std::to_string(i), { at.x + (at.w - sw * zf) / 2, at.y + (at.h - sh * zf) / 2, sw * zf, sh * zf }, zf, viewHash, std::make_shared<const json>(std::move(iv)), i,
+                  use, ops);
+    } else if (!use.empty()) hostOp(e, i, l, ops, "use", use, at);
+    drawn_.push_back({ e.n.path, (int)i, at, "use " + use });
+}
+
+// (a layer's box: computed - a thumb, a meter - when it has a boxExpr; else its own, else the node's)
+static json layerBox(const json& view, size_t i, const json& l, float w, float h)
+{
+    const json& boxes = viewPart(view, "box");
+    return l.contains("boxExpr") && i < boxes.size() && boxes[i].is_array() ? boxes[i] : l.value("box", json::array({ 0, 0, w, h }));
+}
+
+// (a shape layer with its outline or its opacity computed - from the state, the motion: the layer with them written in; null
+// when neither is)
+static json computedShape(const json& view, size_t i, const json& l)
+{
+    const json& paths = viewPart(view, "path");
+    const json& opacities = viewPart(view, "opacity");
+    const bool dynPath = l.contains("pathExpr") && i < paths.size() && paths[i].is_string();
+    const bool dynOpacity = l.contains("opacityExpr") && i < opacities.size() && opacities[i].is_number();
+    if (!dynPath && !dynOpacity) return json();
+    json L = l;
+    if (dynPath) {
+        L["shape"] = "path";
+        L["d"] = paths[i];
+    }
+    if (dynOpacity) L["opacity"] = opacities[i];
+    return L;
+}
+
+// (a shape: the CSS box model's - radius, gradients, border, shadows; an outline computed is a path. Clipped as CSS clip-path
+// inset() has it - only this part of it drawn - and turned: "rotate", degrees - a number or an expression - about its box's
+// centre, as the web turns it)
+void Core::evalShapeLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
+{
+    NodeEval& e = p.e;
+    const json b = layerBox(e.view, i, l, e.w, e.h);
+    ShapeOp shell;
+    const json cl = l.value("clip", json());
+    if (cl.is_array() && cl.size() == 4) {
+        shell.clipped = true;
+        shell.clip = e.boxOf(cl);
+    }
+    motion_ = e.m;
+    light_ = e.nodeLight;
+    shell.turnRadians = l.contains("rotate") ? (float)num(l["rotate"], e.nv, p.uiN, 0) * std::numbers::pi_v<float> / 180 : 0.f;
+    shell.turn = shell.turnRadians * 180 / std::numbers::pi_v<float>;
+    head.rect = e.boxOf(b);
+    const json computed = computedShape(e.view, i, l);
+    const json& shape = computed.is_null() ? l : computed;
+    head.layer = shape;
+    evalShape(e.n.scriptKey, e.n.path, e.n.z, i, shape, head.rect, e.nv, shell, head, ops);
+    const json& layer = e.layers[i];
+    drawn_.push_back({ e.n.path, (int)i, e.boxOf(b), layer.contains("style") ? "style " + layer["style"].get<std::string>() : "shape " + l.value("shape", std::string()) });
+}
+
+// (a drawing: its fragment, in its box, in a document of the widget's size, its defs with it; turned about its box's centre;
+// currentColor in it its ink - an icon asset tinted by its user. Its layer: its snap, its blend, read from it)
+void Core::evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops)
+{
+    NodeEval& e = p.e;
+    char svgHead[200];
+    svgHeadOf(svgHead, e.w, e.h);
+    std::string fragment = inLayerBox(l, tokenMarkup(l["svg"].get<std::string>(), tokensFor(e.n)));
+    const double turn = l.contains("rotate") ? num(l["rotate"], e.nv, p.uiN, 0, &e.m) : 0;
+    if (turn != 0 && std::isfinite(turn)) {
+        const json b = l.value("box", json::array({ 0, 0, e.w, e.h }));
+        char transform[240];
+        std::snprintf(transform, sizeof transform, "<g transform=\"rotate(%.12g %.12g %.12g)\">", turn, b[0].get<double>() + b[2].get<double>() / 2, b[1].get<double>() + b[3].get<double>() / 2);
+        fragment = std::string(transform) + fragment + "</g>";
+    }
+    std::string doc = std::string(svgHead) + (p.defs.empty() ? "" : "<defs>" + p.defs + "</defs>") + fragment + "</svg>";
+    if (const json ink = e.nv.value("ink", json()); ink.is_string())
+        for (size_t k = doc.find("currentColor"); k != std::string::npos; k = doc.find("currentColor", k)) {
+            doc.replace(k, 12, ink.get<std::string>());
+            k += ink.get<std::string>().size();
+        }
+    SvgOp op;
+    op.doc = std::move(doc);
+    op.w = e.w;
+    op.h = e.h;
+    op.opacity = l.value("opacity", 1.f);
+    op.zoom = e.n.z;
+    head.layer = l;
+    head.as = std::move(op);
+    ops.push_back(std::move(head));
+}
+
+// (spans on a line, in its box: evalRuns)
+void Core::evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    head.rect = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    json texts = i < p.text.size() && p.text[i].is_array() ? p.text[i] : json::array();
+    head.as = evalRuns(e.n, i, l, head.rect, std::move(texts));
+    head.layer = l;
+    ops.push_back(std::move(head));
+}
+
+// (a text's label in the drawn list: its first characters, as bytes)
+static std::string textLabel(const std::wstring& t)
+{
+    std::string s(t.size(), ' ');
+    for (size_t k = 0; k < t.size(); ++k) s[k] = (char)t[k];
+    if (s.size() > 18) s = s.substr(0, 18) + "...";
+    return s;
+}
+
+// (a text: in its box - or the one its boxExpr computes - aligned)
+void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
+{
+    const NodeEval& e = p.e;
+    const std::wstring t = i < p.text.size() ? wide(p.text[i].get<std::string>()) : std::wstring();
+    const Rect box = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
+    TextOp op;
+    op.box = box;
+    op.text = t;
+    op.size = l.value("size", 12.f) * e.n.z;
+    op.bold = flag(l, "bold");
+    op.wrap = flag(l, "wrap");
+    op.clip = flag(l, "clip");
+    op.ink = colourOf(l.value("color", json()), 0xffffff);
+    const std::string align = l.value("align", std::string("left"));
+    op.align = align == "center" ? TextOp::Align::Center : align == "right" ? TextOp::Align::Right : TextOp::Align::Left;
+    head.rect = box;
+    head.layer = l;
+    head.as = std::move(op);
+    ops.push_back(std::move(head));
+    drawn_.push_back({ e.n.path, (int)i, box, "text '" + textLabel(t) + "'" });
+}
+
+namespace {
+// evalRuns' runs and glyphs: each run's style as measured, each glyph's ink and its place along the line
+struct RunStyle {
+    float size;
+    bool bold;
+    TextMeasure::Line m;
+    float spacing, gap;
+    bool optical;
+};
+struct RunGlyph {
+    wchar_t ch;
+    size_t run;
+    TextMeasure::Ink ink;
+    float x = 0;
+};
+}
+
+// evalRuns' shared state: the layer, its op as it is made, its runs and glyphs, where the line sits
+struct Core::RunsPass {
+    const Node& n;
+    const json& l;
+    Rect box, in;   // (its box, and inside its padding)
+    bool editing;   // (this layer being edited)
+    RunsOp op;
+    std::vector<RunStyle> runs;
+    std::vector<RunGlyph> glyphs;
+    float cap = 0;   // (the runs' tallest capitals)
+    uint32_t caretInk = 0;
+    float shift = 0, base = 0;   // (how far the glyphs move along the line, and its baseline)
+};
+
+// (being edited: the masked text, split into the runs at its literals - "130" / ".000")
+json Core::editRunTexts(size_t nr) const
+{
+    json texts = json::array();
+    std::string cur;
+    for (size_t k = 0; k < edit_.text.size(); ++k) {
+        if (!edit_.free && edit_.mask[k] != '_' && !cur.empty() && texts.size() + 1 < nr) {
+            texts.push_back(cur);
+            cur.clear();
+        }
+        cur += edit_.text[k] == ' ' && !edit_.free ? '_' : edit_.text[k];
+    }
+    texts.push_back(cur);
+    return texts;
+}
+
+// each glyph placed on its own: by its advance (plus CSS letter-spacing), or - "kern": "optical" - so the gap
+// between its ink and the previous glyph's is the font's own gap between two zeros at that size (every gap
+// looks the same, whatever the pair); the line's ink, not its advances, centred in the padded box
+void Core::measureRuns(RunsPass& p, const json& texts)
+{
+    const json& l = p.l;
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    for (size_t k = 0; k < l["runs"].size(); ++k) {
+        json st = l;
+        st.erase("runs");
+        for (const auto& [rk, rv] : l["runs"][k].items()) st[rk] = rv;   // (a run: the layer's style, its own over it)
+        RunStyle r{ st.value("size", 12.f) * p.n.z, flag(st, "bold"), {}, st.value("letterSpacing", 0.f) * p.n.z, 0, st.value("kern", std::string()) == "optical" };
+        M.style(&st);
+        r.m = M.line(r.size, r.bold);
+        if (r.optical) {
+            const auto z = M.ink(L"0", r.size, r.bold);
+            r.gap = z.advance - (z.right - z.left);
+        }   // (a zero's two side bearings)
+        const std::wstring t = k < texts.size() ? wide(texts[k].get<std::string>()) : std::wstring();
+        for (wchar_t ch : t) p.glyphs.push_back({ ch, k, M.ink(std::wstring_view(&ch, 1), r.size, r.bold) });
+        M.style(nullptr);
+        p.cap = std::max(p.cap, r.m.cap);
+        p.runs.push_back(r);
+        p.op.styles.push_back(std::move(st));
+    }
+    for (size_t g = 1; g < p.glyphs.size(); ++g) {
+        const RunGlyph& a = p.glyphs[g - 1];
+        RunGlyph& q = p.glyphs[g];
+        const RunStyle& r = p.runs[q.run];
+        q.x = r.optical ? a.x + a.ink.right + r.gap - q.ink.left : a.x + a.ink.advance + p.runs[a.run].spacing;
+    }
+}
+
+// (the caret blinks - on, off, the system's time each - from its last key or click; while it does, frames are wanted)
+bool Core::caretShown()
+{
+    animating_ = true;
+    const unsigned b = caretBlinkMs ? caretBlinkMs : blinkDefaultMs;
+    if (!b) return true;
+    return ((long long)(now_ - edit_.since) / b) % 2 == 0;
+}
+
+// (a line's baseline in its box as aligned: centred, the capitals' middle on the box's)
+static float baselineIn(const Rect& in, float cap, const std::string& valign) { return valign == "top" ? in.y + cap : valign == "bottom" ? in.y + in.h : in.y + (in.h + cap) / 2; }
+
+// (an empty field: its caret where its text would start, as aligned)
+void Core::emptyFieldCaret(RunsPass& p)
+{
+    const json& l = p.l;
+    const Rect& in = p.in;
+    const std::string align = l.value("align", std::string("center")), valign = l.value("valign", std::string("center"));
+    const float rawX = align == "left" ? in.x : align == "right" ? in.x + in.w : in.x + in.w / 2;
+    const float cx = p.op.clip ? std::clamp(rawX, in.x + 1, std::max(in.x + 1, in.x + in.w - 1)) : rawX;
+    edit_.scrollX = 0;
+    const float base = baselineIn(in, p.cap, valign);
+    edit_.glyphs.clear();
+    edit_.line = p.box;
+    edit_.caret = edit_.anchor = 0;
+    edit_.placeX = -1;
+    edit_.emptyX = cx;
+    const bool line = l["input"].value("selectionBox", std::string()) == "line" && !p.runs.empty();   // (a text box's: the line's whole height)
+    const float ct = line ? base - p.runs.front().m.baseline : base - p.cap * 1.25f, ch = line ? std::ceil(p.runs.front().m.height) : p.cap * 1.5f;
+    if (caretShown()) p.op.fills.push_back({ { cx - .5f * p.n.z, ct, 1.f * p.n.z, ch }, p.caretInk, 1, 0 });   // (1 wide: the system's caret width)
+}
+
+// (how far the glyphs move to sit in the padded box as aligned: their ink - or, "alignBy": "advance" - a text box's - their
+// origins and advances, its first glyph's side bearing showing, as a text box draws it; an edited clipped field's text
+// too wide for it from its scroll)
+float Core::lineShift(const RunsPass& p)
+{
+    const auto& glyphs = p.glyphs;
+    const Rect& in = p.in;
+    const float x0 = glyphs.front().x + glyphs.front().ink.left, x1 = glyphs.back().x + glyphs.back().ink.right;
+    const std::string align = p.l.value("align", std::string("center"));
+    const bool byAdvance = p.l.value("alignBy", std::string()) == "advance";
+    const float a0 = glyphs.front().x, a1 = glyphs.back().x + glyphs.back().ink.advance;
+    float shift = byAdvance ? (align == "left"  ? in.x :
+                               align == "right" ? in.x + in.w - (a1 - a0) :
+                                                  in.x + (in.w - (a1 - a0)) / 2) -
+                                  a0 :
+                              (align == "left"  ? in.x :
+                               align == "right" ? in.x + in.w - (x1 - x0) :
+                                                  in.x + (in.w - (x1 - x0)) / 2) -
+                                  x0;
+    if (p.editing && p.op.clip) {
+        const float extent = a1 - a0;
+        if (extent > std::max(0.f, in.w - 2)) {
+            shift = in.x + 1 - a0;
+            edit_.scrollX = std::clamp(edit_.scrollX, 0.f, std::max(0.f, extent - in.w + 2));
+            shift -= edit_.scrollX;
+        } else edit_.scrollX = 0;
+    }
+    return shift;
+}
+
+// (a clipped field scrolled so its caret shows inside it, each place's glyph with it)
+void Core::scrollToCaret(RunsPass& p)
+{
+    const auto& glyphs = p.glyphs;
+    const Rect& in = p.in;
+    const int k = std::clamp(edit_.free ? utf8input::byteToGlyph(edit_.text, edit_.caret) : edit_.caret, 0, (int)glyphs.size());
+    const float caretX = k == (int)glyphs.size() ? glyphs.back().x + p.shift + glyphs.back().ink.advance : glyphs[(size_t)k].x + p.shift;
+    const float left = in.x + 1, right = std::max(left, in.x + in.w - 1);
+    const float delta = caretX < left ? caretX - left : caretX > right ? caretX - right : 0;
+    const float next = std::max(0.f, edit_.scrollX + delta), moved = next - edit_.scrollX;
+    edit_.scrollX = next;
+    p.shift -= moved;
+    for (auto& g : edit_.glyphs) {
+        g.first -= moved;
+        g.second -= moved;
+    }
+}
+
+// (where the caret stands before place k: at the glyphs' advances for a line box, else between their ink - a little out at the ends)
+float Core::caretXAt(const RunsPass& p, int k, bool line) const
+{
+    const auto& G = edit_.glyphs;
+    const auto& glyphs = p.glyphs;
+    if (edit_.free) k = utf8input::byteToGlyph(edit_.text, k);
+    if (line) return k >= (int)glyphs.size() ? glyphs.back().x + p.shift + glyphs.back().ink.advance : glyphs[(size_t)std::max(0, k)].x + p.shift;
+    return k <= 0 ? G.front().first - 1 * p.n.z : k >= (int)G.size() ? G.back().second + 1 * p.n.z : (G[k - 1].second + G[k].first) / 2;
+}
+
+// (the active place - where the next digit lands: the digit before the caret when there is one - the one delete takes -
+// else the place typing fills; free text: none, the caret alone)
+int Core::activePlace() const
+{
+    if (edit_.free) return -1;
+    if (edit_.caret > 0 && edit_.mask[edit_.caret - 1] == '_' && edit_.text[edit_.caret - 1] != ' ') return edit_.caret - 1;
+    for (int p = edit_.caret; p < (int)edit_.mask.size(); ++p)
+        if (edit_.mask[p] == '_') return p;
+    return -1;
+}
+
+// ("selectionBox": "line" - a text box's: the caret and the selection at the glyphs' advances, the text line's whole
+// height; else between their ink, the capitals' height and a little) the selection, or the active place tinted and the caret
+void Core::editFills(RunsPass& p)
+{
+    const json in2 = p.l["input"];
+    const bool line = in2.value("selectionBox", std::string()) == "line";
+    const float top = line ? p.base - p.runs.front().m.baseline : p.base - p.cap * 1.25f,
+                bottom = line ? top + std::ceil(p.runs.front().m.height) : p.base + p.cap * .25f;   // (the line box, as layout rounds it)
+    const int a = std::min(edit_.caret, edit_.anchor), b2 = std::max(edit_.caret, edit_.anchor);
+    if (a != b2) {
+        p.op.fills.push_back({ { caretXAt(p, a, line), top, caretXAt(p, b2, line) - caretXAt(p, a, line), bottom - top },
+                               colourOf(in2.value("selection", json("#3d7bd9")), 0x3d7bd9),
+                               in2.value("selectionAlpha", .35f),
+                               0 });   // (a text box's: the accent, solid - its text then selectionText)
+        return;
+    }
+    const int act = activePlace();
+    const auto& G = edit_.glyphs;
+    if (act >= 0 && act < (int)G.size())
+        p.op.fills.push_back(
+            { { G[act].first - .6f * p.n.z, top, G[act].second - G[act].first + 1.2f * p.n.z, bottom - top }, colourOf(in2.value("selection", json("#3d7bd9")), 0x3d7bd9), .3f, 1 * p.n.z });
+    if (caretShown()) p.op.fills.push_back({ { caretXAt(p, edit_.caret, line) - .5f * p.n.z, top, 1.f * p.n.z, bottom - top }, p.caretInk, 1, 0 });   // (1 wide, as the web draws it)
+}
+
+// (each place's glyph across - for the caret, the selection, the pointer - and the line; a click's place, now its glyphs
+// are known; a clipped field's scroll; the selection and caret)
+void Core::editGlyphs(RunsPass& p)
+{
+    edit_.glyphs.clear();
+    for (const auto& g : p.glyphs) edit_.glyphs.push_back({ g.x + p.shift + g.ink.left, g.x + p.shift + g.ink.right });
+    edit_.line = p.box;
+    if (edit_.placeX >= 0) {
+        edit_.caret = edit_.anchor = placeAt(edit_.placeX);
+        edit_.placeX = -1;
+    }
+    if (p.op.clip) scrollToCaret(p);
+    editFills(p);
+}
+
+// (each glyph's op: in its run's colour - an empty place, the mask's _, faint; a selected glyph in its own colour)
+void Core::glyphOps(RunsPass& p)
+{
+    const json& l = p.l;
+    const bool editing = p.editing;
+    for (size_t gi = 0; gi < p.glyphs.size(); ++gi) {
+        const auto& g = p.glyphs[gi];
+        const RunStyle& r = p.runs[g.run];
+        const json& st = p.op.styles[g.run];
+        const bool empty = editing && !edit_.free && gi < edit_.text.size() && edit_.text[gi] == ' ';
+        const int sa = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::min(edit_.caret, edit_.anchor)) : std::min(edit_.caret, edit_.anchor)) : 0,
+                  sb = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::max(edit_.caret, edit_.anchor)) : std::max(edit_.caret, edit_.anchor)) : 0;
+        const bool picked = editing && l["input"].contains("selectionText") && (int)gi >= sa && (int)gi < sb;
+        const uint32_t ink = picked ? colourOf(l["input"]["selectionText"], 0xffffff) :
+                             empty  ? colourOf(l["input"].value("placeholder", json("#9fb0ba")), 0x9fb0ba) :
+                                      colourOf(st.value("color", json()), 0xffffff);
+        p.op.glyphs.push_back({ g.ch, { g.x + p.shift, p.base - r.m.baseline, g.ink.advance + 2, r.m.height }, r.size, r.bold, ink, g.run, p.base });
+    }
+}
+
+// spans on one baseline - CSS inline spans - the line centred in its padded box; each glyph placed, the caret and the
+// selection of an edit under them
+RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json texts)
+{
+    RunsPass p{ n, l, box, padded(box, l.value("padding", json()), n.z), edit_.active && edit_.path == n.path && edit_.layer == i };
+    if (p.editing) texts = editRunTexts(l["runs"].size());
+    p.op.zoom = n.z;
+    p.op.clip = flag(l, "clip");
+    p.op.clipBox = box;
+    measureRuns(p, texts);
+    p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
+    if (p.editing && p.glyphs.empty()) emptyFieldCaret(p);
+    if (!p.glyphs.empty()) {
+        p.shift = lineShift(p);
+        p.base = baselineIn(p.in, p.cap, l.value("valign", std::string("center")));
+        if (p.editing) editGlyphs(p);
+        glyphOps(p);
+    }
+    return std::move(p.op);
+}
+
+// --- the draw list as the spec's JSON ------------------------------------------------------------------------------
+namespace {
+json rectIn(const Rect& r, const DrawNode& n) { return json::array({ (r.x - n.rect.x) / n.zoom, (r.y - n.rect.y) / n.zoom, r.w / n.zoom, r.h / n.zoom }); }
+void opsOf(const DrawOps& ops, const DrawNode& n, json& out);
+json nodeJson(const DrawNode& n, const Rect* parent, float parentZoom, const std::string& component)
+{
+    json ops = json::array();
+    const auto segs = [&](const DrawSegments& ss) {
+        for (const auto& s : ss)
+            if (s.ops) opsOf(*s.ops, n, ops);
+    };
+    if (n.body) segs(*n.body);
+    segs(n.text);
+    for (const auto& k : n.kids) ops.push_back(nodeJson(k, &n.rect, n.zoom, {}));
+    if (!parent) return ops;
+    return { { "op", "group" },
+             { "rect", json::array({ (n.rect.x - parent->x) / parentZoom, (n.rect.y - parent->y) / parentZoom, n.rect.w / parentZoom, n.rect.h / parentZoom }) },
+             { "scale", n.zoom / parentZoom },
+             { "component", component },
+             { "path", n.path },
+             { "clip", n.clip },
+             { "opacity", n.opacity },
+             { "blend", ooidget_ui::blend::nameOf((ooidget_ui::blend::Mode)n.blend) },
+             { "isolated", n.isolated },
+             { "ops", std::move(ops) } };
+}
+// (what a text op and a runs op share: the layer's font, clip, colour, alignment, weight and opacity)
+json textCommon(json o, const json& l)
+{
+    for (const auto& [k, key] : { std::pair{ "font", "font" }, std::pair{ "fontFile", "fontFile" } }) o[k] = l.value(key, json());
+    if (l.value("clip", json()) == true) o["clip"] = true;
+    o["color"] = l.value("color", json());
+    o["align"] = l.value("align", json("left"));
+    o["weight"] = l.value("weight", flag(l, "bold") ? 700 : 400);
+    o["opacity"] = l.value("opacity", 1);
+    return o;
+}
+// (a text op's text as UTF-8)
+std::string utf8Of(const std::wstring& text)
+{
+    std::string u8;
+    for (wchar_t c : text) {
+        if (c < 0x80) u8 += (char)c;
+        else if (c < 0x800) {
+            u8 += (char)(0xC0 | c >> 6);
+            u8 += (char)(0x80 | (c & 63));
+        } else {
+            u8 += (char)(0xE0 | c >> 12);
+            u8 += (char)(0x80 | ((c >> 6) & 63));
+            u8 += (char)(0x80 | (c & 63));
+        }
+    }
+    return u8;
+}
+json shapeJson(const ShapeOp& s, const json& l, const DrawNode& n)
+{
+    json o = { { "op", "shape" },        { "rect", rectIn(s.box, n) }, { "shape", l.value("shape", std::string("rect")) }, { "radius", l.value("radius", json(0)) },
+               { "effects", s.effects }, { "opacity", s.opacity } };
+    if (l.contains("d")) o["d"] = l["d"];
+    if (s.turn != 0) o["rotate"] = s.turn;
+    return o;
+}
+// (a runs op's runs: each its style and its text - its glyphs', each outside ASCII a '?')
+json runsJson(const RunsOp& r)
+{
+    json runs = json::array();
+    std::vector<std::string> texts(r.styles.size());
+    for (const auto& g : r.glyphs)
+        if (g.ch < 0x80) texts[g.run] += (char)g.ch;
+        else texts[g.run] += '?';
+    for (size_t k = 0; k < r.styles.size(); ++k) {
+        json st = r.styles[k];
+        st["text"] = texts[k];
+        runs.push_back(std::move(st));
+    }
+    return runs;
+}
+json svgTexts(const SvgOp& v)
+{
+    json ts = json::array();
+    for (const auto& t : v.texts)
+        ts.push_back({ { "x", t.x },
+                       { "y", t.y },
+                       { "size", t.size },
+                       { "fill", t.fill },
+                       { "alpha", t.alpha },
+                       { "anchor", t.anchor },
+                       { "family", t.family },
+                       { "content", t.content },
+                       { "weight", t.weight },
+                       { "spacing", t.spacing },
+                       { "joined", t.joined } });
+    return ts;
+}
+// (one op as the spec's JSON, by its kind)
+void opJson(const DrawOp& op, const DrawNode& n, json& out)
+{
+    const json& l = op.layer;
+    if (const auto* s = std::get_if<ShapeOp>(&op.as)) out.push_back(shapeJson(*s, l, n));
+    else if (const auto* t = std::get_if<TextOp>(&op.as)) out.push_back(textCommon({ { "op", "text" }, { "rect", rectIn(t->box, n) }, { "text", utf8Of(t->text) }, { "size", t->size / n.zoom } }, l));
+    else if (const auto* r = std::get_if<RunsOp>(&op.as)) out.push_back(textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(*r) }, { "size", l.value("size", 12) } }, l));
+    else if (const auto* i = std::get_if<ImageOp>(&op.as))
+        out.push_back({ { "op", "image" }, { "rect", rectIn(op.rect, n) }, { "name", i->name }, { "frame", i->frame }, { "frames", i->frames }, { "opacity", i->opacity } });
+    else if (const auto* v = std::get_if<SvgOp>(&op.as)) {
+        out.push_back({ { "op", "svg" }, { "rect", rectIn(op.rect, n) }, { "svg", v->doc }, { "opacity", v->opacity } });
+        if (!v->texts.empty()) out.back()["texts"] = svgTexts(*v);
+    } else if (const auto* h = std::get_if<HostOp>(&op.as))
+        out.push_back({ { "op", "host" }, { "rect", rectIn(op.rect, n) }, { "kind", h->kind }, { "name", h->name }, { "layer", l }, { "state", h->state ? *h->state : json() } });
+    else if (const auto* g = std::get_if<GroupOp>(&op.as)) out.push_back(nodeJson(*g->node, &n.rect, n.zoom, g->component));
+}
+void opsOf(const DrawOps& ops, const DrawNode& n, json& out)
+{
+    for (const auto& op : ops) {
+        struct Blended {
+            json& out;
+            size_t from;
+            uint8_t mode;
+            ~Blended()
+            {
+                if (mode)
+                    for (size_t k = from; k < out.size(); ++k) out[k]["blend"] = ooidget_ui::blend::nameOf((ooidget_ui::blend::Mode)mode);
+            }
+        } blended{ out, out.size(), op.blend };   // (its layer's blend mode, when not normal)
+        opJson(op, n, out);
+    }
+}
+}
+
+json toJson(const DrawNode& node) { return nodeJson(node, nullptr, 1, {}); }
+
+json toJson(const Frame& f)
+{
+    json ops = json::array();
+    if (!f.roots.empty()) ops = toJson(f.roots.front());
+    for (size_t k = 1; k < f.roots.size(); ++k) ops.push_back(nodeJson(f.roots[k], &f.roots.front().rect, f.roots.front().zoom, {}));
+    return { { "ops", std::move(ops) }, { "skipped", json::array() }, { "animating", f.animating } };
+}
+
+}

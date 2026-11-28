@@ -1,0 +1,39 @@
+# Ooidget's C++ format (Objective-C++ too): the conventions the code already follows - four-space indents, a function's
+# braces on their own lines and every other brace on its statement's line, spaced braced lists ({ a, b }), short blocks,
+# functions, records and lambdas kept on one line, and long lines: 200 columns. Formatting changes layout, not style.
+# Comments, string literals and the order of includes and using-declarations are left as written (the comments are
+# prose; some includes must come first). Check: ctest -R format_check; apply: clang-format -i --style=file <files>.
+BasedOnStyle: LLVM
+Standard: c++20
+IndentWidth: 4
+ColumnLimit: 200
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+AllowShortFunctionsOnASingleLine: All
+AllowShortLambdasOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Always
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortEnumsOnASingleLine: true
+AllowShortRecordOnASingleLine: Always
+AllowShortNamespacesOnASingleLine: true
+AccessModifierOffset: -4
+NamespaceIndentation: None
+FixNamespaceComments: false
+Cpp11BracedListStyle: false
+BreakBeforeTernaryOperators: false
+BreakStringLiterals: false
+PointerAlignment: Left
+DerivePointerAlignment: false
+SortIncludes: Never
+SortUsingDeclarations: Never
+ReflowComments: false
+SpacesBeforeTrailingComments: 3
+AlignTrailingComments: false
+LineEnding: DeriveLF
+InsertNewlineAtEOF: true
