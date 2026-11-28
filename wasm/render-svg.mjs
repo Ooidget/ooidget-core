@@ -204,7 +204,7 @@ function touchKeyboard (element, svg, w, then) {
   const type = ch => w.character((ch === ',' && !w.editingFree() ? '.' : ch).charCodeAt(0))
   const keyOf = (key, vk) => w.key(vk, { key, code: key })
   keys.addEventListener('focus', () => { if (!touch) return; const fit = () => svg.scrollIntoView({ block: 'center', behavior: 'smooth' }); window.visualViewport?.addEventListener('resize', fit, { once: true }); setTimeout(fit, 300) })
-  keys.addEventListener('keydown', e => { const vk = vkOf(e.key); if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', 'Escape'].includes(e.key) && w.editing()) { keyOf(e.key, vk); e.preventDefault(); then() } })
+  keys.addEventListener('keydown', e => { const vk = vkOf(e.key); if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter', 'Escape'].includes(e.key) && w.editing()) { keyOf(e.key, vk); e.preventDefault(); then() } })
   keys.addEventListener('beforeinput', e => {
     if (!w.editing()) return
     if (e.inputType === 'deleteContentBackward') keyOf('Backspace', 0x08)

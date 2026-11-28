@@ -1,0 +1,446 @@
+// Multi-line text editing (layers.md's "Multi-line input"): an input with "multiline" wraps its text at its box's width,
+// Return types a newline, the caret and the selection have each line's geometry, Up and Down keep a goal x, Home and End
+// act on the visual line, the view scrolls to keep the caret in sight and gives its content height and scroll; a click
+// places the caret at once; shortcuts the editor does not use reach the component. A single-line input is as before.
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+#include "Core.h"
+#include <functional>
+#include <string>
+
+using json = nlohmann::json;
+using ooidget::Core;
+
+namespace {
+const Core::Resolve none = [](const std::string&) -> const json* { return nullptr; };
+
+// every glyph 10 across (its ink 1 to 9), a line's ascent and height its size: at the default 12, a line pitch of 16.2
+struct Fixed final : ooidget::TextMeasure {
+    void style(const json*) override {}
+    void family(const std::string&) override {}
+    Line line(float s, bool) override { return { s, s, s * .7f, 0 }; }
+    Ink ink(std::wstring_view, float, bool) override { return { 1, 9, 10 }; }
+};
+constexpr float kPitch = 12 * 1.35f;
+constexpr int kReturn = 0x0D, kEnd = 0x23, kHome = 0x24, kLeft = 0x25, kUp = 0x26, kRight = 0x27, kDown = 0x28, kPageDown = 0x22;
+
+// (the core, its multi-line layouts counted)
+struct Probe : Core {
+    size_t wraps() const { return wrapped_.size(); }
+    bool drewText() const
+    {   // (a text drawn: the pointer's, the inspector's list has it)
+        for (const auto& d : drawn_)
+            if (d.kind.rfind("text", 0) == 0) return true;
+        return false;
+    }
+};
+
+// a text area 100 wide - ten glyphs a line - h tall, its text "t" committed as typed; more: input members over these
+json area(const std::string& text, float h = 60, const json& more = json::object())
+{
+    json input = { { "text", true }, { "multiline", true }, { "live", true }, { "value", "s.t" }, { "commit", "({ t: v })" } };
+    for (const auto& [k, v] : more.items()) input[k] = v;
+    return { { "size", { 100, h } },
+             { "focusable", true },
+             { "state", { { "t", text } } },
+             { "layers", json::array({ { { "runs", json::array({ { { "text", "s.t" } } }) }, { "box", { 0, 0, 100, h } }, { "align", "left" }, { "input", input } } }) } };
+}
+
+struct Area {
+    Fixed m;
+    Probe c;
+    json def;
+    float h;
+    double now = 0;
+    explicit Area(json d) : def(std::move(d)), h(def["size"][1].get<float>())
+    {
+        c.measure = &m;
+        c.fillArea = true;
+        c.retain = false;
+        c.clipboardGet = [this] { return clip; };
+        c.clipboardSet = [this](const std::string& s) { clip = s; };
+        frame();
+    }
+    std::string clip;
+    ooidget::Frame frame() { return c.frame(def, { 0, 0, 100, h }, none, 1, 1, now += 16); }
+    void click(float x, float y)
+    {
+        c.pointerDown(x, y, now += 1);
+        c.pointerUp(x, y, now += 1);
+    }
+    void key(int vk, bool shift = false, bool ctrl = false)
+    {
+        c.key(vk, shift, ctrl, false, now += 1);
+        frame();
+    }
+    void type(const std::string& t)
+    {
+        for (char ch : t) c.character((wchar_t)ch, now += 1);
+        frame();
+    }
+    std::string text() const { return c.state.value("t", std::string()); }
+    ooidget::RunsOp runs()
+    {
+        ooidget::RunsOp result;
+        const ooidget::Frame f = frame();
+        const auto scan = [&](const ooidget::DrawSegments& ss) {
+            for (const auto& segment : ss)
+                if (segment.ops)
+                    for (const auto& op : *segment.ops)
+                        if (const auto* r = std::get_if<ooidget::RunsOp>(&op.as)) result = *r;
+        };
+        for (const auto& node : f.roots) {
+            if (node.body) scan(*node.body);
+            scan(node.text);
+        }
+        return result;
+    }
+};
+float lineMiddle(int line) { return kPitch * ((float)line + .5f); }
+}
+
+TEST_CASE("multiline: Return types a newline, Ctrl+Return commits; a pasted newline is kept, a single line's dropped", "[core][multiline]")
+{
+    Area a(area("a"));
+    a.click(95, lineMiddle(0));
+    REQUIRE(a.c.editing());
+    a.key(kReturn);
+    CHECK(a.c.editing());
+    a.type("b");
+    CHECK(a.text() == "a\nb");
+    a.clip = "L1\r\nL2\rL3";
+    a.c.editCommand("paste", a.now += 1);
+    a.frame();
+    CHECK(a.text() == "a\nbL1\nL2\nL3");
+    a.key(kReturn, false, true);
+    CHECK_FALSE(a.c.editing());
+
+    json one = area("a");
+    one["layers"][0]["input"].erase("multiline");
+    Area s(one);
+    s.click(95, 8);
+    s.clip = "L1\nL2";
+    s.c.editCommand("paste", s.now += 1);
+    s.key(kReturn);
+    CHECK_FALSE(s.c.editing());   // (a single line's Return ends its edit, as before)
+    CHECK(s.text() == "aL1L2");
+}
+
+TEST_CASE("multiline: the text wraps at the box's width - edited or not - each line on its own baseline", "[core][multiline]")
+{
+    Area a(area("aaaa bbbb cccc\ndd"));
+    const auto lines = [](const ooidget::RunsOp& r) {
+        std::vector<float> baselines;
+        for (const auto& g : r.glyphs)
+            if (baselines.empty() || g.baseline != baselines.back()) baselines.push_back(g.baseline);
+        return baselines;
+    };
+    for (int edited = 0; edited < 2; ++edited) {
+        if (edited) a.click(5, lineMiddle(0));
+        const ooidget::RunsOp r = a.runs();
+        const auto b = lines(r);
+        REQUIRE(b.size() == 3);   // ("aaaa bbbb " / "cccc" / "dd")
+        CHECK(b[1] - b[0] == Catch::Approx(kPitch));
+        CHECK(b[2] - b[1] == Catch::Approx(kPitch));
+        float firstOfLine1 = 1e9f;
+        for (const auto& g : r.glyphs)
+            if (g.baseline == b[1]) firstOfLine1 = std::min(firstOfLine1, g.at.x);
+        CHECK(firstOfLine1 == Catch::Approx(0));   // (the second line from the box's left)
+    }
+}
+
+TEST_CASE("multiline: Up and Down keep the goal x; Up on the first line goes to the start, Down on the last to the end", "[core][multiline]")
+{
+    Area a(area("abcdef\nab\nabcdef"));
+    a.click(95, lineMiddle(0));   // (past the first line's end)
+    a.key(kDown);   // (the short line: its end)
+    a.key(kDown);   // (the goal kept: the sixth place again)
+    a.type("X");
+    CHECK(a.text() == "abcdef\nab\nabcdefX");
+    a.key(kUp);
+    a.type("Y");
+    CHECK(a.text() == "abcdef\nabY\nabcdefX");   // (from the seventh place up: the short line's end)
+    a.key(kUp);
+    a.key(kUp);
+    a.type("<");
+    CHECK(a.text() == "<abcdef\nabY\nabcdefX");
+    a.key(kDown, true);   // (Shift: the selection grows by a line)
+    a.key(kDown, true);
+    a.key(kDown, true);
+    a.type("!");
+    CHECK(a.text() == "<!");
+}
+
+TEST_CASE("multiline: Home and End act on the visual line, Ctrl+Home and Ctrl+End on the whole text", "[core][multiline]")
+{
+    Area a(area("aaaa bbbb cccc dddd"));   // ("aaaa bbbb " / "cccc dddd")
+    a.click(45, lineMiddle(1));
+    a.key(kHome);
+    a.type("X");
+    CHECK(a.text() == "aaaa bbbb Xcccc dddd");
+    a.key(kUp);
+    a.key(kEnd);   // (the first line's end: before the space it breaks at)
+    a.type("Y");
+    CHECK(a.text() == "aaaa bbbbY Xcccc dddd");
+    a.key(kEnd, false, true);
+    a.type("Z");
+    a.key(kHome, false, true);
+    a.type("<");
+    CHECK(a.text() == "<aaaa bbbbY Xcccc ddddZ");
+}
+
+TEST_CASE("multiline: a word longer than the line breaks inside it; End stays on its line", "[core][multiline]")
+{
+    Area a(area("abcdefghijklmno"));   // ("abcdefghij" / "klmno")
+    a.click(2, lineMiddle(0));
+    a.key(kEnd);
+    const ooidget::RunsOp r = a.runs();
+    bool caret = false;
+    for (const auto& f : r.fills)
+        if (f.r.w <= 1.1f) {
+            caret = true;
+            CHECK(f.r.y < kPitch / 2);   // (at the first line's end, not the second's start)
+            CHECK(f.r.x == Catch::Approx(99.5f));
+        }
+    CHECK(caret);
+    a.type("X");
+    CHECK(a.text() == "abcdefghijXklmno");
+}
+
+TEST_CASE("multiline: PageDown moves by the box's height in lines, keeping the goal x", "[core][multiline]")
+{
+    Area a(area("a0\na1\na2\na3\na4\na5\na6\na7", 50));   // (three lines show)
+    a.click(12, lineMiddle(0));   // (between a and 0)
+    a.key(kPageDown);
+    a.type("X");
+    CHECK(a.text() == "a0\na1\na2\naX3\na4\na5\na6\na7");
+}
+
+TEST_CASE("multiline: the view scrolls to keep the caret in sight; its content height and scroll are written to the keys named", "[core][multiline]")
+{
+    Area a(area("l0\nl1\nl2\nl3\nl4\nl5", 32, { { "scroll", "top" }, { "contentHeight", "textH" } }));
+    a.frame();
+    CHECK(a.c.state["textH"].get<float>() == Catch::Approx(6 * kPitch));
+    CHECK(a.c.state.value("top", 0.f) == Catch::Approx(0));
+    a.click(5, 5);
+    a.key(kEnd, false, true);
+    a.frame();
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(6 * kPitch - 32));
+    ooidget::RunsOp r = a.runs();
+    CHECK(r.clip);
+    CHECK(r.glyphs.size() <= 3 * 2);   // (the lines in sight drawn, at most three)
+    for (const auto& g : r.glyphs) CHECK(g.baseline > 0);
+    a.key(kHome, false, true);
+    a.frame();
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(0));
+    a.c.state["top"] = kPitch * 2;   // (the component's own scroll - its wheel, its scrollbar - moves the view)
+    r = a.runs();
+    float first = 1e9f;
+    for (const auto& g : r.glyphs) first = std::min(first, g.baseline);
+    CHECK(first < kPitch);   // (the third line now at the top)
+}
+
+TEST_CASE("multiline: the wheel scrolls an edited text area that names no scroll of its own, within its text", "[core][multiline]")
+{
+    Area a(area("l0\nl1\nl2\nl3\nl4\nl5", 32));
+    a.click(5, 5);
+    a.frame();
+    a.c.wheel(50, 16, -1, a.now += 1);   // (a notch down: three lines)
+    ooidget::RunsOp r = a.runs();
+    REQUIRE_FALSE(r.glyphs.empty());
+    CHECK(r.glyphs.front().ch == L'l');
+    CHECK(r.glyphs[1].ch == L'3');
+    CHECK(r.glyphs.front().baseline < kPitch);
+    a.c.wheel(50, 16, -10, a.now += 1);
+    r = a.runs();
+    CHECK(r.glyphs.back().ch == L'5');   // (no further than its last line)
+    CHECK(r.glyphs.back().baseline < 32);
+}
+
+TEST_CASE("multiline: a click places the caret at once - a key straight after it lands there, nothing selected", "[core][multiline]")
+{
+    Area a(area("abcd\nefgh"));
+    a.click(22, lineMiddle(1));   // (between f and g; no frame between the click and the key)
+    a.c.character(L'X', a.now += 1);
+    CHECK(a.text() == "abcd\nefXgh");
+    a.c.pointerDown(12, lineMiddle(0), a.now += 1);   // (a drag across the lines selects)
+    a.c.pointerMove(22, lineMiddle(1), a.now += 1);
+    a.c.pointerUp(22, lineMiddle(1), a.now += 1);
+    a.c.character(L'-', a.now += 1);
+    CHECK(a.text() == "a-Xgh");
+}
+
+TEST_CASE("editing: a single line typed into straight after the click that began it keeps its text", "[core][multiline]")
+{
+    json one = area("abcd");
+    one["layers"][0]["input"].erase("multiline");
+    Area s(one);
+    s.click(95, 8);
+    s.c.character(L'X', s.now += 1);   // (before any frame has placed the caret)
+    CHECK(s.text() == "abcdX");
+}
+
+TEST_CASE("editing: Ctrl or Cmd with a key the editor does not use reaches the component, the edit going on", "[core][multiline]")
+{
+    json d = area("abc");
+    d["interaction"] = "({ key(s, k) { if (k.key === 's' && (k.ctrl || k.meta)) return { saved: (s.saved || 0) + 1 } } })";
+    Area a(d);
+    a.click(95, 8);
+    ooidget::KeyEvent save{ 'S', "s", "KeyS", false, false, false, true };
+    CHECK(a.c.key(save, a.now += 1));
+    CHECK(a.c.state.value("saved", 0) == 1);
+    CHECK(a.c.editing());
+    save.meta = false;
+    save.ctrl = true;
+    a.c.key(save, a.now += 1);
+    CHECK(a.c.state.value("saved", 0) == 2);
+    ooidget::KeyEvent copy{ 'C', "c", "KeyC", false, true, false, false };
+    a.c.key(copy, a.now += 1);   // (one the editor does use: not the component's)
+    CHECK(a.c.state.value("saved", 0) == 2);
+}
+
+TEST_CASE("multiline: a text layer's input is edited as runs, wrapped, its caret drawn", "[core][multiline]")
+{
+    json d = area("aaaa bbbb cccc");
+    json& l = d["layers"][0];
+    l.erase("runs");
+    l["text"] = "s.t";   // (a text area's: its input's value the text it shows, as runtimeWidget gives it)
+    Area a(d);
+    CHECK(a.runs().glyphs.size() == 14);
+    a.click(5, lineMiddle(1));
+    const ooidget::RunsOp r = a.runs();
+    bool caret = false;
+    for (const auto& f : r.fills) caret = caret || (f.r.w <= 1.1f && f.r.y >= kPitch * .9f);
+    CHECK(caret);
+    CHECK(a.c.drewText());   // (in the list of what was drawn, as a text layer is)
+}
+
+TEST_CASE("multiline: a click before the text is laid out is kept - a key before that frame acts at the text's end, the next where it was clicked", "[core][multiline]")
+{
+    json d = area("abcd\nefgh");
+    d["layers"][0]["when"] = "ui.focus";   // (drawn only while edited, as markdown_area's edit: nothing laid out when clicked)
+    Area a(d);
+    REQUIRE(a.c.wraps() == 0);
+    a.click(22, lineMiddle(1));   // (between f and g)
+    REQUIRE(a.c.editing());
+    a.c.character(L'X', a.now += 1);
+    CHECK(a.text() == "abcd\nefghX");
+    a.frame();
+    a.type("Y");
+    CHECK(a.text() == "abcd\nefYghX");
+
+    Area b(d);
+    b.click(22, lineMiddle(1));
+    b.c.pointerDown(12, lineMiddle(0), b.now += 1);   // (a second press before any frame: the caret to it, not the text's start)
+    b.c.pointerUp(12, lineMiddle(0), b.now += 1);
+    b.frame();
+    b.type("Z");
+    CHECK(b.text() == "aZbcd\nefgh");
+}
+
+TEST_CASE("multiline: caret stops in non-ASCII text - a surrogate pair one character, Up and Down by its width", "[core][multiline]")
+{
+    const std::string e = "\xC3\xA9", pair = "\xF0\x9F\x98\x80";   // (U+00E9; U+1F600, two UTF-16 units)
+    Area a(area(e + pair + "x\n" + pair + pair + "\nab"));
+    a.click(95, lineMiddle(0));
+    a.key(kLeft);
+    a.key(kLeft);   // (before the pair, not inside it)
+    a.type("-");
+    CHECK(a.text() == e + "-" + pair + "x\n" + pair + pair + "\nab");
+    a.click(95, lineMiddle(2));
+    a.key(kUp);   // (from "ab"'s end, 20 across: between the two pairs)
+    a.type("|");
+    CHECK(a.text() == e + "-" + pair + "x\n" + pair + "|" + pair + "\nab");
+}
+
+TEST_CASE("multiline: a line breaks after a tab", "[core][multiline]")
+{
+    Area a(area("aaaa\tbbbbbbb"));   // ("aaaa\t" / "bbbbbbb")
+    a.click(2, lineMiddle(1));
+    a.type("X");
+    CHECK(a.text() == "aaaa\tXbbbbbbb");
+}
+
+TEST_CASE("multiline: the scroll is kept within the text when it shrinks, edited or not", "[core][multiline]")
+{
+    Area a(area("l0\nl1\nl2\nl3\nl4\nl5", 32, { { "scroll", "top" }, { "contentHeight", "textH" } }));
+    a.click(5, 5);
+    a.key(kEnd, false, true);
+    a.frame();
+    REQUIRE(a.c.state["top"].get<float>() == Catch::Approx(6 * kPitch - 32));
+    a.key('A', false, true);
+    a.type("z");
+    a.frame();
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(0));
+    CHECK(a.c.state["textH"].get<float>() == Catch::Approx(kPitch));
+    a.key(kReturn, false, true);
+    REQUIRE_FALSE(a.c.editing());
+    a.c.state["t"] = "l0\nl1\nl2\nl3";
+    a.c.state["top"] = 500;   // (past the end: the component's scroll, the text since shortened)
+    a.frame();
+    a.frame();
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(4 * kPitch - 32));
+}
+
+TEST_CASE("multiline: at a line broken inside a word, End's caret is that line's and a step back from the next is the next's", "[core][multiline]")
+{
+    Area a(area("abcdefghijklmno"));   // ("abcdefghij" / "klmno")
+    a.click(2, lineMiddle(0));
+    a.key(kEnd);
+    a.key(kHome, true);   // (End's caret on the first line: Shift+Home selects that line)
+    a.type("Z");
+    CHECK(a.text() == "Zklmno");
+    Area b(area("abcdefghijklmno"));
+    b.click(2, lineMiddle(0));
+    b.key(kEnd);
+    b.key(kRight);
+    b.key(kLeft);   // (the same byte as End's, reached from the second line: drawn at its start)
+    bool caret = false;
+    for (const auto& f : b.runs().fills)
+        if (f.r.w <= 1.1f) {
+            caret = true;
+            CHECK(f.r.y >= kPitch * .9f);
+            CHECK(f.r.x == Catch::Approx(-.5f));
+        }
+    CHECK(caret);
+}
+
+TEST_CASE("multiline: its lines are left-aligned when it gives no align, in the draw list too", "[core][multiline]")
+{
+    json d = area("ab\ncdef");
+    d["layers"][0].erase("align");
+    Area a(d);
+    const ooidget::RunsOp r = a.runs();
+    REQUIRE_FALSE(r.glyphs.empty());
+    CHECK(r.glyphs.front().at.x == Catch::Approx(0));
+    int ops = 0;
+    const std::function<void(const json&)> inspect = [&](const json& j) {
+        if (j.is_object() && j.value("op", json()) == "runs") {
+            CHECK(j.value("align", std::string()) == "left");
+            CHECK(j["runs"][0].value("text", std::string()) == "ab\ncdef");
+            ++ops;
+        }
+        if (j.is_structured())
+            for (const auto& v : j) inspect(v);
+    };
+    inspect(ooidget::toJson(a.frame()));
+    CHECK(ops == 1);
+}
+
+TEST_CASE("multiline: the layouts kept follow the tree - an area gone, its lines dropped", "[core][multiline]")
+{
+    const json cell = area("x", 20);
+    const json root = json::parse(R"J({"size":[100,100],"layout":{"dir":"column"},"children":[{"use":"cell","each":"rows","basis":20}],"layers":[]})J");
+    const Core::Resolve resolve = [&](const std::string& n) -> const json* { return n == "cell" ? &cell : nullptr; };
+    Fixed m;
+    Probe c;
+    c.measure = &m;
+    c.fillArea = true;
+    for (int i = 0; i < 20; ++i) {
+        const int rows = i % 2 ? 1 : 5;
+        c.state["rows"] = std::vector<int>((size_t)rows, 0);
+        c.frame(root, { 0, 0, 100, 100 }, resolve, 1, 1, i);
+        CHECK(c.wraps() <= (size_t)rows);   // (one for each area in the tree - those drawn again from what was kept need none)
+        CHECK(c.wraps() >= 1);
+    }
+}

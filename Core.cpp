@@ -3574,7 +3574,7 @@ bool Core::pointerMove(float x, float y, double nowMs)
     pointerX_ = x;
     pointerY_ = y;
     if (edit_.selecting) {
-        edit_.caret = placeAt(x);
+        placeCaret(x, y);
         return true;
     }   // (dragging across the text: selecting)
     if (downSet_) {   // (pressed: a drag - from the state it had when pressed, by how far in its own units)
@@ -3642,15 +3642,33 @@ bool Core::pressWhileEditing(float x, float y)
     }
     const bool twice = now_ - lastClick_ < 400 && std::abs(x - lastClickX_) <= 4 && std::abs(y - lastClickY_) <= 4;   // (as Windows counts one: SM_CXDOUBLECLK)
     noteClick(x, y);
-    if (twice) {
+    if (twice && edit_.multiline) selectWord();   // (a text area's: the word clicked, not all its text)
+    else if (twice) {
         edit_.anchor = 0;
         edit_.caret = (int)edit_.text.size();
     } else {
-        edit_.caret = edit_.anchor = placeAt(x);
+        placeCaret(x, y);
+        edit_.anchor = edit_.caret;
         edit_.selecting = true;
     }
     edit_.since = now_;
     return true;
+}
+
+// (the word the caret is in or at: from the space before it to the space after it)
+void Core::selectWord()
+{
+    const std::string& t = edit_.text;
+    const auto space = [&](int i) {
+        const auto ch = (unsigned char)t[(size_t)i];
+        return ch < 128 && std::isspace(ch) != 0;
+    };
+    int a = std::clamp(edit_.caret, 0, (int)t.size()), b = a;
+    while (a > 0 && !space(utf8input::previous(t, a))) a = utf8input::previous(t, a);
+    while (b < (int)t.size() && !space(b)) b = utf8input::next(t, b);
+    edit_.anchor = a;
+    edit_.caret = b;
+    edit_.upstream = false;
 }
 
 bool Core::pointerDown(float x, float y, double nowMs)
@@ -3747,7 +3765,7 @@ bool Core::contextMenu(float x, float y, double nowMs)
         if (!begun) {
             const InputHit h = inputOf(*f);
             beginEdit(*h.n, h.layer);
-            edit_.placeX = x;
+            placeClick(x, y);
         }
         const bool sel = begun && edit_.caret != edit_.anchor;
         const json params = {
@@ -3813,7 +3831,7 @@ void Core::releaseOn(const Node& n, float x, float y)
     const bool doubleInput = hit.n && (*hit.n->def)["layers"][hit.layer]["input"].value("activate", std::string("click")) == "doubleClick";
     if (hit.n && hit.n->path == n.path && !doubleInput) {
         beginEdit(*hit.n, hit.layer);
-        if (!flag((*hit.n->def)["layers"][hit.layer]["input"], "selectAll")) edit_.placeX = x;
+        if (!flag((*hit.n->def)["layers"][hit.layer]["input"], "selectAll")) placeClick(x, y);
         noteClick(x, y);
     }   // (editing it, the caret where it was clicked; a double click's first)
     else
@@ -3837,6 +3855,20 @@ bool Core::pointerUp(float x, float y, double nowMs)
     downRegion_.clear();
     pointerMove(x, y, nowMs);
     return true;
+}
+
+namespace {
+// (a free-text input that edits several lines - layers.md: "multiline": its layer's text wrapped, edited or not)
+bool wrapsInput(const json& l)
+{
+    const auto in = l.find("input");
+    return in != l.end() && in->is_object() && flag(*in, "text") && flag(*in, "multiline");
+}
+// a multi-line input's line pitch, in ems: the page's wrapped text's (SvgWrite's CSS line-height)
+constexpr float kLinePitch = 1.35f;
+constexpr float kNewlineMark = .3f;   // (a selected line break, in ems: shown past its line's end)
+constexpr float kWheelLines = 3;   // (a wheel notch over an edit with no scroll of its own: lines scrolled)
+std::string wrapKey(const std::string& path, size_t layer) { return path + '#' + std::to_string(layer); }
 }
 
 // --- inputs: a text layer's "input" - { mask: "___.___" (_ a digit's place, anything else a literal), value: JS (s) ->
@@ -3926,8 +3958,10 @@ void Core::beginEdit(const Node& n, size_t layer)
     e.active = true;
     e.path = n.path;
     e.layer = layer;
+    e.reveal = true;
     if (flag(l["input"], "text")) {   // (free text: its value as it is, all selected)
         e.free = true;
+        e.multiline = flag(l["input"], "multiline");
         e.text = value;
         e.anchor = 0;
         e.caret = (int)e.text.size();
@@ -3964,18 +3998,60 @@ int Core::placeAt(float x) const
 {
     const auto& g = edit_.glyphs;
     if (g.empty()) return 0;
-    int best = 0;
+    int best = 0, bestByte = 0;
     float bd = 1e9f;
-    for (int k = 0; k <= (int)g.size(); ++k) {
-        // A UTF-16 surrogate pair is one character: its middle is not a caret stop.
-        if (edit_.free && utf8input::byteToGlyph(edit_.text, utf8input::glyphToByte(edit_.text, k)) != k) continue;
+    // (each character's first glyph a caret stop - a UTF-16 surrogate pair is one character, its middle not one -, the
+    // text's bytes walked alongside: a mask's glyphs are its bytes)
+    for (int k = 0, byte = 0;;) {
         const float bx = k == 0 ? g[0].first : k == (int)g.size() ? g.back().second : (g[k - 1].second + g[k].first) / 2;
         if (std::abs(bx - x) < bd) {
             bd = std::abs(bx - x);
             best = k;
+            bestByte = byte;
         }
+        if (k >= (int)g.size() || (edit_.free && byte >= (int)edit_.text.size())) break;
+        k += edit_.free ? utf8input::glyphUnits(edit_.text, byte) : 1;
+        byte = edit_.free ? utf8input::next(edit_.text, byte) : byte + 1;
+        k = std::min(k, (int)g.size());
     }
-    return edit_.free ? utf8input::glyphToByte(edit_.text, best) : best;
+    return edit_.free ? bestByte : best;
+}
+
+void Core::placeCaret(float x, float y)
+{
+    edit_.goalX = -1;
+    edit_.reveal = true;
+    edit_.upstream = false;
+    Wrapped* w = editWrap();
+    if (!w && edit_.multiline) {   // (its lines not laid out yet: placed there once they are, as a click that began the edit)
+        edit_.placeX = x;
+        edit_.placeY = y;
+        return;
+    }
+    if (!w) {
+        edit_.caret = placeAt(x);
+        return;
+    }
+    const auto& lines = w->layout.lines();
+    const float row = std::floor((y - w->lineTop(0)) / w->pitch);
+    const wrap::Line& l = lines[(size_t)std::clamp(row, 0.f, (float)lines.size() - 1)];
+    const wrap::Caret c = w->layout.nearest(l, x - w->lineLeft(l));
+    edit_.caret = (int)c.byte;
+    edit_.upstream = c.upstream;
+}
+
+// (where the text was laid out as it is - a multi-line input's, drawn the frame before -: at once; else once it is, at the
+// frame, and till then the caret at its end, nothing selected - a key before that frame adds to the text, never replaces it)
+void Core::placeClick(float x, float y)
+{
+    if (editWrap()) {
+        placeCaret(x, y);
+        edit_.anchor = edit_.caret;
+        return;
+    }
+    edit_.placeX = x;
+    edit_.placeY = y;
+    if (edit_.free) edit_.anchor = edit_.caret;
 }
 
 void Core::clearSelection()
@@ -4386,12 +4462,18 @@ bool Core::keyToFocused(const KeyOffer& k)
 }
 
 // (a key while nothing is edited: a held key's, a shortcut, Tab, else the focused part's)
-bool Core::keyToParts(const KeyEvent& e, bool ctrl)
+Core::KeyOffer Core::keyOffer(const KeyEvent& e, bool ctrl) const
 {
     KeyOffer k{ e.key, e.code, json(), e.shift, ctrl, e.alt };
     domNames(e.vk, k.shift && !ctrl && !k.alt, k.name, k.code);
+    if (!k.name.empty()) k.event = json{ { "key", k.name }, { "code", k.code }, { "shift", e.shift }, { "ctrl", e.ctrl }, { "alt", e.alt }, { "meta", e.meta } };   // (interaction.md's k)
+    return k;
+}
+
+bool Core::keyToParts(const KeyEvent& e, bool ctrl)
+{
+    const KeyOffer k = keyOffer(e, ctrl);
     if (k.name.empty()) return false;
-    k.event = json{ { "key", k.name }, { "code", k.code }, { "shift", e.shift }, { "ctrl", e.ctrl }, { "alt", e.alt }, { "meta", e.meta } };   // (interaction.md's k)
     if (heldKeyTaken(k)) return true;
     if (const auto taken = shortcutKey(k)) return *taken;
     if (e.vk == 0x09 && !ctrl && !k.alt) return tabKey(k);
@@ -4406,18 +4488,57 @@ int Core::caretStep(bool forward, bool ctrl) const
 bool Core::caretKey(int vk, bool shift, bool ctrl)
 {
     const int n = (int)edit_.text.size();
-    int to = 0;
-    switch (vk) {
-    case 0x25: to = caretStep(false, ctrl); break;
-    case 0x27: to = caretStep(true, ctrl); break;
-    case 0x24: to = 0; break;
-    case 0x23: to = n; break;
-    default: return false;
+    std::optional<int> to = wrappedCaretKey(vk, ctrl);
+    if (!to) {
+        edit_.upstream = false;
+        switch (vk) {
+        case 0x25: to = caretStep(false, ctrl); break;
+        case 0x27: to = caretStep(true, ctrl); break;
+        case 0x24: to = 0; break;
+        case 0x23: to = n; break;
+        default: return false;
+        }
     }
     edit_.fresh = false;
-    edit_.caret = std::clamp(to, 0, n);
+    edit_.caret = std::clamp(*to, 0, n);
     if (!shift) edit_.anchor = edit_.caret;
     return true;
+}
+
+// (a multi-line input's: home and end - Ctrl: the whole text's -, up and down, a page up and down - the box's height in
+// lines -, along its lines as laid out. None: not one of them, or not laid out - Left and Right step the text itself)
+std::optional<int> Core::wrappedCaretKey(int vk, bool ctrl)
+{
+    Wrapped* w = editWrap();
+    if (!w) return std::nullopt;
+    const wrap::Line& l = w->layout.lines()[w->layout.lineOf(caretOf())];
+    const int page = std::max(1, (int)std::floor(w->in.h / w->pitch));
+    switch (vk) {
+    case 0x24: edit_.upstream = false; return ctrl ? 0 : (int)l.byte0;
+    case 0x23: edit_.upstream = !ctrl && l.end == wrap::End::Word; return ctrl ? (int)edit_.text.size() : (int)w->layout.byteOf(l, w->layout.lastStop(l));
+    case 0x26: return verticalTarget(*w, -1);
+    case 0x28: return verticalTarget(*w, 1);
+    case 0x21: return verticalTarget(*w, -page);
+    case 0x22: return verticalTarget(*w, page);
+    default: return std::nullopt;
+    }
+}
+
+// (the caret by lines: at the goal x - the caret's x when the first of them was pressed - on the line so many away; past
+// the first line the text's start, past the last its end)
+int Core::verticalTarget(Wrapped& w, int by)
+{
+    const auto& lines = w.layout.lines();
+    const size_t at = w.layout.lineOf(caretOf());
+    if (edit_.goalX < 0) edit_.goalX = w.lineLeft(lines[at]) + w.layout.xOf(lines[at], (uint32_t)edit_.caret);
+    const long to = (long)at + by;
+    edit_.upstream = false;
+    if (to < 0) return 0;
+    if (to >= (long)lines.size()) return (int)edit_.text.size();
+    const wrap::Line& l = lines[(size_t)to];
+    const wrap::Caret c = w.layout.nearest(l, edit_.goalX - w.lineLeft(l));
+    edit_.upstream = c.upstream;
+    return (int)c.byte;
 }
 
 // (backspace, delete - Ctrl: the word before / up to the next one's start)
@@ -4440,19 +4561,52 @@ bool Core::editShortcut(int vk, bool shift, double nowMs)
 }
 
 // (a key while editing: the caret, erasing, done or given up, a shortcut; other keys the field's, unused)
+namespace {
+bool modifierKey(int vk) { return (vk >= 0x10 && vk <= 0x12) || vk == 0x5B || vk == 0x5C; }   // (Shift, Ctrl, Alt, the Windows keys)
+bool verticalKey(int vk) { return vk == 0x26 || vk == 0x28 || vk == 0x21 || vk == 0x22; }   // (up, down, page up, page down)
+}
+
 bool Core::editKey(const KeyEvent& e, bool ctrl, double nowMs)
 {
     if (!e.vk) return false;   // (a key with no place in an edit: a modifier alone, a dead key)
-    edit_.since = now_;   // (the caret shown at once: its blink starts again)
-    edit_.placeX = -1;   // (a key after a click: the caret is the key's now, not the click's still to be placed)
+    edit_.since = now_;   // (the caret shown at once: its blink starts again; a click still to be placed is, once laid out)
+    if (!modifierKey(e.vk)) edit_.reveal = true;   // (the view back to the caret: a multi-line input's)
+    if (!modifierKey(e.vk) && !verticalKey(e.vk)) edit_.goalX = -1;
     if (caretKey(e.vk, e.shift, ctrl)) return true;
     switch (e.vk) {
     case 0x08:
     case 0x2E: eraseKey(e.vk == 0x2E, ctrl); return true;
-    case 0x0D: endEdit(true); return true;   // (enter)
+    case 0x0D:   // (enter: a multi-line input's newline - Ctrl or Cmd: its edit done -, else the edit done)
+        if (edit_.multiline && !ctrl) insertFree("\n");
+        else endEdit(true);
+        return true;
     case 0x1B: endEdit(false); return true;   // (escape)
     }
-    return ctrl ? editShortcut(e.vk, e.shift, nowMs) : true;
+    return ctrl ? editShortcut(e.vk, e.shift, nowMs) || keyPastEdit(e, ctrl) : true;
+}
+
+// (Ctrl or Cmd with a key the editor does not use - Cmd+S -: a shortcut's, else the edited part's own key, then those above
+// it, as when nothing is edited. The edit goes on)
+bool Core::keyPastEdit(const KeyEvent& e, bool ctrl)
+{
+    const KeyOffer k = keyOffer(e, ctrl);
+    if (k.name.empty()) return false;
+    if (const auto taken = shortcutKey(k)) return *taken;
+    const Node* n = edit_.path.empty() ? &root_ : find(edit_.path);
+    return n && offerUp(n, k);
+}
+
+// (free text in at the caret, over the selection: one change, one undo)
+void Core::insertFree(const std::string& s)
+{
+    snapshot();
+    if (edit_.caret != edit_.anchor) clearSelection();
+    edit_.text.insert((size_t)edit_.caret, s);
+    edit_.caret = edit_.anchor = edit_.caret + (int)s.size();
+    edit_.upstream = false;
+    edit_.goalX = -1;
+    edit_.reveal = true;
+    liveCommit();
 }
 
 bool Core::key(const KeyEvent& e, double nowMs)
@@ -4524,22 +4678,34 @@ bool Core::deleteSelection()
     return true;
 }
 
+namespace {
+// (free text pasted: its control characters left out but tabs - a multi-line input's line breaks kept, each CR LF or CR a LF)
+std::string pastedText(const std::string& clip, bool multiline)
+{
+    std::string add;
+    for (size_t i = 0; i < clip.size(); ++i) {
+        const char ch = clip[i];
+        if (multiline && ch == '\r') {
+            add += '\n';
+            if (i + 1 < clip.size() && clip[i + 1] == '\n') ++i;
+        } else if ((unsigned char)ch >= 32 || ch == '\t' || (multiline && ch == '\n')) add += ch;
+    }
+    return add;
+}
+}
+
 // (the clipboard's text in: free text over the selection, at once - one change, one undo -; a mask's typed, as keys)
 bool Core::pasteClipboard(double nowMs)
 {
     const std::string clip = clipboardGet ? clipboardGet() : std::string();
     if (clip.empty()) return false;
     if (edit_.free && !utf8input::valid(clip)) return false;
-    snapshot();
     if (edit_.free) {
-        if (edit_.caret != edit_.anchor) clearSelection();
-        std::string add;
-        for (char ch : clip)
-            if ((unsigned char)ch >= 32 || ch == '\t') add += ch;
-        edit_.text.insert((size_t)edit_.caret, add);
-        edit_.caret = edit_.anchor = edit_.caret + (int)add.size();
-    } else
-        for (char ch : clip) character((wchar_t)(unsigned char)ch, nowMs);
+        insertFree(pastedText(clip, edit_.multiline));
+        return true;
+    }
+    snapshot();
+    for (char ch : clip) character((wchar_t)(unsigned char)ch, nowMs);
     liveCommit();
     return true;
 }
@@ -4566,8 +4732,10 @@ bool Core::editCommand(const std::string& what, double nowMs)
     now_ = nowMs;
     if (!edit_.active) return false;
     edit_.since = now_;
-    edit_.placeX = -1;
+    edit_.goalX = -1;
+    edit_.reveal = true;
     if (what == "selectAll") {
+        edit_.placeX = -1;   // (all selected: a click still to be placed no longer is)
         edit_.anchor = 0;
         edit_.caret = (int)edit_.text.size();
         return true;
@@ -4611,12 +4779,8 @@ bool Core::character(wchar_t ch, double nowMs)
     if (edit_.free) {   // (free text: typed at the caret, over the selection)
         const auto encoded = utf8input::character(ch, this, edit_.path, edit_.since, edit_.caret, edit_.anchor);
         if (encoded.empty()) return true;
-        snapshot();
         edit_.since = now_;
-        if (edit_.caret != edit_.anchor) clearSelection();
-        edit_.text.insert((size_t)edit_.caret, encoded);
-        edit_.caret = edit_.anchor = edit_.caret + (int)encoded.size();
-        liveCommit();
+        insertFree(encoded);
         return true;
     }
     if (ch >= L'0' && ch <= L'9') {
@@ -4631,11 +4795,29 @@ bool Core::character(wchar_t ch, double nowMs)
     return true;
 }
 
+// (a wheel over an edited text area that keeps its own scroll - it names no state member for it: scrolled by lines,
+// within its text at the next frame. False: none here)
+bool Core::wheelEdit(float x, float y, float notches)
+{
+    Wrapped* w = editWrap();
+    if (!w || !w->scrollKey.empty() || !w->box.contains(x, y)) return false;
+    w->scroll -= notches * kWheelLines * w->pitch;
+    return true;
+}
+
 bool Core::wheel(float x, float y, float notches, double nowMs)
 {
     now_ = nowMs;
+    if (wheelEdit(x, y, notches)) return true;
     const Node* n = at(x, y);
     if (!n) return false;
+    if (const auto handled = wheelToHandler(n, x, y, notches)) return *handled;
+    return wheelToScroll(n, notches);
+}
+
+// (the wheel to the nearest with a wheel of its own, short of one that scrolls by "wheelScroll"; none: nullopt)
+std::optional<bool> Core::wheelToHandler(const Node* n, float x, float y, float notches)
+{
     for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
         if (p->def->contains("wheelScroll")) break;
         if (script_->has(p->scriptKey, "wheel")) {
@@ -4647,7 +4829,12 @@ bool Core::wheel(float x, float y, float notches, double nowMs)
             return call(*p, "wheel", json::array({ viewOf(*p), notches, u }));
         }
     }
-    // (no wheel of its own: the nearest one that scrolls - "wheelScroll": { "y": "scrollY" } - by its content past its size)
+    return std::nullopt;
+}
+
+// (no wheel of its own: the nearest one that scrolls - "wheelScroll": { "y": "scrollY" } - by its content past its size)
+bool Core::wheelToScroll(const Node* n, float notches)
+{
     for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
         const json ws = p->def->value("wheelScroll", json());
         if (!ws.is_object()) continue;
@@ -4694,6 +4881,12 @@ Frame Core::evaluate()
         evalNode(o, f.roots);
         o.overlay = true;
     }   // (over everything, in order)
+    for (auto& [path, patch] : std::exchange(viewWrites_, {}))   // (multi-line inputs' scroll and content height: drawn by the next frame)
+        if (const Node* n = path.empty() ? &root_ : find(path)) {
+            write(*n, patch);
+            animating_ = true;
+        }
+    pruneWrapped();
     f.animating = animating_;
     return f;
 }
@@ -6246,8 +6439,9 @@ static TextOp::VAlign textVAlign(const json& l)
 void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    const std::wstring t = i < p.text.size() ? wide(p.text[i].get<std::string>()) : std::wstring();
     const Rect box = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
+    if (wrapsInput(l)) return evalWrappedText(p, i, l, box, head, ops);
+    const std::wstring t = i < p.text.size() ? wide(p.text[i].get<std::string>()) : std::wstring();
     TextOp op;
     op.box = box;
     op.text = t;
@@ -6265,6 +6459,21 @@ void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
     head.as = std::move(op);
     ops.push_back(std::move(head));
     drawn_.push_back({ e.n.path, (int)i, box, "text '" + textLabel(t) + "'" });
+}
+
+// (a text area - a text layer whose input is multi-line -: its text laid out as one run in the layer's style, in lines,
+// edited or not, as a layer with runs would be)
+void Core::evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, DrawOp& head, DrawOps& ops)
+{
+    json runs = l;
+    runs.erase("text");
+    runs["runs"] = json::array({ json::object() });
+    const json texts = json::array({ i < p.text.size() && p.text[i].is_string() ? p.text[i] : json("") });
+    head.rect = box;
+    head.as = evalRuns(p.e.n, i, runs, box, texts);
+    head.layer = std::move(runs);
+    ops.push_back(std::move(head));
+    drawn_.push_back({ p.e.n.path, (int)i, box, "text '" + textLabel(wide(texts[0].get<std::string>())) + "'" });
 }
 
 namespace {
@@ -6296,6 +6505,7 @@ struct Core::RunsPass {
     float cap = 0;   // (the runs' tallest capitals)
     uint32_t caretInk = 0;
     float shift = 0, base = 0;   // (how far the glyphs move along the line, and its baseline)
+    size_t layer = 0;   // (its index in its node's layers)
 };
 
 // (being edited: the masked text, split into the runs at its literals - "130" / ".000")
@@ -6317,7 +6527,8 @@ json Core::editRunTexts(size_t nr) const
 // each glyph placed on its own: by its advance (plus CSS letter-spacing), or - "kern": "optical" - so the gap
 // between its ink and the previous glyph's is the font's own gap between two zeros at that size (every gap
 // looks the same, whatever the pair); the line's ink, not its advances, centred in the padded box
-void Core::measureRuns(RunsPass& p, const json& texts)
+// (each run's style - the layer's, the run's own over it - and its line's metrics; an optical run's gap)
+void Core::runStyles(RunsPass& p)
 {
     const json& l = p.l;
     FallbackMeasure fallback;
@@ -6325,7 +6536,7 @@ void Core::measureRuns(RunsPass& p, const json& texts)
     for (size_t k = 0; k < l["runs"].size(); ++k) {
         json st = l;
         st.erase("runs");
-        for (const auto& [rk, rv] : l["runs"][k].items()) st[rk] = rv;   // (a run: the layer's style, its own over it)
+        for (const auto& [rk, rv] : l["runs"][k].items()) st[rk] = rv;
         RunStyle r{ st.value("size", 12.f) * p.n.z, flag(st, "bold"), {}, st.value("letterSpacing", 0.f) * p.n.z, 0, st.value("kern", std::string()) == "optical" };
         M.style(&st);
         r.m = M.line(r.size, r.bold);
@@ -6333,12 +6544,24 @@ void Core::measureRuns(RunsPass& p, const json& texts)
             const auto z = M.ink(L"0", r.size, r.bold);
             r.gap = z.advance - (z.right - z.left);
         }   // (a zero's two side bearings)
-        const std::wstring t = k < texts.size() ? wide(texts[k].get<std::string>()) : std::wstring();
-        for (wchar_t ch : t) p.glyphs.push_back({ ch, k, M.ink(std::wstring_view(&ch, 1), r.size, r.bold) });
         M.style(nullptr);
         p.cap = std::max(p.cap, r.m.cap);
         p.runs.push_back(r);
         p.op.styles.push_back(std::move(st));
+    }
+}
+
+void Core::measureRuns(RunsPass& p, const json& texts)
+{
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    runStyles(p);
+    for (size_t k = 0; k < p.runs.size(); ++k) {
+        const RunStyle& r = p.runs[k];
+        M.style(&p.op.styles[k]);
+        const std::wstring t = k < texts.size() ? wide(texts[k].get<std::string>()) : std::wstring();
+        for (wchar_t ch : t) p.glyphs.push_back({ ch, k, M.ink(std::wstring_view(&ch, 1), r.size, r.bold) });
+        M.style(nullptr);
     }
     for (size_t g = 1; g < p.glyphs.size(); ++g) {
         const RunGlyph& a = p.glyphs[g - 1];
@@ -6493,13 +6716,14 @@ void Core::glyphOps(RunsPass& p)
 {
     const json& l = p.l;
     const bool editing = p.editing;
+    // (the selection's glyphs: found once - a free text's bytes counted as its glyphs from its start)
+    const int sa = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::min(edit_.caret, edit_.anchor)) : std::min(edit_.caret, edit_.anchor)) : 0,
+              sb = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::max(edit_.caret, edit_.anchor)) : std::max(edit_.caret, edit_.anchor)) : 0;
     for (size_t gi = 0; gi < p.glyphs.size(); ++gi) {
         const auto& g = p.glyphs[gi];
         const RunStyle& r = p.runs[g.run];
         const json& st = p.op.styles[g.run];
         const bool empty = editing && !edit_.free && gi < edit_.text.size() && edit_.text[gi] == ' ';
-        const int sa = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::min(edit_.caret, edit_.anchor)) : std::min(edit_.caret, edit_.anchor)) : 0,
-                  sb = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::max(edit_.caret, edit_.anchor)) : std::max(edit_.caret, edit_.anchor)) : 0;
         const bool picked = editing && l["input"].contains("selectionText") && (int)gi >= sa && (int)gi < sb;
         const uint32_t ink = picked ? colourOf(l["input"]["selectionText"], 0xffffff) :
                              empty  ? colourOf(l["input"].value("placeholder", json("#9fb0ba")), 0x9fb0ba) :
@@ -6513,13 +6737,15 @@ void Core::glyphOps(RunsPass& p)
 RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json texts)
 {
     RunsPass p{ n, l, box, padded(box, l.value("padding", json()), n.z), edit_.active && edit_.path == n.path && edit_.layer == i };
-    if (p.editing) texts = editRunTexts(l["runs"].size());
+    p.layer = i;
     p.op.zoom = n.z;
     p.op.clip = flag(l, "clip");
     p.op.opacity = layerOpacity(l);
     p.op.clipBox = box;
-    measureRuns(p, texts);
     p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
+    if (wrapsInput(l)) return evalWrapped(p, texts);
+    if (p.editing) texts = editRunTexts(l["runs"].size());
+    measureRuns(p, texts);
     if (p.editing && p.glyphs.empty()) emptyFieldCaret(p);
     if (!p.glyphs.empty()) {
         p.shift = lineShift(p);
@@ -6528,6 +6754,210 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
         glyphOps(p);
     }
     return std::move(p.op);
+}
+
+// --- a multi-line input (layers.md: "multiline"): its text in lines at its padded box's width (EditWrap.h), the view
+// scrolled - to the caret while edited -, each line in sight on its own baseline; an edit's selection and caret line by line
+RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
+{
+    p.op.clip = true;   // (lines scrolled out of the box are not drawn past it)
+    runStyles(p);
+    if (p.runs.empty()) return std::move(p.op);
+    Wrapped& w = wrapped_[wrapKey(p.n.path, p.layer)];
+    wrapStyle(w, p);
+    std::string joined;   // (not edited: its runs' texts as one, in its first run's style - as an edit has them)
+    if (!p.editing)
+        for (const auto& t : texts)
+            if (t.is_string()) joined += t.get_ref<const std::string&>();
+    layOutWrapped(w, p.editing ? std::string_view(edit_.text) : std::string_view(joined));
+    if (p.editing) {
+        edit_.line = p.box;
+        if (edit_.placeX >= 0) {   // (an edit begun by a click before its text was laid out: the caret there now)
+            placeCaret(edit_.placeX, edit_.placeY);
+            edit_.anchor = edit_.caret;
+            edit_.placeX = edit_.placeY = -1;
+        }
+    }
+    wrapScroll(w, p);
+    wrappedGlyphs(p, w);
+    if (p.editing) {
+        wrappedFills(p, w);
+        wrappedCaret(p, w);
+    }
+    return std::move(p.op);
+}
+
+// (the multi-line layouts of nodes no longer in the tree, or whose layer is no longer a multi-line input, dropped)
+void Core::pruneWrapped()
+{
+    std::erase_if(wrapped_, [&](const auto& kv) {
+        const Node* n = kv.second.path.empty() ? &root_ : find(kv.second.path);
+        const auto layers = n ? n->def->find("layers") : json::const_iterator();
+        return !n || layers == n->def->end() || !layers->is_array() || kv.second.layer >= layers->size() || !wrapsInput((*layers)[kv.second.layer]);
+    });
+}
+
+// (its style as measured: its first run's, at the node's zoom; its boxes, line pitch and alignment, the keys it writes)
+void Core::wrapStyle(Wrapped& w, const RunsPass& p)
+{
+    const RunStyle& r = p.runs.front();
+    w.path = p.n.path;
+    w.layer = p.layer;
+    w.style = p.op.styles.front();
+    w.styleKey = hashMix(hashJson(w.style), hashFloat(r.size));
+    w.size = r.size;
+    w.bold = r.bold;
+    w.spacing = r.spacing;
+    w.gap = r.gap;
+    w.optical = r.optical;
+    w.metrics = r.m;
+    w.box = p.box;
+    w.in = p.in;
+    w.pitch = r.size * kLinePitch;
+    w.align = p.l.value("align", std::string("left"));
+    const json& in = p.l["input"];
+    w.scrollKey = in.value("scroll", std::string());
+    w.heightKey = in.value("contentHeight", std::string());
+}
+
+float Core::Wrapped::lineLeft(const wrap::Line& l) const
+{
+    const float room = in.w - layout.extent(l);
+    return align == "center" ? in.x + room / 2 : align == "right" ? in.x + room : in.x;
+}
+
+// (a paragraph's glyphs - each UTF-16 unit, as the core draws text - and each one's place: by its advance (plus CSS
+// letter-spacing), or "kern": "optical", as measureRuns places a line's)
+void Core::measurePara(const Wrapped& w, wrap::Para& para) const
+{
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    M.style(&w.style);
+    const std::string& s = para.src;
+    TextMeasure::Ink before{};
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        const int n = render::utf8Sequence(s, i, cp);
+        std::wstring units;
+        if (n < 0) units += (wchar_t)(unsigned char)s[i];   // (a byte that does not fit: taken as Latin-1, as wide() takes it)
+        else render::appendUtf16(units, cp);
+        for (const wchar_t ch : units) {
+            const TextMeasure::Ink ink = M.ink(std::wstring_view(&ch, 1), w.size, w.bold);
+            const float x = para.glyphs.empty() ? 0 : w.optical ? para.glyphs.back().x + before.right + w.gap - ink.left : para.glyphs.back().x + before.advance + w.spacing;
+            para.glyphs.push_back({ ch, x, ink.advance });
+            para.bytes.push_back((uint32_t)i);
+            before = ink;
+        }
+        i += n < 0 ? 1 : (size_t)n + 1;
+    }
+    para.bytes.push_back((uint32_t)s.size());
+    M.style(nullptr);
+}
+
+// (its lines for text: laid out again only when its text, width or style changed - and then only its changed paragraphs)
+void Core::layOutWrapped(Wrapped& w, std::string_view text)
+{
+    if (w.layout.current(hashText(text), w.in.w, w.styleKey)) return;
+    w.layout.update(text, w.in.w, w.styleKey, [&](wrap::Para& para) { measurePara(w, para); });
+}
+
+// (the edit's lines, for its text as it is now - keys typed since the frame laid it out too; null: never laid out)
+Core::Wrapped* Core::editWrap()
+{
+    if (!edit_.active || !edit_.multiline) return nullptr;
+    const auto it = wrapped_.find(wrapKey(edit_.path, edit_.layer));
+    if (it == wrapped_.end() || it->second.pitch <= 0) return nullptr;
+    layOutWrapped(it->second, edit_.text);
+    return it->second.layout.lines().empty() ? nullptr : &it->second;
+}
+
+// (its view's scroll: the state's, when it names a key for it, else its own; while edited, moved just enough to show the
+// caret's line when the caret moved; within its text. Its scroll and content height, in design units, written to the keys
+// it names when they changed - after the frame)
+void Core::wrapScroll(Wrapped& w, const RunsPass& p)
+{
+    const json& view = p.n.view();
+    const auto stateOf = [&](const std::string& key) {
+        const auto it = key.empty() ? view.end() : view.find(key);
+        return it != view.end() && it->is_number() ? it->get<float>() : 0.f;
+    };
+    if (!w.scrollKey.empty()) w.scroll = stateOf(w.scrollKey) * p.n.z;
+    if (p.editing && edit_.reveal) {
+        const float top = (float)w.layout.lineOf(caretOf()) * w.pitch;
+        w.scroll = std::min(std::max(w.scroll, top + w.pitch - w.in.h), top);
+        edit_.reveal = false;
+    }
+    w.scroll = std::clamp(w.scroll, 0.f, std::max(0.f, w.contentHeight() - w.in.h));
+    json patch = json::object();
+    constexpr float kChanged = 1e-3f;
+    if (!w.scrollKey.empty() && std::abs(stateOf(w.scrollKey) - w.scroll / p.n.z) > kChanged) patch[w.scrollKey] = w.scroll / p.n.z;
+    if (!w.heightKey.empty() && std::abs(stateOf(w.heightKey) - w.contentHeight() / p.n.z) > kChanged) patch[w.heightKey] = w.contentHeight() / p.n.z;
+    if (!patch.empty()) viewWrites_.push_back({ p.n.path, std::move(patch) });
+}
+
+namespace {
+// (the lines a box shows of lines whose first's top is top, pitch apart: [first, last))
+std::pair<size_t, size_t> linesInSight(const Rect& box, float top, float pitch, size_t count)
+{
+    const float first = std::floor((box.y - top) / pitch), last = std::ceil((box.y + box.h - top) / pitch);
+    return { (size_t)std::clamp(first, 0.f, (float)count), (size_t)std::clamp(last, 0.f, (float)count) };
+}
+}
+
+// (each line in sight's glyphs, on its baseline - the line box centred on its pitch -, in its colour; a selected one's own)
+void Core::wrappedGlyphs(RunsPass& p, const Wrapped& w)
+{
+    const auto& lines = w.layout.lines();
+    const json& in = p.l["input"];
+    const uint32_t ink = colourOf(w.style.value("color", json()), defaultTextInk);
+    const uint32_t picked = in.contains("selectionText") ? colourOf(in["selectionText"], 0xffffff) : ink;
+    const uint32_t a = p.editing ? (uint32_t)std::min(edit_.caret, edit_.anchor) : 0, b = p.editing ? (uint32_t)std::max(edit_.caret, edit_.anchor) : 0;
+    const auto [first, last] = linesInSight(p.op.clipBox, w.lineTop(0), w.pitch, lines.size());
+    for (size_t li = first; li < last; ++li) {
+        const wrap::Line& l = lines[li];
+        const wrap::Para& para = w.layout.para(l);
+        const float base = w.lineTop(li) + (w.pitch - w.metrics.height) / 2 + w.metrics.baseline, x = w.lineLeft(l) - para.origin(l.g0);
+        for (uint32_t g = l.g0; g < l.g1; ++g) {
+            const wrap::Glyph& q = para.glyphs[g];
+            const uint32_t at = w.layout.byteOf(l, g);
+            p.op.glyphs.push_back({ q.ch, { x + q.x, base - w.metrics.baseline, q.advance + 2, w.metrics.height }, w.size, w.bold, at >= a && at < b ? picked : ink, 0, base });
+        }
+    }
+}
+
+// (the selection, line by line in sight: from its start - or the line's - to its end - or the line's, a line break
+// selected shown past it -, each the line's whole pitch high)
+void Core::wrappedFills(RunsPass& p, const Wrapped& w)
+{
+    if (edit_.caret == edit_.anchor) return;
+    const auto& lines = w.layout.lines();
+    const json& in = p.l["input"];
+    const uint32_t colour = colourOf(in.value("selection", json("#3d7bd9")), 0x3d7bd9);
+    const float alpha = in.value("selectionAlpha", .35f);
+    const uint32_t a = (uint32_t)std::min(edit_.caret, edit_.anchor), b = (uint32_t)std::max(edit_.caret, edit_.anchor);
+    const auto [first, last] = linesInSight(p.op.clipBox, w.lineTop(0), w.pitch, lines.size());
+    for (size_t li = first; li < last; ++li) {
+        const wrap::Line& l = lines[li];
+        const uint32_t next = li + 1 < lines.size() ? lines[li + 1].byte0 : (uint32_t)edit_.text.size() + 1;
+        if (a >= next || b <= l.byte0) continue;
+        const float x0 = w.layout.xOf(l, std::max(a, l.byte0));
+        const float mark = l.end == wrap::End::Paragraph && !w.layout.lastParagraph(l) ? w.size * kNewlineMark : 0;
+        const float x1 = b >= next ? w.layout.end(l) + mark : w.layout.xOf(l, b);
+        p.op.fills.push_back({ { w.lineLeft(l) + x0, w.lineTop(li), x1 - x0, w.pitch }, colour, alpha, 0 });
+    }
+}
+
+// (the caret, nothing selected: on its line - a word-broken line's end, when it was put there -, its line box high)
+void Core::wrappedCaret(RunsPass& p, const Wrapped& w)
+{
+    if (edit_.caret != edit_.anchor) return;
+    const auto& lines = w.layout.lines();
+    const size_t li = w.layout.lineOf(caretOf());
+    const float h = std::ceil(w.metrics.height), top = w.lineTop(li) + (w.pitch - h) / 2;
+    const Rect& clip = p.op.clipBox;
+    if (top + h <= clip.y || top >= clip.y + clip.h || !caretShown()) return;
+    const float x = w.lineLeft(lines[li]) + w.layout.xOf(lines[li], (uint32_t)edit_.caret);
+    p.op.fills.push_back({ { x - .5f * p.n.z, top, 1.f * p.n.z, h }, p.caretInk, 1, 0 });   // (1 wide: the system's caret width)
 }
 
 // --- the draw list as the spec's JSON ------------------------------------------------------------------------------
@@ -6588,8 +7018,12 @@ json textJson(const TextOp& t, const json& l, const DrawNode& n)
 json runsJson(const RunsOp& r)
 {
     std::vector<std::wstring> texts(r.styles.size());
-    for (const auto& g : r.glyphs)
-        if (g.run < texts.size()) texts[g.run] += g.ch;
+    for (size_t i = 0; i < r.glyphs.size(); ++i) {
+        const auto& g = r.glyphs[i];
+        if (g.run >= texts.size()) continue;
+        if (i && g.baseline != r.glyphs[i - 1].baseline) texts[g.run] += L'\n';   // (a multi-line input's next line)
+        texts[g.run] += g.ch;
+    }
     json runs = json::array();
     for (size_t k = 0; k < r.styles.size(); ++k) {
         json st = r.styles[k];
@@ -6601,7 +7035,10 @@ json runsJson(const RunsOp& r)
 }
 // (runs are centred in their box when the layer gives no alignment, as evalRuns places them)
 json runsOpJson(const DrawOp& op, const RunsOp& r, const DrawNode& n)
-{ return textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, "center"); }
+{
+    const char* align = wrapsInput(op.layer) ? "left" : "center";   // (a multi-line input's lines: left, layers.md's Text)
+    return textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, align);
+}
 
 json shapeJson(const ShapeOp& s, const json& l, const DrawNode& n)
 {

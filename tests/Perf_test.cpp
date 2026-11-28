@@ -360,6 +360,73 @@ TEST_CASE("stress: a page built, drawn and dropped holds nothing after", "[perf]
     CHECK(held.liveBlocks <= 0);
 }
 
+namespace {
+// (a chapter of about 50 KB: paragraphs of words, each a few hundred characters - as the app's chapters are)
+std::string chapterText()
+{
+    static const char* words[] = { "the", "light", "came", "slowly", "over", "a", "harbour", "where", "nothing", "moved", "and", "she", "waited", "for", "morning" };
+    std::string t;
+    for (int p = 0; t.size() < 50000; ++p) {
+        if (p) t += "\n";
+        for (int w = 0; w < 90; ++w) t += std::string(w ? " " : "") + words[(p * 7 + w * 3) % 15];
+    }
+    return t;
+}
+}
+
+// The chapter edited as markdown_area edits it: a multi-line input committed as typed, its view scrolled and its
+// height written for its scrollbar. Each keystroke - the key and the frame after it - timed, its allocations counted, and
+// the glyphs measured for it: one paragraph's, not the chapter's
+TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]")
+{
+    struct Counting final : TextMeasure {
+        size_t inks = 0;
+        void style(const json*) override {}
+        void family(const std::string&) override {}
+        Line line(float s, bool) override { return { s * .8f, s * 1.2f, s * .7f, s * .3f }; }
+        Ink ink(std::wstring_view, float s, bool) override { return ++inks, Ink{ 0, s * .5f, s * .5f }; }
+    } m;
+    const json input = { { "text", true }, { "multiline", true }, { "live", true }, { "value", "s.text" }, { "commit", "({ text: v })" }, { "scroll", "top" }, { "contentHeight", "textH" } };
+    const json layer = { { "runs", json::array({ { { "text", "s.text" } } }) }, { "box", { 20, 0, 720, 600 } }, { "size", 17 }, { "align", "left" }, { "input", input } };
+    const json widget = { { "size", { 760, 600 } }, { "focusable", true }, { "state", { { "text", chapterText() }, { "top", 0 }, { "textH", 0 } } }, { "layers", json::array({ layer }) } };
+    Page p(json{ { "components", { { "chapter", { { "widget", widget } } } } } }, "chapter");
+    p.core->measure = &m;
+    const Sample first = p.frame();
+    timing("chapter.first.frame", first.msFrame);
+    counter("chapter.first.glyphsMeasured", (double)m.inks);
+    p.warm();
+    p.core->pointerDown(380, 300, p.now);
+    p.core->pointerUp(380, 300, p.now);
+    p.warm(2);
+    REQUIRE(p.core->editing());
+    std::vector<double> ms, keyMs, keyAllocations, allocations, bytes, measured;
+    Run frames;
+    for (int i = 0; i < 120; ++i) {
+        const size_t inks = m.inks;
+        const auto a0 = counting_alloc::now();
+        const auto t0 = bench::Clock::now();
+        if (i % 40 == 39) p.core->key(0x0D, false, false, false, p.now);   // (now and then a new paragraph)
+        else p.core->character((wchar_t)(L'a' + i % 26), p.now);
+        keyMs.push_back(bench::ms(t0, bench::Clock::now()));
+        keyAllocations.push_back((double)counting_alloc::since(a0).allocations);
+        frames.s.push_back(p.frame());
+        ms.push_back(bench::ms(t0, bench::Clock::now()));
+        const auto a = counting_alloc::since(a0);
+        allocations.push_back((double)a.allocations);
+        bytes.push_back((double)a.bytes);
+        measured.push_back((double)(m.inks - inks));
+    }
+    frames.record("chapter.typing");   // (the frames alone: laid out, evaluated, written as the page's SVG)
+    timing("chapter.keystroke", bench::median(ms));
+    timing("chapter.keystroke.key", bench::median(keyMs));
+    counter("chapter.keystroke.key.allocations", bench::median(keyAllocations));
+    counter("chapter.keystroke.allocations", bench::median(allocations));
+    counter("chapter.keystroke.allocBytes", bench::median(bytes));
+    counter("chapter.keystroke.glyphsMeasured", bench::median(measured));
+    CHECK(p.core->state["text"].get<std::string>().size() > 50000);
+    CHECK(bench::median(measured) < 1000);   // (the paragraph typed into, some 600 glyphs - not the chapter's 50000)
+}
+
 TEST_CASE("static root views do not recopy large defaults when unrelated state moves", "[perf][root-bindings]")
 {
     const auto measure = [](size_t size, bool mixed = false) {

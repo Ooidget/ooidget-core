@@ -50,7 +50,7 @@ if(OOIDGET_CORE_SCRIPT)
     FetchContent_MakeAvailable(quickjs)
     include("${CMAKE_CURRENT_SOURCE_DIR}/quickjs-atom-patch.cmake")
     ooidget_patch_quickjs_atom(qjs "${quickjs_SOURCE_DIR}")
-    add_library(ooidget_core ${OOIDGET_LIBRARY_KIND} Core.cpp Extensions.cpp Layout.cpp Arrange.cpp OoidgetExpr.cpp Motion.cpp SvgWrite.cpp WidgetScript.cpp SpacingAudit.cpp)
+    add_library(ooidget_core ${OOIDGET_LIBRARY_KIND} Core.cpp EditWrap.cpp Extensions.cpp Layout.cpp Arrange.cpp OoidgetExpr.cpp Motion.cpp SvgWrite.cpp WidgetScript.cpp SpacingAudit.cpp)
     target_include_directories(ooidget_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_features(ooidget_core PUBLIC cxx_std_20)
     target_link_libraries(ooidget_core PUBLIC nlohmann_json::nlohmann_json ooidget_glyphink PRIVATE qjs)
@@ -98,7 +98,7 @@ if(OOIDGET_CORE_TESTS AND OOIDGET_CORE_SCRIPT)
     # The core alone, nothing drawn
     add_executable(ooidget_core_tests tests/Authoring_test.cpp tests/AuthoringSvg_test.cpp tests/Core_test.cpp tests/WidgetScriptValues_test.cpp tests/SvgSubset_test.cpp
         tests/DitherStopBorrow_test.cpp tests/ScriptScope_test.cpp tests/Arrange_test.cpp tests/Conformance_test.cpp tests/Extensions_test.cpp
-        tests/Plugins_test.cpp tests/ComponentResolve_test.cpp tests/Script_test.cpp tests/VectorPath_test.cpp tests/VectorPathSet_test.cpp tests/SpscLatestValue_test.cpp)
+        tests/Plugins_test.cpp tests/ComponentResolve_test.cpp tests/Script_test.cpp tests/VectorPath_test.cpp tests/VectorPathSet_test.cpp tests/SpscLatestValue_test.cpp tests/Multiline_test.cpp tests/EditWrap_test.cpp)
     ooidget_link_libraries(ooidget_core_tests PRIVATE ooidget_core ooidget_plugins Catch2::Catch2WithMain)
     # Small cross-runtime geometry probe: no window or application dependency.
     add_executable(ooidget_core_phase_probe tests/CorePhaseTrace_probe.cpp tests/CountingAlloc.cpp)

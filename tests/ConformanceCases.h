@@ -285,6 +285,8 @@ struct Scene {
         }
         if (s.contains("wheel")) core.wheel(s["wheel"][0].get<float>(), s["wheel"][1].get<float>(), s["wheel"][2].get<float>(), now);
         if (s.contains("key")) core.key(sceneKey(s["key"]), now);
+        if (s.contains("text"))   // (typed: each UTF-16 unit in turn, as a keyboard's text input arrives)
+            for (const wchar_t ch : ooidget::render::wide(s["text"].get<std::string>())) core.character(ch, now);
         if (s.contains("apply")) core.applyPatch(s["apply"]);
     }
     // a step's children's boxes (laid out afresh), state and absent state members against the case's: what differs, or ""

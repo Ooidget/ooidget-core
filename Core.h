@@ -4,6 +4,7 @@
 // needs from outside comes through the named ports below. OoidgetHost.h is this core with a Canvas renderer on top, and
 // describes the format.
 #include "DrawList.h"
+#include "EditWrap.h"
 #include "GlyphInk.h"
 #include "Layout.h"
 #include "Motion.h"
@@ -313,9 +314,15 @@ protected:
         bool fresh = false;   // (just begun: the first digit typed starts a new number)
         bool free = false;   // (free text - "input": { "text": true }: any characters, no mask)
         double since = 0;   // (the caret's blink restarted: as editing begins, at each key, click, change)
-        float placeX = -1;   // (a click's x: the caret put there once its glyphs are laid out - an empty field's too)
+        float placeX = -1, placeY = -1;   // (a click's place: the caret put there once its glyphs are laid out - an empty field's too)
         float scrollX = 0;   // horizontal viewport of a clipped input, never document state
         float emptyX = 0;   // (an empty field: where its caret stands)
+        // a multi-line input's (layers.md: "multiline"): Up and Down's goal x, as the caret's x from the box's left - none
+        // until one is pressed -, the caret at a word-broken line's end rather than the next one's start, the caret moved
+        // since its view last scrolled to it
+        bool multiline = false;
+        float goalX = -1;
+        bool upstream = false, reveal = false;
         struct Snap {
             std::string text;
             int caret = 0, anchor = 0;
@@ -336,6 +343,9 @@ protected:
     void beginEdit(const Node& n, size_t layer);
     void endEdit(bool commit);
     int placeAt(float x) const;
+    void placeCaret(float x, float y);   // (the caret where the pointer is: along the line, a multi-line input's by its line too)
+    void placeClick(float x, float y);   // (an edit begun by a click: the caret there - at once where the text is laid out)
+    void selectWord();
     void typeDigit(char d);
     void erase(bool forward);
     void clearSelection();
@@ -790,6 +800,7 @@ protected:
     void evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops);
     void evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
+    void evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, DrawOp& head, DrawOps& ops);
 
     // accessibility's stages (Core.cpp): a node's entry - its name, its aria states, a text field's text, its parts
     json accessibleOf(const Node& n) const;
@@ -850,6 +861,7 @@ protected:
     // key's stages (Core.cpp): with nothing edited, a held key's, a shortcut, Tab, the focused part's and up; editing, the
     // caret, erasing, done or given up, a shortcut
     struct KeyOffer;
+    KeyOffer keyOffer(const KeyEvent& e, bool ctrl) const;   // (its name empty: a key no DOM name names)
     bool keyToParts(const KeyEvent& e, bool ctrl);
     bool heldKeyTaken(const KeyOffer& k);
     std::optional<bool> shortcutKey(const KeyOffer& k);
@@ -858,8 +870,13 @@ protected:
     bool keyEditsInput(const Node& n, const KeyOffer& k);
     bool keyToFocused(const KeyOffer& k);
     bool editKey(const KeyEvent& e, bool ctrl, double nowMs);
+    bool keyPastEdit(const KeyEvent& e, bool ctrl);
+    void insertFree(const std::string& s);
     int caretStep(bool forward, bool ctrl) const;
     bool caretKey(int vk, bool shift, bool ctrl);
+    struct Wrapped;
+    std::optional<int> wrappedCaretKey(int vk, bool ctrl);
+    int verticalTarget(Wrapped& w, int lines);
     void eraseKey(bool forward, bool ctrl);
     bool editShortcut(int vk, bool shift, double nowMs);
 
@@ -874,6 +891,7 @@ protected:
     // shift, an edit's glyphs, scroll, selection and caret, and each glyph's op
     struct RunsPass;
     json editRunTexts(size_t nr) const;
+    void runStyles(RunsPass& p);
     void measureRuns(RunsPass& p, const json& texts);
     bool caretShown();
     void emptyFieldCaret(RunsPass& p);
@@ -884,6 +902,44 @@ protected:
     void editFills(RunsPass& p);
     void editGlyphs(RunsPass& p);
     void glyphOps(RunsPass& p);
+
+    // A multi-line input's text in lines (EditWrap.h) as last laid out, in the style it is measured in - its first run's:
+    // the layer's, the run's own over it -, its box, line pitch and scroll, and the state keys its scroll and content height
+    // are written to. Kept by its node's path and layer: a click places the caret by it, keys move the caret along it
+    struct Wrapped {
+        wrap::Layout layout;
+        json style;
+        uint64_t styleKey = 0;   // (its style and size, hashed: another measures every paragraph again)
+        float size = 12, spacing = 0, gap = 0;
+        bool bold = false, optical = false;
+        TextMeasure::Line metrics;
+        Rect box, in;
+        float pitch = 0, scroll = 0;
+        std::string align, scrollKey, heightKey;
+        std::string path;   // (its node's, and its layer's index: kept while that is a multi-line input in the tree)
+        size_t layer = 0;
+        float lineLeft(const wrap::Line& l) const;   // (where a line starts across the box, as aligned)
+        float lineTop(size_t i) const { return in.y + (float)i * pitch - scroll; }
+        float contentHeight() const { return (float)layout.lines().size() * pitch; }
+    };
+    std::unordered_map<std::string, Wrapped> wrapped_;
+    std::vector<std::pair<std::string, json>> viewWrites_;   // (what the frame's multi-line inputs write to their state after it)
+    Wrapped* editWrap();   // (the edit's, laid out for its text as it is now; null: not laid out yet)
+    void pruneWrapped();
+    bool wheelEdit(float x, float y, float notches);
+    std::optional<bool> wheelToHandler(const Node* n, float x, float y, float notches);
+    bool wheelToScroll(const Node* n, float notches);
+    void measurePara(const Wrapped& w, wrap::Para& para) const;
+    void layOutWrapped(Wrapped& w, std::string_view text);
+    // evalRuns' multi-line stages (Core.cpp): the style, the text in lines, the view scrolled, each line's glyphs in sight,
+    // an edit's selection and caret
+    RunsOp evalWrapped(RunsPass& p, const json& texts);
+    void wrapStyle(Wrapped& w, const RunsPass& p);
+    void wrapScroll(Wrapped& w, const RunsPass& p);
+    void wrappedGlyphs(RunsPass& p, const Wrapped& w);
+    void wrappedFills(RunsPass& p, const Wrapped& w);
+    void wrappedCaret(RunsPass& p, const Wrapped& w);
+    wrap::Caret caretOf() const { return { (uint32_t)edit_.caret, edit_.upstream }; }
 };
 
 }

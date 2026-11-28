@@ -687,22 +687,47 @@ void runFills(std::string& out, const RunsOp& r, float z)
                (f.radius != 0 ? " rx=\"" + svgNum(f.radius / z) + "\"" : std::string()) + " fill=\"" + hex(f.rgb) + "\"" + (f.alpha != 1 ? " opacity=\"" + svgNum(f.alpha) + "\"" : std::string()) +
                "/>";
 }
-// a run's glyphs, each a text of its own in its run's style, appended to out
+// (a run's glyphs' attributes after their size: weight - its own, else bold's or normal's -, stretch and axes; made once a run)
+std::string runAttributes(const json& st, bool bold)
+{
+    const auto w = st.find("weight");
+    const int weight = w != st.end() && w->is_number() && w->get<int>() ? w->get<int>() : bold ? detail::boldWeight : detail::normalWeight;
+    const std::string axes = axesStyle(st.value("axes", json()));
+    return "\" font-weight=\"" + std::to_string(weight) + "\" font-stretch=\"" + stretchOf(st.value("stretch", json())) + "\"" + (axes.empty() ? std::string() : " style=\"" + axes.substr(1) + "\"") +
+           " fill=\"";
+}
+// a run's glyphs, each a text of its own in its run's style, appended to out - its family and attributes worked out once
+// for each run and weight, not each glyph (a text area's thousands of glyphs)
 void runGlyphs(std::string& out, const RunsOp& r, float z)
 {
+    const json none = json::object();
+    std::vector<std::string> families(r.styles.size() + 1), attributes[2];
+    for (auto& a : attributes) a.resize(r.styles.size() + 1);
     for (size_t i = 0; i < r.glyphs.size();) {   // (a surrogate pair: one glyph)
         const auto& g = r.glyphs[i];
         const size_t n = (((unsigned)g.ch & 0xfc00) == 0xd800 && i + 1 < r.glyphs.size()) ? 2 : 1;
         std::wstring ch;
         for (size_t k = 0; k < n; ++k) ch += r.glyphs[i + k].ch;
         i += n;
-        const json st = g.run < r.styles.size() ? r.styles[g.run] : json::object();
-        const int weight = st.contains("weight") && st["weight"].is_number() && st["weight"].get<int>() ? st["weight"].get<int>() : g.bold ? detail::boldWeight : detail::normalWeight;
-        const std::string font = st.value("font", json()).is_string() ? st["font"].get<std::string>() : std::string();
-        const std::string axes = axesStyle(st.value("axes", json()));
-        out += "<text x=\"" + svgNum(g.at.x / z) + "\" y=\"" + svgNum(g.baseline / z) + "\" font-family=\"" + familyAttr(font) + "\" font-size=\"" + svgNum(g.size / z) + "\" font-weight=\"" +
-               std::to_string(weight) + "\" font-stretch=\"" + stretchOf(st.value("stretch", json())) + "\"" + (axes.empty() ? std::string() : " style=\"" + axes.substr(1) + "\"") + " fill=\"" +
-               hex(g.ink) + "\">" + esc(narrow(ch)) + "</text>";
+        const size_t run = std::min(g.run, r.styles.size());
+        const json& st = run < r.styles.size() ? r.styles[run] : none;
+        std::string& family = families[run];
+        if (family.empty()) family = familyAttr(st.value("font", json()).is_string() ? st["font"].get<std::string>() : std::string());
+        std::string& rest = attributes[g.bold][run];
+        if (rest.empty()) rest = runAttributes(st, g.bold);
+        out += "<text x=\"";
+        out += svgNum(g.at.x / z);
+        out += "\" y=\"";
+        out += svgNum(g.baseline / z);
+        out += "\" font-family=\"";
+        out += family;
+        out += "\" font-size=\"";
+        out += svgNum(g.size / z);
+        out += rest;
+        out += hex(g.ink);
+        out += "\">";
+        out += esc(narrow(ch));
+        out += "</text>";
     }
 }
 }

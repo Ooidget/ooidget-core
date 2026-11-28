@@ -72,7 +72,7 @@ value moved. Tested in `Core_test.cpp` ("layer runs: a hidden layer draws nothin
 
 The pages are copies in `tests/perf` (`node tools/perf-fixtures.mjs` copies them again on purpose): the website's knob and Acid
 test with their modules. Generated pages stress the rest: 64 levels deep, 400 parts, 6000
-tokens.
+tokens, and a 50 KB chapter typed into (`chapter.*`: each keystroke's time, allocations and glyphs measured - docs/multiline-input.md).
 
 ## The counters
 
