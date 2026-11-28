@@ -48,10 +48,14 @@ const frameCuts = new Map()
 function cutFrames (root) {
   for (const im of root.querySelectorAll('image[data-frames]')) {
     const src = im.getAttribute('data-src'), n = +im.getAttribute('data-frames'), at = +im.getAttribute('data-frame'), key = `${src}|${at}|${n}`, cut = frameCuts.get(key)
-    if (typeof cut === 'string') { if (im.getAttribute('href') !== cut) { im.setAttribute('href', cut); im.setAttribute('height', '1') } if (im.parentNode.getAttribute('viewBox') !== '0 0 1 1') im.parentNode.setAttribute('viewBox', '0 0 1 1'); continue }
+    if (typeof cut === 'object') {   // (the frame cut out, in its own pixels: the strip's preserveAspectRatio - its fit - keeps its proportions)
+      if (im.getAttribute('href') !== cut.url) { im.setAttribute('href', cut.url); im.setAttribute('width', cut.w); im.setAttribute('height', cut.h) }
+      if (im.parentNode.getAttribute('viewBox') !== cut.view) im.parentNode.setAttribute('viewBox', cut.view)
+      continue
+    }
     if (cut) continue
     frameCuts.set(key, true); const pic = new Image(); pic.crossOrigin = 'anonymous'
-    pic.onload = () => { const h = pic.naturalHeight / n, c = document.createElement('canvas'); c.width = pic.naturalWidth; c.height = Math.max(1, Math.round(h)); c.getContext('2d').drawImage(pic, 0, at * h, pic.naturalWidth, h, 0, 0, c.width, c.height); frameCuts.set(key, c.toDataURL()); cutFrames(document) }   // (every image of it shown now - the elements may have been written again while it loaded)
+    pic.onload = () => { const h = pic.naturalHeight / n, c = document.createElement('canvas'); c.width = pic.naturalWidth; c.height = Math.max(1, Math.round(h)); c.getContext('2d').drawImage(pic, 0, at * h, pic.naturalWidth, h, 0, 0, c.width, c.height); frameCuts.set(key, { url: c.toDataURL(), w: c.width, h: c.height, view: `0 0 ${c.width} ${c.height}` }); cutFrames(document) }   // (every image of it shown now - the elements may have been written again while it loaded)
     pic.onerror = () => frameCuts.delete(key); pic.src = src
   }
 }

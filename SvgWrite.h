@@ -64,11 +64,13 @@ std::string svgShapeGroup(float zoom, float turn, float cx, float cy, float opac
 std::string svgBackdrop(const nlohmann::json& effect, const std::vector<float>& screen, float zoom, const std::string& id, const std::string& scene,
                         float pixelScale = 0);   // (pixelScale: device pixels a unit - refraction's map made on them)
 
-// what only the page can answer of text: a line's width, a font's baseline under the line box's centre (per unit of size)
+// what only the page can answer of text: a line's width, a font's baseline under the line box's centre and the line box's
+// height - its ascent and descent - (each per unit of size)
 struct SvgMeasure {
     virtual ~SvgMeasure() = default;
     virtual double width(const std::string& css, const std::string& text) = 0;
     virtual double baseBelow(const std::string& css) = 0;
+    virtual double lineBox(const std::string& css) = 0;
 };
 
 struct SvgHostHooks { bool slot = false, primitive = false, use = false; };   // (the page draws these itself)
@@ -100,6 +102,7 @@ private:
     std::string host(const HostOp&, const DrawOp& op, const DrawNode& node, const std::string& id, std::vector<Host>& hosts);   // (a host's op: a painter's calls, a placeholder, or its own drawing)
     std::string shape(const ShapeOp&, const std::string& id);
     std::string text(const TextOp&, const nlohmann::json& layer, float zoom);
+    double lineBaseline(TextOp::VAlign valign, double y, double bh, double size, int weight, const std::string& css);
     std::string runs(const RunsOp&, float zoom);
     std::string svg(const SvgOp&, const Rect&, const std::string& id);
     std::string image(const ImageOp&, const Rect&);

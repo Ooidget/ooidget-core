@@ -160,10 +160,12 @@ inline void svgFontAxes(SvgText& st, const std::string& sty)
 inline void applySvgTextStyle(SvgTextStyle& y, const std::string& tag)
 {
     SvgText& st = y.st;
-    if (const std::string v = svgAttr(tag, "fill"); !v.empty() && !hexOf(json(v)).empty()) {
-        st.fill = colourOf(json(v), st.fill);
-        y.fillAlpha = alphaOf(json(v));
-    }
+    if (const std::string v = svgAttr(tag, "fill"); !v.empty())
+        if (const std::string h = hexOf(json(v)); !h.empty()) {   // (read once: its rgb and its alpha)
+            const auto [rgb, alpha] = colourAndAlphaOf(json(h), st.fill);
+            st.fill = rgb;
+            y.fillAlpha = alpha;
+        }
     y.fillOpacity = svgNumber(tag, "fill-opacity", y.fillOpacity);
     st.alpha = y.fillAlpha * y.fillOpacity;
     st.size = svgNumber(tag, "font-size", st.size);

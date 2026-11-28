@@ -24,6 +24,8 @@ EM_JS(void, oo_port_line, (float size, int bold, float* out), {
 });
 EM_JS(double, oo_port_text_width, (const char* css, const char* text), { return Module.ooidgetPorts.textWidth(UTF8ToString(css), UTF8ToString(text)) });
 EM_JS(double, oo_port_base_below, (const char* css), { return Module.ooidgetPorts.baseBelow(UTF8ToString(css)) });
+// (a page's measure from before lineBox: Inter's line box, the core's own estimate)
+EM_JS(double, oo_port_line_box, (const char* css), { return Module.ooidgetPorts.lineBox ? Module.ooidgetPorts.lineBox(UTF8ToString(css)) : (1984 + 494) / 2048 });
 EM_JS(void, oo_port_clip, (const char* text), { Module.ooidgetPorts.clipboardSet ?.(UTF8ToString(text)) });
 // (a procedural field's picture, the page's to make: its URL, a string the core frees; null while it is not ready, or the page makes none)
 EM_JS(char*, oo_port_field, (const char* field, int w, int h, float density), {
@@ -69,6 +71,7 @@ BrowserMeasure browserMeasure;
 struct BrowserSvgMeasure final : SvgMeasure {
     double width(const std::string& css, const std::string& text) override { return oo_port_text_width(css.c_str(), text.c_str()); }
     double baseBelow(const std::string& css) override { return oo_port_base_below(css.c_str()); }
+    double lineBox(const std::string& css) override { return oo_port_line_box(css.c_str()); }
 };
 BrowserSvgMeasure browserSvgMeasure;
 int nextInstance = 0;

@@ -4625,3 +4625,196 @@ TEST_CASE("text antialiasing is a per-layer visual parameter", "[core][fidelity]
     def["layers"][1]["textAntialias"] = "unknown";
     CHECK_THROWS_AS(flags(true), std::runtime_error);
 }
+
+TEST_CASE("draw list: text as UTF-8, a surrogate pair one code point, a lone surrogate replaced", "[core][drawlist]")
+{
+    using ooidget::render::narrow;
+    using ooidget::render::wide;
+    const std::string text = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80";   // (a, e acute, the euro sign, a face past the basic plane)
+    CHECK(narrow(wide(text)) == text);
+    CHECK(narrow(std::wstring{ (wchar_t)0xD83D, (wchar_t)0xDE00 }) == "\xF0\x9F\x98\x80");
+    CHECK(narrow(std::wstring{ (wchar_t)0xD800, L'x' }) == "\xEF\xBF\xBDx");
+    CHECK(narrow(std::wstring{ (wchar_t)0xDC00 }) == "\xEF\xBF\xBD");
+}
+
+TEST_CASE("draw list: a computed fragment has the widget's defs and its layer's turn, as a given one has; its text where the turn puts it", "[core][drawlist][svg]")
+{
+    const json def = json::parse(R"J({ "size": [10, 10], "defs": "<linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#ffffff\"/></linearGradient>",
+        "layers": [{ "svgExpr": "'<rect width=\"10\" height=\"10\" fill=\"url(#g)\"/><text x=\"5\" y=\"2\">A</text>'", "box": [0, 0, 10, 10], "rotate": 90 }] })J");
+    Headless t(def, 10, 10);
+    for (int frame = 0; frame < 3; ++frame) {   // (the same op every frame, its text gone live after the first or not)
+        CAPTURE(frame);
+        const json ops = ooidget::toJson(t.frame())["ops"];
+        REQUIRE(ops.size() == 1);
+        const std::string doc = ops[0]["svg"];
+        CHECK(doc.find("<linearGradient id=\"g\">") != std::string::npos);
+        CHECK(doc.find("rotate(90 5 5)") != std::string::npos);
+        REQUIRE(ops[0]["texts"].size() == 1);
+        CHECK(ops[0]["texts"][0]["x"].get<double>() == Catch::Approx(8).margin(1e-4));   // ((5, 2) a quarter turn clockwise about (5, 5))
+        CHECK(ops[0]["texts"][0]["y"].get<double>() == Catch::Approx(5).margin(1e-4));
+    }
+}
+
+TEST_CASE("draw list: the page's writer composites what the core now gives - an image's blend, a use layer's blend and opacity", "[core][drawlist][svg]")
+{
+    const json def = json::parse(R"J({ "size": [100, 50], "layers": [
+        { "image": "plate.png", "blend": "multiply" },
+        { "use": "dot", "box": [50, 0, 50, 50], "blend": "overlay", "opacity": 0.5 }] })J");
+    Headless t(def, 100, 50);
+    t.kids["dot"] = { { "size", { 10, 10 } }, { "layers", kBoxLayer } };
+    const ooidget::Frame f = t.frame();
+    ooidget::SvgWriter w;
+    std::vector<ooidget::SvgWriter::Host> hosts;
+    const std::string m = w.nodeMarkup(f.roots.at(0), "n", hosts);
+    const size_t image = m.find("<image "), multiply = m.find("mix-blend-mode:multiply"), overlay = m.find("mix-blend-mode:overlay"), faint = m.find("opacity=\"0.5\"");
+    CHECK(multiply < image);
+    CHECK(image != std::string::npos);
+    CHECK(overlay < faint);
+    CHECK(faint != std::string::npos);
+}
+
+TEST_CASE("zIndex: the pointer takes siblings in the order they are drawn", "[core][input][zindex]")
+{
+    const json def = { { "size", { 100, 20 } },
+                       { "children", json::array({ { { "use", "top" }, { "frame", { { "l", 0 }, { "t", 0 }, { "w", 60 }, { "h", 20 } } } },
+                                                   { { "use", "under" }, { "frame", { { "l", 40 }, { "t", 0 }, { "w", 60 }, { "h", 20 } } } } }) } };
+    Headless t(def, 100, 20);
+    t.kids["top"] = { { "size", { 60, 20 } }, { "layers", kBoxLayer }, { "state", { { "z", 1 } } }, { "zIndex", "s.z" } };
+    t.kids["under"] = { { "size", { 60, 20 } }, { "layers", kBoxLayer } };
+    const json ops = ooidget::toJson(t.frame())["ops"];
+    REQUIRE(ops.size() == 2);
+    CHECK(ops[0]["path"] == "1");
+    CHECK(ops[1]["path"] == "0");
+    std::string path;
+    REQUIRE(t.core.hit(50, 10, path));
+    CHECK(path == "0");
+    REQUIRE(t.core.hit(80, 10, path));
+    CHECK(path == "1");
+}
+
+TEST_CASE("colours as the core reads them, for every renderer: hex, the named colours, rgb(), hsl(), oklch(), color-mix()", "[core][colour]")
+{
+    using ooidget::render::alphaOf;
+    using ooidget::render::colourOf;
+    constexpr uint32_t none = 0x123456;
+    CHECK(colourOf(json("#336699"), none) == 0x336699);
+    CHECK(colourOf(json("#369"), none) == 0x336699);
+    CHECK(colourOf(json("red"), none) == 0xff0000);
+    CHECK(colourOf(json("RebeccaPurple"), none) == 0x663399);
+    CHECK(colourOf(json("rgb(255 128 0)"), none) == 0xff8000);
+    CHECK(colourOf(json("rgba(0, 0, 255, 0.5)"), none) == 0x0000ff);
+    CHECK(alphaOf(json("rgba(0, 0, 255, 0.5)")) == Catch::Approx(128 / 255.f));
+    CHECK(colourOf(json("hsl(120 100% 50%)"), none) == 0x00ff00);
+    CHECK(colourOf(json("oklch(1 0 0)"), none) == 0xffffff);
+    CHECK(colourOf(json("color-mix(in srgb, #ff0000, #0000ff)"), none) == 0x800080);
+    CHECK(alphaOf(json("transparent")) == 0);
+    for (const json& no : { json("$key"), json("{color.accent}"), json("nonsense"), json("#12"), json(3), json() }) {
+        CAPTURE(no.dump());
+        CHECK(colourOf(no, none) == none);
+    }
+}
+
+namespace {
+// an op as the page's writer writes it, in a node at zoom 1
+std::string pageMarkup(ooidget::DrawOp op)
+{
+    ooidget::SvgWriter w;
+    std::vector<ooidget::SvgWriter::Host> hosts;
+    return w.opMarkup(op, ooidget::DrawNode{}, "x", hosts);
+}
+double attrOf(const std::string& markup, const std::string& name)
+{
+    const size_t at = markup.find(" " + name + "=\"");
+    REQUIRE(at != std::string::npos);
+    return std::stod(markup.substr(at + name.size() + 3));
+}
+}
+
+TEST_CASE("the page's writer: a text's line where its valign puts it, its colour as the core reads it, its opacity", "[core][svg][text]")
+{
+    ooidget::TextOp t;
+    t.box = { 0, 0, 100, 100 };
+    t.text = L"Hg";
+    t.size = 10;
+    ooidget::DrawOp op;
+    op.layer = { { "color", "rgb(255 0 0)" } };
+    // (no page measure: Inter's line box, its ascent 1984 and descent 494 of 2048)
+    constexpr double box = (1984. + 494.) / 2048 * 10, below = (1984. - 494.) / 2 / 2048 * 10;
+    for (const auto& [valign, baseline] : { std::pair{ ooidget::TextOp::VAlign::Top, box / 2 + below }, std::pair{ ooidget::TextOp::VAlign::Middle, 50 + below },
+                                            std::pair{ ooidget::TextOp::VAlign::Bottom, 100 - box / 2 + below } }) {
+        t.valign = valign;
+        op.as = t;
+        const std::string m = pageMarkup(op);
+        CAPTURE(m);
+        CHECK(attrOf(m, "y") == Catch::Approx(baseline).margin(1e-3));
+        CHECK(m.find("fill=\"#ff0000\"") != std::string::npos);
+        CHECK(m.find("opacity=") == std::string::npos);
+    }
+    t.opacity = .25f;
+    op.as = t;
+    CHECK(attrOf(pageMarkup(op), "opacity") == Catch::Approx(.25));
+    t.wrap = true;
+    for (const auto& [valign, css] : { std::pair{ ooidget::TextOp::VAlign::Top, "flex-start" }, std::pair{ ooidget::TextOp::VAlign::Bottom, "flex-end" } }) {
+        t.valign = valign;
+        op.as = t;
+        CHECK(pageMarkup(op).find(std::string("justify-content: ") + css) != std::string::npos);
+    }
+}
+
+TEST_CASE("the page's writer: runs at their opacity, an image fitted as its fit says", "[core][svg]")
+{
+    ooidget::RunsOp r;
+    r.fills.push_back({ { 0, 0, 10, 10 }, 0xffffff, 1, 0 });
+    r.opacity = .5f;
+    ooidget::DrawOp op;
+    op.as = r;
+    CHECK(pageMarkup(op).rfind("<g opacity=\"0.5\">", 0) != std::string::npos);
+    op.rect = { 0, 0, 40, 20 };
+    for (const auto& [fit, aspect] : { std::pair{ "fill", "none" }, std::pair{ "contain", "xMidYMid meet" }, std::pair{ "cover", "xMidYMid slice" } }) {
+        for (const int frames : { 1, 4 }) {
+            CAPTURE(fit, frames);
+            op.as = ooidget::ImageOp{ "p.png", 0, frames, 1, fit };
+            CHECK(pageMarkup(op).find(std::string("preserveAspectRatio=\"") + aspect + "\"") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("the core gives a text op its opacity and valign, a runs op its opacity", "[core][drawlist][text]")
+{
+    const json def = json::parse(R"J({ "size": [100, 40], "state": { "o": 0.25 }, "layers": [
+        { "text": "'a'", "opacityExpr": "s.o", "valign": "bottom" },
+        { "text": "'b'", "wrap": true },
+        { "text": "'c'", "valign": "center" },
+        { "runs": [{ "text": "'d'" }], "opacity": 0.5 }] })J");
+    Headless t(def, 100, 40);
+    const ooidget::Frame f = t.frame();
+    std::vector<const ooidget::DrawOp*> ops;
+    for (const auto& s : *f.roots.at(0).body)
+        for (const auto& op : *s.ops) ops.push_back(&op);
+    for (const auto& s : f.roots.at(0).text)
+        for (const auto& op : *s.ops) ops.push_back(&op);
+    std::sort(ops.begin(), ops.end(), [](const auto* a, const auto* b) { return a->layerIndex < b->layerIndex; });
+    REQUIRE(ops.size() == 4);
+    const auto& a = std::get<ooidget::TextOp>(ops[0]->as);
+    CHECK(a.opacity == Catch::Approx(.25));
+    CHECK(a.valign == ooidget::TextOp::VAlign::Bottom);
+    CHECK(std::get<ooidget::TextOp>(ops[1]->as).valign == ooidget::TextOp::VAlign::Top);
+    CHECK(std::get<ooidget::TextOp>(ops[2]->as).valign == ooidget::TextOp::VAlign::Middle);
+    CHECK(std::get<ooidget::RunsOp>(ops[3]->as).opacity == Catch::Approx(.5));
+}
+
+TEST_CASE("zIndex: a list reordered, its count kept - the pointer takes its items by their zIndex before the next frame", "[core][input][zindex]")
+{
+    const json def = json::parse(R"J({ "size": [100, 20], "state": { "items": [{ "z": 1, "x": 0 }, { "z": 0, "x": 40 }] },
+        "children": [{ "use": "item", "each": "items", "bindItem": { "z": "z", "x": "x" }, "frameItem": { "l": "s.x", "t": 0, "w": 60, "h": 20 } }] })J");
+    Headless t(def, 100, 20);
+    t.kids["item"] = { { "size", { 60, 20 } }, { "state", { { "z", 0 }, { "x", 0 } } }, { "layers", kBoxLayer }, { "zIndex", "s.z" } };
+    t.frame();
+    std::string path;
+    REQUIRE(t.core.hit(50, 10, path));
+    CHECK(path == "0.0");   // (the raised one, over the other where they overlap)
+    t.core.state["items"] = json::parse(R"J([{ "z": 0, "x": 40 }, { "z": 1, "x": 0 }])J");   // (swapped: the raised one now the second)
+    t.core.layoutAt(t.def, { 0, 0, t.w, t.h }, [&](const std::string& n) -> const json* { return t.kids.contains(n) ? &t.kids[n] : nullptr; }, 1, 1, t.now + 16);
+    REQUIRE(t.core.hit(50, 10, path));
+    CHECK(path == "0.1");
+}

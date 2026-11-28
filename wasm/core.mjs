@@ -17,7 +17,7 @@ const cssFamily = font => font ? `${familyList(font)}, Inter, system-ui, sans-se
 // The browser's measuring: what a canvas says of a font, kept (a glyph at a size is asked once)
 export function browserMeasure () {
   const ctx = (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1) : document.createElement('canvas')).getContext('2d')
-  const inks = new Map(), lines = new Map(), below = new Map()
+  const inks = new Map(), lines = new Map(), below = new Map(), boxes = new Map()
   const plain = (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1) : document.createElement('canvas')).getContext('2d')   // (the markup's text: no stretch set)
   let font = '', weight = 0, stretch = '', family = ''
   const fontOf = (size, bold) => `${weight || (bold ? 600 : 400)} ${size}px ${cssFamily(family || font)}`
@@ -47,8 +47,13 @@ export function browserMeasure () {
       if (k === undefined) { plain.font = css; const m = plain.measureText('Hg'); k = m.fontBoundingBoxAscent != null ? (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2 / 100 : (1984 - 494) / 2 / 2048; below.set(css, k) }
       return k
     },
+    lineBox (css) {   // (the line box's height, ascent and descent, per unit of size: a text's line placed at the top or the bottom of its box)
+      let k = boxes.get(css)
+      if (k === undefined) { plain.font = css; const m = plain.measureText('Hg'); k = m.fontBoundingBoxAscent != null ? (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) / 100 : (1984 + 494) / 2048; boxes.set(css, k) }
+      return k
+    },
     clipboardSet (text) { globalThis.navigator?.clipboard?.writeText(text).catch(() => {}) },
-    clear () { inks.clear(); lines.clear(); below.clear() }   // (fonts loaded: what was asked of the fallback no longer holds)
+    clear () { inks.clear(); lines.clear(); below.clear(); boxes.clear() }   // (fonts loaded: what was asked of the fallback no longer holds)
   }
 }
 

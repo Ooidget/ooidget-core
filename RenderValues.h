@@ -3,7 +3,9 @@
 // alpha, flat fills, and a JSON value's hash.
 // Shared by the core and every renderer of its draw list (the native canvas's host, the page's SVG), so that each reads
 // these as the others do.
+#include "TextDefaults.h"
 #include "Hash.h"
+#include "Values.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -62,33 +64,68 @@ inline std::wstring wide(const std::string& s)   // (UTF-8 to UTF-16: a byte tha
     }
     return w;
 }
-// a colour's hex as CSS reads it - "#rgb", "#rgba", "#rrggbb", "#rrggbbaa": its rgb, and its alpha (0..1) apart
+// a code point appended in UTF-8
+inline void appendUtf8(std::string& o, uint32_t c)
+{
+    if (c < 0x80) o += (char)c;
+    else if (c < 0x800) {
+        o += (char)(0xC0 | c >> 6);
+        o += (char)(0x80 | (c & 63));
+    } else if (c < 0x10000) {
+        o += (char)(0xE0 | c >> 12);
+        o += (char)(0x80 | ((c >> 6) & 63));
+        o += (char)(0x80 | (c & 63));
+    } else {
+        o += (char)(0xF0 | c >> 18);
+        o += (char)(0x80 | ((c >> 12) & 63));
+        o += (char)(0x80 | ((c >> 6) & 63));
+        o += (char)(0x80 | (c & 63));
+    }
+}
+// UTF-16 to UTF-8, wide()'s inverse: a surrogate pair one code point (a 32-bit wchar_t's code point past the basic plane
+// taken as it is); a lone surrogate, or what is no code point, which UTF-8 cannot hold, U+FFFD
+inline std::string narrow(std::wstring_view w)
+{
+    constexpr uint32_t replacement = 0xFFFD, past = 0x110000;
+    std::string o;
+    o.reserve(w.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        uint32_t c = (uint32_t)w[i];
+        if ((c & 0xFFFFFC00) == 0xD800 && i + 1 < w.size() && ((uint32_t)w[i + 1] & 0xFFFFFC00) == 0xDC00) c = 0x10000 + ((c - 0xD800) << 10) + ((uint32_t)w[++i] - 0xDC00);
+        else if ((c & 0xFFFFF800) == 0xD800 || c >= past) c = replacement;
+        appendUtf8(o, c);
+    }
+    return o;
+}
+// a colour's hex - "#rrggbb", or "#rrggbbaa" when not opaque - as the core reads a colour (Values.h's colourHex: hex, a
+// named colour, rgb(), hsl(), oklch(), oklab(), color-mix()): its rgb, and its alpha (0..1) apart. "" when it is no colour
 inline std::string hexOf(const json& j)
 {
     if (!j.is_string()) return {};
-    std::string s = j;
-    if ((s.size() == 4 || s.size() == 5) && s[0] == '#') {
+    const std::string& s = j.get_ref<const std::string&>();
+    const bool hex = !s.empty() && s[0] == '#' && s.find_first_not_of("0123456789abcdefABCDEF", 1) == std::string::npos;
+    if (hex && (s.size() == 7 || s.size() == 9)) return s;   // (most colours: as written)
+    if (hex && (s.size() == 4 || s.size() == 5)) {   // (#rgb, #rgba: each digit twice)
         std::string w = "#";
-        for (size_t i = 1; i < s.size(); ++i) {
-            w += s[i];
-            w += s[i];
-        }
-        s = w;
+        for (size_t i = 1; i < s.size(); ++i) w.append(2, s[i]);
+        return w;
     }
-    if ((s.size() != 7 && s.size() != 9) || s[0] != '#' || s.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos) return {};
-    return s;
+    if (hex || s.empty() || s[0] == '$' || s[0] == '{') return {};   // (no colour, a "$key" or a reference: nothing to read)
+    return ooidget_ui::values::colourHex(s).value_or(std::string());
 }
-inline uint32_t colourOf(const json& j, uint32_t fallback)
+// a colour read once: its rgb - fallback when it is no colour - and its alpha, 1 when it gives none
+struct Colour {
+    uint32_t rgb;
+    float alpha;
+};
+inline Colour colourAndAlphaOf(const json& j, uint32_t fallback)
 {
     const std::string s = hexOf(j);
-    if (s.empty()) return fallback;
-    return (uint32_t)std::stoul(s.substr(1, 6), nullptr, 16);
+    if (s.empty()) return { fallback, 1.f };
+    return { (uint32_t)std::stoul(s.substr(1, 6), nullptr, 16), s.size() == 9 ? std::stoul(s.substr(7), nullptr, 16) / 255.f : 1.f };
 }
-inline float alphaOf(const json& j)
-{
-    const std::string s = hexOf(j);
-    return s.size() == 9 ? std::stoul(s.substr(7), nullptr, 16) / 255.f : 1.f;
-}
+inline uint32_t colourOf(const json& j, uint32_t fallback) { return colourAndAlphaOf(j, fallback).rgb; }
+inline float alphaOf(const json& j) { return colourAndAlphaOf(j, 0).alpha; }
 // a shape's effects all flat colours filling it - most shapes': written colours, no "$key", no gradient - nothing in them
 // to resolve or prepare
 inline bool flatFills(const json& effects)

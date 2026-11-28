@@ -370,6 +370,9 @@ protected:
         const json& view() const;
         float contentW = 0, contentH = 0;   // (its children's extent, its own units, unscrolled)
         bool overlay = false;   // (its entry's "overlay": drawn over everything, hit first)
+        // (its children's indexes as last drawn - by zIndex, the order listed among equals - for the pointer to take them in
+        // the same order; empty while none of them has a zIndex, and once it is built again, until it is drawn: made anew)
+        std::vector<uint32_t> stack;
         uint64_t buildKey = 0;   // (what its subtree was built from: the same, the subtree kept)
         uint64_t referencesFrame = 0;   // (last successful retained-subtree validation)
         uint64_t defKey = 0;   // (its definition and its script: what is compiled of it and known of its layers, by this -
@@ -743,6 +746,9 @@ protected:
     bool reuseEvaluated(const Node& n, std::vector<DrawNode>& out);
     void keepEvaluated(const NodeEval& e, const DrawNode& d, bool passThrough, uint32_t uiReads);
     void evalKids(const Node& n, DrawNode& d, bool passThrough, bool withKids);
+    std::vector<uint32_t> stackOf(const Node& n) const;
+    static const Node& stackedKid(const Node& n, const std::vector<uint32_t>& stack, size_t j);
+    double numberOf(const Node& n, const json& source) const;
     void evalLight(NodeEval& e);
     void evalMotions(NodeEval& e);
     void evalGroup(NodeEval& e, std::vector<DrawNode>& out);
@@ -767,7 +773,7 @@ protected:
     // (a layer's ops, by its kind)
     void evalLayer(LayerPlan& p, size_t i, DrawOps& ops);
     bool layerShown(const LayerPlan& p, size_t i) const;
-    void evalLayerOps(LayerPlan& p, size_t i, DrawOps& ops);
+    void evalLayerOps(LayerPlan& p, size_t i, const json& l, DrawOps& ops);
     bool placedLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     json resolvedLayer(const LayerPlan& p, size_t i);
     static void hostOp(const NodeEval& e, size_t i, const json& l, DrawOps& ops, const char* kind, std::string name, const Rect& at, std::string source = {});

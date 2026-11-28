@@ -5,6 +5,7 @@
 // layer as evaluated, for what a renderer reads that has no field of its own (fonts, input colours).
 #include "Hash.h"
 #include "Rect.h"
+#include "TextDefaults.h"
 #include <nlohmann/json.hpp>
 #include <cstdint>
 #include <memory>
@@ -32,14 +33,16 @@ struct ShapeOp {
     bool closed = true;   // (path Z: fills close implicitly; open strokes follow only the authored segments)
     bool hairline = false;   // (its layer's snap: its strokes on the device's pixels, Snap.h - not turned)
 };
-// Text in its box. Right alignment is placed by whoever draws it, from the text's own width.
+// Text in its box. Right alignment is placed by whoever draws it, from the text's own width; its line box (a wrapped text's
+// lines) at the top, the middle or the bottom of the box, as valign says; the whole drawn at its opacity.
 struct TextOp {
     Rect box;
     std::wstring text;
-    float size = 12;
+    float size = 12, opacity = 1;
     bool bold = false, wrap = false, clip = false;
-    uint32_t ink = 0xffffff;
+    uint32_t ink = render::defaultTextInk;
     enum class Align { Left, Center, Right } align = Align::Left;
+    enum class VAlign { Top, Middle, Bottom } valign = VAlign::Middle;
 };
 // Styled spans on one baseline, each glyph already placed (TextMeasure), and what an edit shows under them.
 struct RunsOp {
@@ -60,7 +63,7 @@ struct RunsOp {
     std::vector<nlohmann::json> styles;
     std::vector<Fill> fills;
     std::vector<Glyph> glyphs;
-    float zoom = 1;
+    float zoom = 1, opacity = 1;   // (its layer's opacity: the whole of it, fills and glyphs, drawn so)
     bool clip = false;
     Rect clipBox;
 };
@@ -68,6 +71,7 @@ struct ImageOp {
     std::string name;
     int frame = 0, frames = 1;
     float opacity = 1;
+    std::string fit = "fill";   // (layers.md's: CSS object-fit, "fill", "contain" or "cover")
 };
 // An SVG document drawn in `rect` at (w, h) units, and the text taken out of it for a text renderer to place.
 struct SvgOp {
@@ -144,7 +148,10 @@ struct Frame {
     bool animating = false;
 };
 
-// The spec's draw list: { ops, skipped, animating }, in design units, groups nested.
+// The version of the spec whose draw list toJson gives (draw-list.md's Versions): its `spec`
+inline constexpr const char* drawListSpec = "0.1";
+// The spec's draw list: { spec, rect, zoom, ops, skipped, animating } - the root's box in the area and its zoom, its ops in
+// design units, groups nested.
 nlohmann::json toJson(const Frame& frame);
 nlohmann::json toJson(const DrawNode& node);
 

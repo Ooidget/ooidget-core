@@ -20,6 +20,7 @@ using json = nlohmann::json;
 using detail::alphaOf;
 using detail::boundsOf;
 using detail::colourOf;
+using detail::narrow;
 using detail::moved;
 using detail::offset;
 using Pts = std::vector<float>;
@@ -93,30 +94,6 @@ std::string attr(std::string_view s)
     }
     return o;
 }
-std::string utf8(std::wstring_view w)   // (UTF-16 units, one to a wchar_t: wide()'s, pairs joined)
-{
-    std::string o;
-    o.reserve(w.size());
-    for (size_t i = 0; i < w.size(); ++i) {
-        unsigned c = (unsigned)w[i];
-        if ((c & 0xfc00) == 0xd800 && i + 1 < w.size() && ((unsigned)w[i + 1] & 0xfc00) == 0xdc00) c = 0x10000 + ((c - 0xd800) << 10) + ((unsigned)w[++i] - 0xdc00);
-        if (c < 0x80) o += (char)c;
-        else if (c < 0x800) {
-            o += (char)(0xC0 | c >> 6);
-            o += (char)(0x80 | (c & 63));
-        } else if (c < 0x10000) {
-            o += (char)(0xE0 | c >> 12);
-            o += (char)(0x80 | ((c >> 6) & 63));
-            o += (char)(0x80 | (c & 63));
-        } else {
-            o += (char)(0xF0 | c >> 18);
-            o += (char)(0x80 | ((c >> 12) & 63));
-            o += (char)(0x80 | ((c >> 6) & 63));
-            o += (char)(0x80 | (c & 63));
-        }
-    }
-    return o;
-}
 
 std::string cssFamily(const std::string& font)
 {
@@ -160,7 +137,8 @@ std::string stopsSvg(const json& stops)   // ([offset, colour, alpha?]; its offs
         if (t.is_array() && t.size() >= 2) {
             char ob[24];
             std::snprintf(ob, sizeof ob, "%.5f", t[0].get<float>());
-            o += "<stop offset=\"" + std::string(ob) + "\" stop-color=\"" + hex(colourOf(t[1], 0)) + "\" stop-opacity=\"" + svgNum((t.size() > 2 ? t[2].get<float>() : 1.f) * alphaOf(t[1])) + "\"/>";
+            const auto [rgb, alpha] = detail::colourAndAlphaOf(t[1], 0);
+            o += "<stop offset=\"" + std::string(ob) + "\" stop-color=\"" + hex(rgb) + "\" stop-opacity=\"" + svgNum((t.size() > 2 ? t[2].get<float>() : 1.f) * alpha) + "\"/>";
         }
     return o;
 }
@@ -433,9 +411,10 @@ struct ShapeEffectsWriter {
     static EffectInk inkOf(const json& e, const std::string& ty)
     {
         const bool glow = ty == "outerGlow" || ty == "innerGlow";
-        const float a = e.value("opacity", 1.f) * alphaOf(e.value("color", json()));
+        const auto [rgb, alpha] = detail::colourAndAlphaOf(e.value("color", json()), 0);   // (none: black)
+        const float a = e.value("opacity", 1.f) * alpha;
         const float ox = glow ? 0.f : e.value("x", 0.f), oy = glow ? 0.f : e.value("y", 0.f), sp = e.value("spread", 0.f), sd = e.value("blur", 0.f) / 2;
-        return { hex(colourOf(e.value("color", json("#000000")), 0)), a, ox, oy, sp, sd };
+        return { hex(rgb), a, ox, oy, sp, sd };
     }
     // a fill, a gradient, a shadow, a glow or a stroke, in its ink
     void painted(const json& e, const std::string& ty, const std::string& id)
@@ -494,8 +473,8 @@ struct ShapeEffectsWriter {
         std::string css;
         for (const auto& t : g.value("stops", json::array()))
             if (t.is_array() && t.size() >= 2) {
-                const uint32_t rgb = colourOf(t[1], 0);
-                const float al = (t.size() > 2 ? t[2].get<float>() : 1.f) * alphaOf(t[1]);
+                const auto [rgb, alpha] = detail::colourAndAlphaOf(t[1], 0);
+                const float al = (t.size() > 2 ? t[2].get<float>() : 1.f) * alpha;
                 css += (css.empty() ? "" : ",") + std::string("rgba(") + std::to_string((rgb >> 16) & 255) + "," + std::to_string((rgb >> 8) & 255) + "," + std::to_string(rgb & 255) + "," + f(al) +
                        ") " + f(t[0].get<float>() * 100) + "%";
             }
@@ -614,7 +593,10 @@ std::string svgBackdrop(const json& e, const Pts& screen, float zoom, const std:
                       "</filter>"
                       "<g clip-path=\"url(#" +
                       id + "c)\"><g filter=\"url(#" + id + "f)\">" + scene + "</g>";
-    if (!sp.tint.empty() && sp.tintOpacity > 0) out += "<path d=\"" + d + "\" fill=\"" + hex(colourOf(json(sp.tint), 0)) + "\" opacity=\"" + f(sp.tintOpacity * alphaOf(json(sp.tint))) + "\"/>";
+    if (!sp.tint.empty() && sp.tintOpacity > 0) {
+        const auto [rgb, alpha] = detail::colourAndAlphaOf(json(sp.tint), 0);
+        out += "<path d=\"" + d + "\" fill=\"" + hex(rgb) + "\" opacity=\"" + f(sp.tintOpacity * alpha) + "\"/>";
+    }
     return out + "</g>";
 }
 
@@ -664,20 +646,23 @@ struct TextStyle {
     int weight;
     std::string color, align, opa;
 };
-TextStyle textStyleOf(const json& l, bool bold)
+TextStyle textStyleOf(const json& l, const TextOp& t)
 {
+    const bool bold = t.bold;
     TextStyle s;
     s.font = l.value("font", json()).is_string() ? l["font"].get<std::string>() : std::string();
     const int weightOf = l.contains("weight") && l["weight"].is_number() ? l["weight"].get<int>() : 0;
-    s.weight = weightOf ? weightOf : bold ? 600 : 400;
+    s.weight = weightOf ? weightOf : bold ? detail::boldWeight : detail::normalWeight;
     s.css = cssFamily(s.font);
     s.family = familyAttr(s.font);
-    const json colourJ = l.value("color", json());
-    s.color = attr(colourJ.is_string() && !colourJ.get_ref<const std::string&>().empty() ? colourJ.get<std::string>() : std::string("#ffffff"));
+    const std::string hex = detail::hexOf(l.value("color", json()));   // (as the core reads it, whatever colour it is written as)
+    s.color = hex.empty() ? std::string(detail::defaultTextColour) : hex;
     s.align = attr(l.value("align", json()).is_string() ? l["align"].get<std::string>() : std::string("left"));
-    s.opa = l.contains("opacity") && l["opacity"].is_number() ? " opacity=\"" + jsNum(l["opacity"].get<double>()) + "\"" : std::string();
+    s.opa = t.opacity < 1 ? " opacity=\"" + jsNum(t.opacity) + "\"" : std::string();
     return s;
 }
+// (a wrapped text's lines across its box, as CSS flex places them)
+const char* flexAlign(TextOp::VAlign v) { return v == TextOp::VAlign::Top ? "flex-start" : v == TextOp::VAlign::Bottom ? "flex-end" : "center"; }
 // a line's text as it fits its box's width bw: whole, or (too long for it) cut short with an ellipsis, as natively - as it
 // is with no measure
 std::string fittedText(SvgMeasure* measure, const std::wstring& text, const std::string& words, const std::string& fontCss, double bw)
@@ -687,7 +672,7 @@ std::string fittedText(SvgMeasure* measure, const std::wstring& text, const std:
         const std::wstring all(text);
         size_t n = all.size();
         for (; n > 0; --n) {
-            shown = utf8(std::wstring_view(all).substr(0, n)) + "\xE2\x80\xA6";
+            shown = narrow(std::wstring_view(all).substr(0, n)) + "\xE2\x80\xA6";
             if (measure->width(fontCss, shown) <= bw) break;
         }
         if (n == 0) shown = "\xE2\x80\xA6";
@@ -712,32 +697,43 @@ void runGlyphs(std::string& out, const RunsOp& r, float z)
         for (size_t k = 0; k < n; ++k) ch += r.glyphs[i + k].ch;
         i += n;
         const json st = g.run < r.styles.size() ? r.styles[g.run] : json::object();
-        const int weight = st.contains("weight") && st["weight"].is_number() && st["weight"].get<int>() ? st["weight"].get<int>() : g.bold ? 600 : 400;
+        const int weight = st.contains("weight") && st["weight"].is_number() && st["weight"].get<int>() ? st["weight"].get<int>() : g.bold ? detail::boldWeight : detail::normalWeight;
         const std::string font = st.value("font", json()).is_string() ? st["font"].get<std::string>() : std::string();
         const std::string axes = axesStyle(st.value("axes", json()));
         out += "<text x=\"" + svgNum(g.at.x / z) + "\" y=\"" + svgNum(g.baseline / z) + "\" font-family=\"" + familyAttr(font) + "\" font-size=\"" + svgNum(g.size / z) + "\" font-weight=\"" +
                std::to_string(weight) + "\" font-stretch=\"" + stretchOf(st.value("stretch", json())) + "\"" + (axes.empty() ? std::string() : " style=\"" + axes.substr(1) + "\"") + " fill=\"" +
-               hex(g.ink) + "\">" + esc(utf8(ch)) + "</text>";
+               hex(g.ink) + "\">" + esc(narrow(ch)) + "</text>";
     }
 }
+}
+
+// (a text's baseline in its box, y and bh across, at size: its line box - the face's ascent and descent - centred, at the top or
+// at the bottom; the baseline (ascent - descent) / 2 under the line box's centre. With no measure, Inter's)
+double SvgWriter::lineBaseline(TextOp::VAlign valign, double y, double bh, double size, int weight, const std::string& css)
+{
+    constexpr double ascent = 1984. / 2048, descent = 494. / 2048;
+    const std::string font = measure ? std::to_string(weight) + " 100px " + css : std::string();   // (asked of the page at 100px)
+    const double below = measure ? measure->baseBelow(font) : (ascent - descent) / 2, box = (measure ? measure->lineBox(font) : ascent + descent) * size;
+    const double centre = valign == TextOp::VAlign::Top ? y + box / 2 : valign == TextOp::VAlign::Bottom ? y + bh - box / 2 : y + bh / 2;
+    return centre + below * size;
 }
 
 std::string SvgWriter::text(const TextOp& t, const json& l, float zoom)
 {
     const float z = zoom != 0 ? zoom : 1;
     const double size = t.size / z, x = t.box.x / z, y = t.box.y / z, bw = t.box.w / z, bh = t.box.h / z;
-    const TextStyle s = textStyleOf(l, t.bold);
-    const std::string words = utf8(t.text);
+    const TextStyle s = textStyleOf(l, t);
+    const std::string words = narrow(t.text);
     if (t.wrap)
         return scaled(z, "<foreignObject x=\"" + svgNum(x) + "\" y=\"" + svgNum(y) + "\" width=\"" + svgNum(bw) + "\" height=\"" + svgNum(bh) + "\"" + s.opa +
-                             "><div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"font: " + std::to_string(s.weight) + " " + svgNum(size) + "px " + s.family + "; color: " + s.color +
+                             "><div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"height: 100%; display: flex; flex-direction: column; justify-content: " + flexAlign(t.valign) +
+                             "; font: " + std::to_string(s.weight) + " " + svgNum(size) + "px " + s.family + "; color: " + s.color +
                              "; line-height: 1.35; white-space: pre-line; text-align: " + s.align + "\">" + esc(words) + "</div></foreignObject>");
     const std::string fontCss = std::to_string(s.weight) + " " + svgNum(size) + "px " + s.css;
     const std::string shown = fittedText(measure, t.text, words, fontCss, bw);
     const double tx = s.align == "center" ? x + bw / 2 : s.align == "right" ? x + bw : x;
     const char* anchor = s.align == "center" ? "middle" : s.align == "right" ? "end" : "start";
-    const double below = measure ? measure->baseBelow(std::to_string(s.weight) + " 100px " + s.css) : (1984. - 494.) / 2 / 2048;   // (the line box centred, not the em box)
-    const double cy = y + bh / 2 + below * size;
+    const double cy = lineBaseline(t.valign, y, bh, size, s.weight, s.css);
     const std::string stretch = l.contains("stretch") && !l["stretch"].is_null() ? " font-stretch=\"" + stretchOf(l["stretch"]) + "\"" : std::string();
     const std::string common = std::string("text-anchor=\"") + anchor + "\" dominant-baseline=\"alphabetic\" style=\"font-optical-sizing:none" + axesStyle(l.value("axes", json())) +
                                "\" font-family=\"" + s.family + "\" font-size=\"" + svgNum(size) + "\" font-weight=\"" + std::to_string(s.weight) + "\"" + stretch + " fill=\"" + s.color + "\"" +
@@ -754,6 +750,7 @@ std::string SvgWriter::runs(const RunsOp& r, float zoom)
     std::string out;
     runFills(out, r, z);
     runGlyphs(out, r, z);
+    if (r.opacity < 1) out = "<g opacity=\"" + svgNum(r.opacity) + "\">" + out + "</g>";   // (its layer's: fills and glyphs as one)
     if (r.clip) {
         const auto& c = r.clipBox;
         const std::string box = svgNum(c.x / z) + " " + svgNum(c.y / z) + " " + svgNum(std::max(0.f, c.w) / z) + " " + svgNum(std::max(0.f, c.h) / z);
@@ -830,11 +827,12 @@ std::string SvgWriter::image(const ImageOp& i, const Rect& r)
     if (i.name.empty()) return {};
     const std::string a = i.opacity != 1 ? " opacity=\"" + svgNum(i.opacity) + "\"" : std::string(), href = attr(assetBase + i.name);
     const std::string place = "x=\"" + svgNum(r.x) + "\" y=\"" + svgNum(r.y) + "\" width=\"" + svgNum(r.w) + "\" height=\"" + svgNum(r.h) + "\" ";
-    if (i.frames > 1)
-        return "<svg " + place + "viewBox=\"0 " + std::to_string(i.frame) + " 1 1\" preserveAspectRatio=\"none\"" + a + "><image width=\"1\" height=\"" + std::to_string(i.frames) +
+    const std::string fit = i.fit == "contain" ? "xMidYMid meet" : i.fit == "cover" ? "xMidYMid slice" : "none";   // (CSS object-fit, as SVG has it)
+    if (i.frames > 1)   // (its frame's proportions the page's to give, once it has cut the frame out: render-svg.mjs)
+        return "<svg " + place + "viewBox=\"0 " + std::to_string(i.frame) + " 1 1\" preserveAspectRatio=\"" + fit + "\"" + a + "><image width=\"1\" height=\"" + std::to_string(i.frames) +
                "\" preserveAspectRatio=\"none\" href=\"" + href + "\" data-src=\"" + href + "\" data-frame=\"" + std::to_string(i.frame) + "\" data-frames=\"" + std::to_string(i.frames) +
                "\"/></svg>";   // (data-: the page cuts the frame out, so its smoothing never reaches a neighbour)
-    return "<image " + place + "preserveAspectRatio=\"none\"" + a + " href=\"" + href + "\"/>";
+    return "<image " + place + "preserveAspectRatio=\"" + fit + "\"" + a + " href=\"" + href + "\"/>";
 }
 
 namespace {

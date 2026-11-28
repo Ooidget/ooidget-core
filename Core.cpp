@@ -50,7 +50,7 @@ struct OutlineMeasure final : TextMeasure {
     Ink ink(std::wstring_view g, float size, bool bold) override
     {
         if (o && !g.empty() && o->has(face))
-            if (const auto i = o->ink(face, (char32_t)g[0], size, weight ? weight : bold ? 600 : 400)) return { i->left, i->right, i->advance };
+            if (const auto i = o->ink(face, (char32_t)g[0], size, weight ? weight : bold ? boldWeight : normalWeight)) return { i->left, i->right, i->advance };
         return in.ink(g, size, bold);
     }
 };
@@ -224,6 +224,20 @@ static std::optional<std::array<double, 4>> regionBox(const json& r0, double W, 
     if (r0.is_array() && r0.size() == 4) return std::array<double, 4>{ r0[0].get<double>(), r0[1].get<double>(), r0[2].get<double>(), r0[3].get<double>() };
     if (r0.is_object()) return frameBox(r0, W, H, [](const json& v) { return v.is_number() ? v.get<double>() : 0.0; });
     return std::nullopt;
+}
+
+// (an expression's value as a number, of this node: a number written as one; NaN when it gives none)
+double Core::numberOf(const Node& n, const json& source) const
+{
+    if (source.is_number()) return source.get<double>();
+    if (!source.is_string()) return std::nan("");
+    if (const auto f = wexpr::cached(source.get<std::string>())) {
+        const json u = ui(n);
+        const auto v = (*f)(wexpr::Scope{ &n.view(), &u, nullptr });
+        return v.k == wexpr::Val::Num ? v.n : std::nan("");
+    }
+    const json v = valueOf(n, source.get<std::string>());
+    return v.is_number() ? v.get<double>() : std::nan("");
 }
 
 std::string Core::textOf(const Node& n, const json& source) const
@@ -1996,6 +2010,7 @@ void Core::build(Node& n, const json& sourceDef, const std::string& path, const 
     n.referencesFrame = 0;
     n.subtreeRefs.reset();
     n.buildKey = bk;
+    n.stack.clear();   // (its children built again: the stack its last drawing made no longer theirs)
     ++subtreesBuilt;
     // (changed: it, and each child as this leaves it - built again or kept, its entry, item and fade set here - evaluated again)
     n.built = ++buildSerial_;
@@ -2587,9 +2602,12 @@ const Core::Node* Core::at(float x, float y, bool pointer) const
         if (!inputBoxOf(n).contains(px, py)) return nullptr;
         // (its own parts are placed as it is drawn, scaled: the point mapped to them)
         const float cx = n.r.x + n.r.w / 2, cy = n.r.y + n.r.h / 2, kx = cx + (px - cx) * n.fade, ky = cy + (py - cy) * n.fade;
-        for (auto it = n.kids.rbegin(); it != n.kids.rend(); ++it)
-            if (!it->overlay)
-                if (const Node* k = walk(*it, kx, ky)) return k;
+        // (the topmost first: the order they were drawn in, backwards - built again since, the order they will be)
+        const std::vector<uint32_t> made = n.stack.empty() ? stackOf(n) : std::vector<uint32_t>();
+        const std::vector<uint32_t>& stack = n.stack.empty() ? made : n.stack;
+        for (size_t j = n.kids.size(); j-- > 0;)
+            if (const Node& kid = stackedKid(n, stack, j); !kid.overlay)
+                if (const Node* k = walk(kid, kx, ky)) return k;
         return &n;
     };
     for (auto it = overlays_.rbegin(); it != overlays_.rend(); ++it)
@@ -3328,7 +3346,8 @@ Core::RootFit Core::rootFit(Rect area, float zoom) const
     const json sz = def_.value("size", json::array({ 100, 40 }));
     if (!sz.is_array() || sz.size() != 2 || !sz[0].is_number() || !sz[1].is_number()) throw std::runtime_error("Widget size must resolve to two numbers");
     RootFit f{ sz[0].get<float>(), sz[1].get<float>(), 0 };
-    f.z = zoom > 0 ? zoom : std::min(area.w / f.w, area.h / f.h) * .9f;
+    constexpr float previewShare = .9f;   // (a preview's share of its area: a tenth of it a margin round the component)
+    f.z = zoom > 0 ? zoom : std::min(area.w / f.w, area.h / f.h) * previewShare;
     if (((adaptsToArea(def_) && fillArea) || fitArea) && zoom <= 0) {
         const layout::Fit fit = layout::fitOf(def_, area.w, area.h);
         f.w = (float)fit.w;
@@ -4816,6 +4835,21 @@ void Core::mergeContours(DrawOps& out, size_t first)
 }
 
 // a shape layer: its outline (the primitive, its edge formula applied) and its effects, resolved
+// (a layer's member that is a string, read where it is - no JSON made to compare it with, no copy a frame; "" when it is
+// none)
+static std::string_view stringAt(const json& l, const char* key)
+{
+    const auto at = l.find(key);
+    return at != l.end() && at->is_string() ? std::string_view(at->get_ref<const std::string&>()) : std::string_view();
+}
+
+// (a layer's opacity as drawn, its opacityExpr's written in: 0 to 1, layers.md's clamp; 1 when it gives none)
+static float layerOpacity(const json& l)
+{
+    const auto o = l.find("opacity");
+    return o != l.end() && o->is_number() ? std::clamp(o->get<float>(), 0.f, 1.f) : 1.f;
+}
+
 void Core::evalShape(const std::string& scriptKey, const std::string& path, float z, size_t index, const json& l, Rect box, const json& s, const ShapeOp& shell, DrawOp head, DrawOps& out)
 {
     // (path data of several contours - M ... M ...: each drawn as a shape of its own)
@@ -4838,7 +4872,7 @@ void Core::evalShape(const std::string& scriptKey, const std::string& path, floa
     op.outline = std::move(P);
     op.zoom = z;
     op.index = index;
-    op.opacity = l.value("opacity", 1.f);
+    op.opacity = layerOpacity(l);
     resolveEffects(op, l, scriptKey, s);
     head.as = std::move(op);
     out.push_back(std::move(head));
@@ -5220,11 +5254,38 @@ void Core::keepEvaluated(const NodeEval& e, const DrawNode& d, bool passThrough,
 // (its children evaluated - or theirs reused - in it, unless it is shown alone; and whether what they draw blends through it)
 void Core::evalKids(const Node& n, DrawNode& d, bool passThrough, bool withKids)
 {
-    if (withKids)
-        for (const auto& k : n.kids) evalNode(k, d.kids);
+    if (withKids) {
+        const_cast<Node&>(n).stack = stackOf(n);   // (as drawn: the pointer takes them so till it is built again)
+        for (size_t j = 0; j < n.kids.size(); ++j) evalNode(stackedKid(n, n.stack, j), d.kids);
+    }
     d.kidsGroup = d.clip && kidsBlend(d);
     d.isolated = !passThrough && blendsWithin(d);
 }
+
+// (its children's stack - document.md's zIndex, CSS's z-index among siblings: a stable sort, so equals keep the order they
+// are listed in; a value that is no number, 0. Empty - nothing made - while none of them has one: the order listed)
+std::vector<uint32_t> Core::stackOf(const Node& n) const
+{
+    std::vector<uint32_t> stack;
+    if (std::none_of(n.kids.begin(), n.kids.end(), [](const Node& k) { return k.def && k.def->contains("zIndex"); })) return stack;
+    const auto zOf = [&](const Node& k) {
+        if (!k.def || k.hidden) return 0.0;
+        const auto z = k.def->find("zIndex");
+        const double v = z != k.def->end() ? numberOf(k, *z) : 0;
+        return std::isfinite(v) ? v : 0.0;
+    };
+    std::vector<double> z(n.kids.size());
+    stack.resize(n.kids.size());
+    for (uint32_t k = 0; k < (uint32_t)n.kids.size(); ++k) {
+        z[k] = zOf(n.kids[k]);
+        stack[k] = k;
+    }
+    std::stable_sort(stack.begin(), stack.end(), [&](uint32_t a, uint32_t b) { return z[a] < z[b]; });
+    return stack;
+}
+
+// (its jth child in a stack's order: the order listed when the stack is empty, or does not fit its children)
+const Core::Node& Core::stackedKid(const Node& n, const std::vector<uint32_t>& stack, size_t j) { return stack.size() == n.kids.size() ? n.kids[stack[j]] : n.kids[j]; }
 
 // (where its light comes from - screen degrees, 270 from the top; inner widgets keep their parent's: its script asked again
 // only when what it reads changed)
@@ -5716,19 +5777,33 @@ size_t Core::keptRun(LayerPlan& p, LayerRuns& LS, size_t i)
     return j;
 }
 
-// (each op its layer's blend mode, as the layer reads once its computed properties are in it - a blendExpr's too; its
-// strokes on the device's pixels when it snaps them: a turned shape's left as they are)
+// (what composites each op a layer gives as the layer, its computed properties in it, says: its blend mode - a blendExpr's
+// too - on every op, an image's, a host's and a group's as a shape's; its opacity on a group, which draws its component as
+// one picture; its strokes on the device's pixels when it snaps them, a turned shape's left as they are)
+static void compositeAsLayer(const json& l, DrawOps& ops, size_t from)
+{
+    if (!l.is_object()) return;
+    const uint8_t blend = blendOf(l);
+    const bool hairline = stringAt(l, "snap") == "hairline";
+    for (size_t k = from; k < ops.size(); ++k) {
+        if (blend) ops[k].blend = blend;
+        if (auto* g = std::get_if<GroupOp>(&ops[k].as); g && g->node) g->node->opacity *= layerOpacity(l);
+        if (!hairline) continue;
+        if (auto* s = std::get_if<ShapeOp>(&ops[k].as)) s->hairline = s->turn == 0;
+        else if (auto* v = std::get_if<SvgOp>(&ops[k].as)) v->hairline = true;
+    }
+}
+
+// (a layer shown: its ops, as the layer resolves - unless something is written into it, the layer itself - composited as it says)
 void Core::evalLayer(LayerPlan& p, size_t i, DrawOps& ops)
 {
+    OOIDGET_UI_TRACE("core.evalNode.layerOps");
+    if (!layerShown(p, i)) return;
+    const json lres = resolvedLayer(p, i);
+    const json& l = lres.is_null() ? p.e.layers[i] : lres;
     const size_t from = ops.size();
-    evalLayerOps(p, i, ops);
-    for (size_t k = from; k < ops.size(); ++k) {
-        if (const auto b = ops[k].layer.find("blend"); b != ops[k].layer.end() && b->is_string()) ops[k].blend = (uint8_t)ooidget_ui::blend::modeOf(b->get_ref<const std::string&>());
-        if (ops[k].layer.is_object() && ops[k].layer.value("snap", json()) == "hairline") {
-            if (auto* s = std::get_if<ShapeOp>(&ops[k].as)) s->hairline = s->turn == 0;
-            else if (auto* v = std::get_if<SvgOp>(&ops[k].as)) v->hairline = true;
-        }
-    }
+    evalLayerOps(p, i, l, ops);
+    compositeAsLayer(l, ops, from);
 }
 
 // (a layer shown: the editor's one layer, when it shows one; its "when" as JS reads it - truthy: null, 0, "" hide)
@@ -5739,13 +5814,9 @@ bool Core::layerShown(const LayerPlan& p, size_t i) const
 }
 
 // A layer's ops: the layer as resolved, by its kind - placed by the host or by another drawing (placedLayer), else drawn here
-void Core::evalLayerOps(LayerPlan& p, size_t i, DrawOps& ops)
+void Core::evalLayerOps(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
-    OOIDGET_UI_TRACE("core.evalNode.layerOps");
-    if (!layerShown(p, i)) return;
     NodeEval& e = p.e;
-    const json lres = resolvedLayer(p, i);   // (the layer itself, unless something is written into it)
-    const json& l = lres.is_null() ? e.layers[i] : lres;
     DrawOp head;
     head.layerIndex = i;
     head.rect = e.drawn;
@@ -5823,12 +5894,15 @@ json Core::resolvedLayer(const LayerPlan& p, size_t i)
     const json& layer = e.layers[i];
     const json& pv = viewPart(e.view, "props");
     const bool itsProps = i < pv.size() && pv[i].is_array(), itsStyle = layer.contains("style") && styles.contains(layer["style"].get<std::string>());
+    const json& opacities = viewPart(e.view, "opacity");
+    const bool itsOpacity = layer.contains("opacityExpr") && i < opacities.size() && opacities[i].is_number();   // (any layer's: a text's, a use's)
     json lres;
-    if (itsProps || itsStyle || layer.contains("frame")) lres = layer;
+    if (itsProps || itsStyle || itsOpacity || layer.contains("frame")) lres = layer;
     if (e.reads(i).textColourRef) {
         if (lres.is_null()) lres = layer;
         textColours(lres, e.nv);
     }
+    if (itsOpacity) lres["opacity"] = opacities[i];
     if (itsProps) writeProps(lres, pv[i]);
     if (itsStyle) applyStyle(lres, styles[lres["style"].get<std::string>()]);
     if (layer.contains("frame")) {
@@ -5915,8 +5989,23 @@ static std::string inLayerBox(const json& l, std::string frag)
 static void svgHeadOf(char (&head)[200], float w, float h)
 { std::snprintf(head, sizeof head, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"0 0 %g %g\">", w, h, w, h); }
 
-// (a fragment computed - a ruler, a grid, a scale: in its box's coordinates, its <use>s expanded first - Direct2D has none,
-// Skia's drops a use's opacity - its texts taken out, drawn by the canvas; the other layers' defs with it: one document on the web)
+// (a fragment turned by its layer's rotate, degrees clockwise about its box's centre - the widget's box when it has none -
+// as a given fragment and a computed one both are)
+static std::string turnedFragment(std::string fragment, double turn, const json& l, float w, float h)
+{
+    if (turn == 0 || !std::isfinite(turn)) return fragment;
+    const json b = l.value("box", json::array({ 0, 0, w, h }));
+    char transform[240];
+    std::snprintf(transform, sizeof transform, "<g transform=\"rotate(%.12g %.12g %.12g)\">", turn, b[0].get<double>() + b[2].get<double>() / 2, b[1].get<double>() + b[3].get<double>() / 2);
+    return std::string(transform) + fragment + "</g>";
+}
+
+// (the widget's defs, which every SVG layer of it sees - layers.md's SVG -, as an SVG document holds them)
+static std::string widgetDefs(const std::string& defs) { return defs.empty() ? std::string() : "<defs>" + defs + "</defs>"; }
+
+// (a fragment computed - a ruler, a grid, a scale: in its box's coordinates, turned as its layer says, its <use>s expanded
+// first - Direct2D has none, Skia's drops a use's opacity - its texts taken out, drawn by the canvas where the turn puts
+// them; the widget's defs with it, as a given fragment's, and the other computed layers' defs: one document on the web)
 void Core::evalSvgExprLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     const NodeEval& e = p.e;
@@ -5924,7 +6013,8 @@ void Core::evalSvgExprLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head,
     std::string frag;
     {
         OOIDGET_UI_TRACE("core.svg.expandUses");
-        frag = inLayerBox(l, expandUses(p.svgv[i].get<std::string>()));
+        const double turn = l.contains("rotate") ? num(l["rotate"], e.nv, p.uiN, 0, &e.m) : 0;
+        frag = turnedFragment(inLayerBox(l, expandUses(p.svgv[i].get<std::string>())), turn, l, e.w, e.h);
     }
     const auto texts = [&] {
         OOIDGET_UI_TRACE("core.svg.takeTexts");
@@ -5936,23 +6026,25 @@ void Core::evalSvgExprLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head,
     SvgOp op;
     op.w = e.w;
     op.h = e.h;
-    op.opacity = l.value("opacity", 1.f);
+    op.opacity = layerOpacity(l);
     op.zoom = e.n.z;
     op.computed = true;
-    if (!frag.empty() && e.layerPart != 2) op.doc = std::string(svgHead) + otherDefs(p.svgv, i) + frag + "</svg>";
+    if (!frag.empty() && e.layerPart != 2) op.doc = std::string(svgHead) + widgetDefs(p.defs) + otherDefs(p.svgv, i) + frag + "</svg>";
     if (e.layerPart != 1) op.texts = texts;
     head.as = std::move(op);
     ops.push_back(std::move(head));
 }
 
-// (a painter's: JS with the Canvas's calls, in the layer's box - Paint.h)
+// (a painter's: JS with the Canvas's calls, in the layer's box - Paint.h. Its program in the painters of the widget the layer
+// is in, host.md's - a used component's own, not its user's)
 void Core::evalPaintLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
     const NodeEval& e = p.e;
     const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
     const std::string name = l["paint"].get<std::string>();
-    const json painters = def_.value("painters", json::object());
-    if (painters.contains(name) && painters[name].is_string()) hostOp(e, i, l, ops, "paint", name, at, painters[name].get<std::string>());
+    const auto painters = e.def.find("painters");
+    if (painters != e.def.end() && painters->is_object())
+        if (const auto source = painters->find(name); source != painters->end() && source->is_string()) hostOp(e, i, l, ops, "paint", name, at, source->get<std::string>());
     drawn_.push_back({ e.n.path, (int)i, at, "paint " + name });
 }
 
@@ -5987,7 +6079,8 @@ void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, D
         if (fv.is_number()) frame = std::clamp((int)std::lround(fv.get<double>() * (frames - 1)), 0, frames - 1);
     }
     head.rect = at;
-    head.as = ImageOp{ name, frame, frames, l.value("opacity", 1.f) };
+    const std::string_view fit = stringAt(l, "fit");   // (layers.md's three; any other, the default)
+    head.as = ImageOp{ name, frame, frames, layerOpacity(l), std::string(fit == "contain" || fit == "cover" ? fit : "fill") };
     ops.push_back(std::move(head));
     drawn_.push_back({ e.n.path, (int)i, at, "image " + name });
 }
@@ -6056,42 +6149,35 @@ static json layerBox(const json& view, size_t i, const json& l, float w, float h
     return l.contains("boxExpr") && i < boxes.size() && boxes[i].is_array() ? boxes[i] : l.value("box", json::array({ 0, 0, w, h }));
 }
 
-// (a shape layer with its outline or its opacity computed - from the state, the motion: the layer with them written in; null
-// when neither is)
+// (a shape layer with its outline computed - from the state, the motion: the layer with it written in; null when it is not.
+// A computed opacity is in the layer already, as resolvedLayer writes it into every layer)
 static json computedShape(const json& view, size_t i, const json& l)
 {
     const json& paths = viewPart(view, "path");
-    const json& opacities = viewPart(view, "opacity");
-    const bool dynPath = l.contains("pathExpr") && i < paths.size() && paths[i].is_string();
-    const bool dynOpacity = l.contains("opacityExpr") && i < opacities.size() && opacities[i].is_number();
-    if (!dynPath && !dynOpacity) return json();
+    if (!l.contains("pathExpr") || i >= paths.size() || !paths[i].is_string()) return json();
     json L = l;
-    if (dynPath) {
-        L["shape"] = "path";
-        L["d"] = paths[i];
-    }
-    if (dynOpacity) L["opacity"] = opacities[i];
+    L["shape"] = "path";
+    L["d"] = paths[i];
     return L;
 }
 
 // (a shape: the CSS box model's - radius, gradients, border, shadows; an outline computed is a path. Clipped as CSS clip-path
-// inset() has it - only this part of it drawn - and turned: "rotate", degrees - a number or an expression - about its box's
-// centre, as the web turns it)
+// inset() has it - only this part of it drawn: its own box (layers.md's clip true), or the box its clip gives - and turned:
+// "rotate", degrees - a number or an expression - about its box's centre, as the web turns it)
 void Core::evalShapeLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     NodeEval& e = p.e;
     const json b = layerBox(e.view, i, l, e.w, e.h);
+    head.rect = e.boxOf(b);
     ShapeOp shell;
     const json cl = l.value("clip", json());
-    if (cl.is_array() && cl.size() == 4) {
-        shell.clipped = true;
-        shell.clip = e.boxOf(cl);
-    }
+    const bool clipBox = cl.is_array() && cl.size() == 4;
+    shell.clipped = clipBox || (!cl.is_array() && flag(l, "clip"));
+    if (shell.clipped) shell.clip = clipBox ? e.boxOf(cl) : head.rect;
     motion_ = e.m;
     light_ = e.nodeLight;
     shell.turnRadians = l.contains("rotate") ? (float)num(l["rotate"], e.nv, p.uiN, 0) * std::numbers::pi_v<float> / 180 : 0.f;
     shell.turn = shell.turnRadians * 180 / std::numbers::pi_v<float>;
-    head.rect = e.boxOf(b);
     const json computed = computedShape(e.view, i, l);
     const json& shape = computed.is_null() ? l : computed;
     head.layer = shape;
@@ -6107,15 +6193,8 @@ void Core::evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops)
     NodeEval& e = p.e;
     char svgHead[200];
     svgHeadOf(svgHead, e.w, e.h);
-    std::string fragment = inLayerBox(l, tokenMarkup(l["svg"].get<std::string>(), tokensFor(e.n)));
     const double turn = l.contains("rotate") ? num(l["rotate"], e.nv, p.uiN, 0, &e.m) : 0;
-    if (turn != 0 && std::isfinite(turn)) {
-        const json b = l.value("box", json::array({ 0, 0, e.w, e.h }));
-        char transform[240];
-        std::snprintf(transform, sizeof transform, "<g transform=\"rotate(%.12g %.12g %.12g)\">", turn, b[0].get<double>() + b[2].get<double>() / 2, b[1].get<double>() + b[3].get<double>() / 2);
-        fragment = std::string(transform) + fragment + "</g>";
-    }
-    std::string body = (p.defs.empty() ? "" : "<defs>" + p.defs + "</defs>") + fragment;
+    std::string body = widgetDefs(p.defs) + turnedFragment(inLayerBox(l, tokenMarkup(l["svg"].get<std::string>(), tokensFor(e.n))), turn, l, e.w, e.h);
     if (const json ink = e.nv.value("ink", json()); ink.is_string())
         for (size_t k = body.find("currentColor"); k != std::string::npos; k = body.find("currentColor", k)) {
             body.replace(k, 12, ink.get<std::string>());
@@ -6125,7 +6204,7 @@ void Core::evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops)
     op.doc = std::string(svgHead) + svgSubset(body) + "</svg>";   // (the whole, its ink in: a token or an ink writes markup too)
     op.w = e.w;
     op.h = e.h;
-    op.opacity = l.value("opacity", 1.f);
+    op.opacity = layerOpacity(l);
     op.zoom = e.n.z;
     head.layer = l;
     head.as = std::move(op);
@@ -6152,6 +6231,17 @@ static std::string textLabel(const std::wstring& t)
     return s;
 }
 
+// (a text's line across its box, layers.md's valign: "top", "middle" or "bottom" - "center" the middle, as runs read it -
+// else a single line's in the middle, a wrapped text's lines from the top)
+static TextOp::VAlign textVAlign(const json& l)
+{
+    const std::string_view v = stringAt(l, "valign");
+    if (v == "top") return TextOp::VAlign::Top;
+    if (v == "bottom") return TextOp::VAlign::Bottom;
+    if (v == "middle" || v == "center") return TextOp::VAlign::Middle;
+    return flag(l, "wrap") ? TextOp::VAlign::Top : TextOp::VAlign::Middle;
+}
+
 // (a text: in its box - or the one its boxExpr computes - aligned)
 void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
@@ -6165,9 +6255,11 @@ void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
     op.bold = flag(l, "bold");
     op.wrap = flag(l, "wrap");
     op.clip = flag(l, "clip");
-    op.ink = colourOf(l.value("color", json()), 0xffffff);
+    op.ink = colourOf(l.value("color", json()), defaultTextInk);
     const std::string align = l.value("align", std::string("left"));
     op.align = align == "center" ? TextOp::Align::Center : align == "right" ? TextOp::Align::Right : TextOp::Align::Left;
+    op.valign = textVAlign(l);
+    op.opacity = layerOpacity(l);
     head.rect = box;
     head.layer = l;
     head.as = std::move(op);
@@ -6411,7 +6503,7 @@ void Core::glyphOps(RunsPass& p)
         const bool picked = editing && l["input"].contains("selectionText") && (int)gi >= sa && (int)gi < sb;
         const uint32_t ink = picked ? colourOf(l["input"]["selectionText"], 0xffffff) :
                              empty  ? colourOf(l["input"].value("placeholder", json("#9fb0ba")), 0x9fb0ba) :
-                                      colourOf(st.value("color", json()), 0xffffff);
+                                      colourOf(st.value("color", json()), defaultTextInk);
         p.op.glyphs.push_back({ g.ch, { g.x + p.shift, p.base - r.m.baseline, g.ink.advance + 2, r.m.height }, r.size, r.bold, ink, g.run, p.base });
     }
 }
@@ -6424,6 +6516,7 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
     if (p.editing) texts = editRunTexts(l["runs"].size());
     p.op.zoom = n.z;
     p.op.clip = flag(l, "clip");
+    p.op.opacity = layerOpacity(l);
     p.op.clipBox = box;
     measureRuns(p, texts);
     p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
@@ -6440,84 +6533,97 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
 // --- the draw list as the spec's JSON ------------------------------------------------------------------------------
 namespace {
 json rectIn(const Rect& r, const DrawNode& n) { return json::array({ (r.x - n.rect.x) / n.zoom, (r.y - n.rect.y) / n.zoom, r.w / n.zoom, r.h / n.zoom }); }
-void opsOf(const DrawOps& ops, const DrawNode& n, json& out);
-json nodeJson(const DrawNode& n, const Rect* parent, float parentZoom, const std::string& component)
+json nodeJson(const DrawNode& n, const Rect* parent, float parentZoom, const std::string& component);
+
+// A node's ops as they are written: its body's, then its live text's. A computed fragment drawn in two parts - its drawing in
+// the body, its text live over it, never in a picture (ClearType) - is written as the one op it is, its texts in its drawing's
+// op: the draw list is the same frame after frame, whatever the core keeps in pictures
+struct OpsOut {
+    const DrawNode& n;
+    json& out;
+    std::map<size_t, const SvgOp*> liveTexts;   // (each such fragment's live text, by its layer)
+    std::set<size_t> joined;   // (the layers whose live text is written in their drawing's op)
+};
+const SvgOp* computedFragment(const DrawOp& op)
 {
-    json ops = json::array();
-    const auto segs = [&](const DrawSegments& ss) {
-        for (const auto& s : ss)
-            if (s.ops) opsOf(*s.ops, n, ops);
-    };
-    if (n.body) segs(*n.body);
-    segs(n.text);
-    for (const auto& k : n.kids) ops.push_back(nodeJson(k, &n.rect, n.zoom, {}));
-    if (!parent) return ops;
-    return { { "op", "group" },
-             { "rect", json::array({ (n.rect.x - parent->x) / parentZoom, (n.rect.y - parent->y) / parentZoom, n.rect.w / parentZoom, n.rect.h / parentZoom }) },
-             { "scale", n.zoom / parentZoom },
-             { "component", component },
-             { "path", n.path },
-             { "clip", n.clip },
-             { "opacity", n.opacity },
-             { "blend", ooidget_ui::blend::nameOf((ooidget_ui::blend::Mode)n.blend) },
-             { "isolated", n.isolated },
-             { "ops", std::move(ops) } };
+    const auto* v = std::get_if<SvgOp>(&op.as);
+    return v && v->computed ? v : nullptr;
 }
-// (what a text op and a runs op share: the layer's font, clip, colour, alignment, weight and opacity)
-json textCommon(json o, const json& l)
+
+// (a text's colour as drawn: its own, or layers.md's default)
+json textColour(const json& c) { return c.is_string() && !c.get_ref<const std::string&>().empty() ? c : json(defaultTextColour); }
+// (its weight as drawn: its own, else a bold one's, else normal)
+json textWeight(const json& l)
+{
+    if (const auto w = l.find("weight"); w != l.end() && w->is_number() && w->get<double>() != 0) return *w;
+    return flag(l, "bold") ? boldWeight : normalWeight;
+}
+// (its line's place across its box: layers.md's three, any other the middle)
+json textValign(const json& l)
+{
+    const json v = l.value("valign", json());
+    return v == "top" || v == "bottom" ? v : json("middle");
+}
+// (what a text op and a runs op share: the layer's font, clip, colour, alignment - from the side alignBy gives, when it gives
+// none -, weight and opacity, each as drawn)
+json textCommon(json o, const json& l, const char* alignBy)
 {
     for (const auto& [k, key] : { std::pair{ "font", "font" }, std::pair{ "fontFile", "fontFile" } }) o[k] = l.value(key, json());
-    if (l.value("clip", json()) == true) o["clip"] = true;
-    o["color"] = l.value("color", json());
-    o["align"] = l.value("align", json("left"));
-    o["weight"] = l.value("weight", flag(l, "bold") ? 700 : 400);
-    o["opacity"] = l.value("opacity", 1);
+    if (flag(l, "clip")) o["clip"] = true;
+    o["color"] = textColour(l.value("color", json()));
+    o["align"] = l.value("align", json(alignBy));
+    o["valign"] = textValign(l);
+    o["weight"] = textWeight(l);
+    o["opacity"] = layerOpacity(l);
     return o;
 }
-// (a text op's text as UTF-8)
-std::string utf8Of(const std::wstring& text)
+json textJson(const TextOp& t, const json& l, const DrawNode& n)
 {
-    std::string u8;
-    for (wchar_t c : text) {
-        if (c < 0x80) u8 += (char)c;
-        else if (c < 0x800) {
-            u8 += (char)(0xC0 | c >> 6);
-            u8 += (char)(0x80 | (c & 63));
-        } else {
-            u8 += (char)(0xE0 | c >> 12);
-            u8 += (char)(0x80 | ((c >> 6) & 63));
-            u8 += (char)(0x80 | (c & 63));
-        }
-    }
-    return u8;
-}
-json shapeJson(const ShapeOp& s, const json& l, const DrawNode& n)
-{
-    json o = { { "op", "shape" },        { "rect", rectIn(s.box, n) }, { "shape", l.value("shape", std::string("rect")) }, { "radius", l.value("radius", json(0)) },
-               { "effects", s.effects }, { "opacity", s.opacity } };
-    if (l.contains("d")) o["d"] = l["d"];
-    if (s.turn != 0) o["rotate"] = s.turn;
+    json o = textCommon({ { "op", "text" }, { "rect", rectIn(t.box, n) }, { "text", narrow(t.text) }, { "size", t.size / n.zoom } }, l, "left");
+    o["wrap"] = t.wrap;
+    o["valign"] = t.valign == TextOp::VAlign::Top ? "top" : t.valign == TextOp::VAlign::Bottom ? "bottom" : "middle";   // (as drawn: a wrapped text's default the top)
     return o;
 }
-// (a runs op's runs: each its style and its text - its glyphs', each outside ASCII a '?')
+// (a runs op's runs: each its style, its colour as drawn, and its text - its glyphs', as UTF-8)
 json runsJson(const RunsOp& r)
 {
-    json runs = json::array();
-    std::vector<std::string> texts(r.styles.size());
+    std::vector<std::wstring> texts(r.styles.size());
     for (const auto& g : r.glyphs)
-        if (g.ch < 0x80) texts[g.run] += (char)g.ch;
-        else texts[g.run] += '?';
+        if (g.run < texts.size()) texts[g.run] += g.ch;
+    json runs = json::array();
     for (size_t k = 0; k < r.styles.size(); ++k) {
         json st = r.styles[k];
-        st["text"] = texts[k];
+        st["text"] = narrow(texts[k]);
+        st["color"] = textColour(st.value("color", json()));
         runs.push_back(std::move(st));
     }
     return runs;
 }
-json svgTexts(const SvgOp& v)
+// (runs are centred in their box when the layer gives no alignment, as evalRuns places them)
+json runsOpJson(const DrawOp& op, const RunsOp& r, const DrawNode& n)
+{ return textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, "center"); }
+
+json shapeJson(const ShapeOp& s, const json& l, const DrawNode& n)
+{
+    namespace corners = ooidget_ui::corners;
+    json o = { { "op", "shape" },
+               { "rect", rectIn(s.box, n) },
+               { "shape", l.value("shape", std::string("rect")) },
+               { "radius", l.value("radius", json(0)) },
+               { "corner", corners::nameOf(corners::kindOf(l)) },
+               { "smoothing", corners::smoothingOf(l) },
+               { "effects", s.effects },
+               { "opacity", s.opacity } };
+    if (l.contains("d")) o["d"] = l["d"];
+    if (s.turn != 0) o["rotate"] = s.turn;
+    if (s.clipped) o["clip"] = rectIn(s.clip, n);
+    if (s.hairline) o["snap"] = "hairline";
+    return o;
+}
+json svgTexts(const std::vector<SvgOp::Text>& texts)
 {
     json ts = json::array();
-    for (const auto& t : v.texts)
+    for (const auto& t : texts)
         ts.push_back({ { "x", t.x },
                        { "y", t.y },
                        { "size", t.size },
@@ -6531,48 +6637,94 @@ json svgTexts(const SvgOp& v)
                        { "joined", t.joined } });
     return ts;
 }
+// (an SVG op: a computed fragment's live text joined to its drawing)
+json svgJson(const DrawOp& op, const SvgOp& v, OpsOut& o)
+{
+    json j = { { "op", "svg" }, { "rect", rectIn(op.rect, o.n) }, { "svg", v.doc }, { "opacity", v.opacity } };
+    const SvgOp* texts = &v;
+    if (const auto live = v.computed ? o.liveTexts.find(op.layerIndex) : o.liveTexts.end(); live != o.liveTexts.end()) {
+        texts = live->second;
+        o.joined.insert(op.layerIndex);
+    }
+    if (!texts->texts.empty()) j["texts"] = svgTexts(texts->texts);
+    if (v.hairline) j["snap"] = "hairline";
+    return j;
+}
+json hostJson(const DrawOp& op, const HostOp& h, const DrawNode& n)
+{
+    json o = { { "op", "host" }, { "rect", rectIn(op.rect, n) }, { "kind", h.kind }, { "name", h.name }, { "layer", op.layer }, { "state", h.state ? *h.state : json() } };
+    if (h.kind == "paint") o["source"] = h.source;   // (its painter's program: the document's painters entry)
+    return o;
+}
 // (one op as the spec's JSON, by its kind)
-void opJson(const DrawOp& op, const DrawNode& n, json& out)
+void opJson(const DrawOp& op, OpsOut& o)
 {
     const json& l = op.layer;
-    if (const auto* s = std::get_if<ShapeOp>(&op.as)) out.push_back(shapeJson(*s, l, n));
-    else if (const auto* t = std::get_if<TextOp>(&op.as)) out.push_back(textCommon({ { "op", "text" }, { "rect", rectIn(t->box, n) }, { "text", utf8Of(t->text) }, { "size", t->size / n.zoom } }, l));
-    else if (const auto* r = std::get_if<RunsOp>(&op.as)) out.push_back(textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(*r) }, { "size", l.value("size", 12) } }, l));
+    const DrawNode& n = o.n;
+    if (const auto* s = std::get_if<ShapeOp>(&op.as)) o.out.push_back(shapeJson(*s, l, n));
+    else if (const auto* t = std::get_if<TextOp>(&op.as)) o.out.push_back(textJson(*t, l, n));
+    else if (const auto* r = std::get_if<RunsOp>(&op.as)) o.out.push_back(runsOpJson(op, *r, n));
     else if (const auto* i = std::get_if<ImageOp>(&op.as))
-        out.push_back({ { "op", "image" }, { "rect", rectIn(op.rect, n) }, { "name", i->name }, { "frame", i->frame }, { "frames", i->frames }, { "opacity", i->opacity } });
-    else if (const auto* v = std::get_if<SvgOp>(&op.as)) {
-        out.push_back({ { "op", "svg" }, { "rect", rectIn(op.rect, n) }, { "svg", v->doc }, { "opacity", v->opacity } });
-        if (!v->texts.empty()) out.back()["texts"] = svgTexts(*v);
-    } else if (const auto* h = std::get_if<HostOp>(&op.as))
-        out.push_back({ { "op", "host" }, { "rect", rectIn(op.rect, n) }, { "kind", h->kind }, { "name", h->name }, { "layer", l }, { "state", h->state ? *h->state : json() } });
-    else if (const auto* g = std::get_if<GroupOp>(&op.as)) out.push_back(nodeJson(*g->node, &n.rect, n.zoom, g->component));
+        o.out.push_back({ { "op", "image" }, { "rect", rectIn(op.rect, n) }, { "name", i->name }, { "frame", i->frame }, { "frames", i->frames }, { "opacity", i->opacity }, { "fit", i->fit } });
+    else if (const auto* v = std::get_if<SvgOp>(&op.as)) o.out.push_back(svgJson(op, *v, o));
+    else if (const auto* h = std::get_if<HostOp>(&op.as)) o.out.push_back(hostJson(op, *h, n));
+    else if (const auto* g = std::get_if<GroupOp>(&op.as)) o.out.push_back(nodeJson(*g->node, &n.rect, n.zoom, g->component));
 }
-void opsOf(const DrawOps& ops, const DrawNode& n, json& out)
+// (each op, its layer's blend mode on it when not normal - a group's over its instance's; a fragment's live text left out
+// where its drawing's op has it)
+void opsOf(const DrawOps& ops, OpsOut& o)
 {
     for (const auto& op : ops) {
-        struct Blended {
-            json& out;
-            size_t from;
-            uint8_t mode;
-            ~Blended()
-            {
-                if (mode)
-                    for (size_t k = from; k < out.size(); ++k) out[k]["blend"] = ooidget_ui::blend::nameOf((ooidget_ui::blend::Mode)mode);
-            }
-        } blended{ out, out.size(), op.blend };   // (its layer's blend mode, when not normal)
-        opJson(op, n, out);
+        if (computedFragment(op) && o.joined.count(op.layerIndex)) continue;
+        const size_t from = o.out.size();
+        opJson(op, o);
+        if (op.blend)
+            for (size_t k = from; k < o.out.size(); ++k) o.out[k]["blend"] = ooidget_ui::blend::nameOf((ooidget_ui::blend::Mode)op.blend);
     }
+}
+json nodeJson(const DrawNode& n, const Rect* parent, float parentZoom, const std::string& component)
+{
+    json ops = json::array();
+    OpsOut o{ n, ops, {}, {} };
+    for (const auto& s : n.text)
+        if (s.ops)
+            for (const auto& op : *s.ops)
+                if (const SvgOp* v = computedFragment(op)) o.liveTexts[op.layerIndex] = v;
+    if (n.body)
+        for (const auto& s : *n.body)
+            if (s.ops) opsOf(*s.ops, o);
+    for (const auto& s : n.text)
+        if (s.ops) opsOf(*s.ops, o);
+    for (const auto& k : n.kids) ops.push_back(nodeJson(k, &n.rect, n.zoom, {}));
+    if (!parent) return ops;
+    return { { "op", "group" },
+             { "rect", json::array({ (n.rect.x - parent->x) / parentZoom, (n.rect.y - parent->y) / parentZoom, n.rect.w / parentZoom, n.rect.h / parentZoom }) },
+             { "scale", n.zoom / parentZoom },
+             { "component", component },
+             { "path", n.path },
+             { "clip", n.clip },
+             { "opacity", n.opacity },
+             { "blend", ooidget_ui::blend::nameOf((ooidget_ui::blend::Mode)n.blend) },
+             { "isolated", n.isolated },
+             { "ops", std::move(ops) } };
 }
 }
 
 json toJson(const DrawNode& node) { return nodeJson(node, nullptr, 1, {}); }
 
+// (the root's ops, then each overlay's group over them; the root's box in the area, in the host's units, and its zoom)
 json toJson(const Frame& f)
 {
-    json ops = json::array();
-    if (!f.roots.empty()) ops = toJson(f.roots.front());
+    json ops = json::array(), rect = json::array({ 0, 0, 0, 0 });
+    float zoom = 1;
+    if (!f.roots.empty()) {
+        const DrawNode& root = f.roots.front();
+        ops = toJson(root);
+        rect = json::array({ root.rect.x, root.rect.y, root.rect.w, root.rect.h });
+        zoom = root.zoom;
+    }
     for (size_t k = 1; k < f.roots.size(); ++k) ops.push_back(nodeJson(f.roots[k], &f.roots.front().rect, f.roots.front().zoom, {}));
-    return { { "ops", std::move(ops) }, { "skipped", json::array() }, { "animating", f.animating } };
+    return { { "spec", drawListSpec }, { "rect", std::move(rect) }, { "zoom", zoom }, { "ops", std::move(ops) }, { "skipped", json::array() }, { "animating", f.animating } };
 }
 
 }

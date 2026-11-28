@@ -183,7 +183,7 @@ inline Pts primitive(const json& l, float w, float h)
     // (its corners: each its radius, round, smooth, chamfered or notched - Corners.h)
     const auto radii = ooidget_ui::corners::radiiOf(l.value("radius", json(0)));
     if (std::all_of(radii.begin(), radii.end(), [](float v) { return v <= 0; })) return { 0, 0, w, 0, w, h, 0, h };
-    return ooidget_ui::corners::outline(w, h, radii, ooidget_ui::corners::kindOf(l.value("corner", std::string("round"))), l.value("smoothing", 0.6f));
+    return ooidget_ui::corners::outline(w, h, radii, ooidget_ui::corners::kindOf(l), ooidget_ui::corners::smoothingOf(l));
 }
 // an outline's outward normals (its own orientation found from its area's sign)
 inline Pts normals(const Pts& p)

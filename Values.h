@@ -7,6 +7,7 @@
 //   evaluate(v, lookup)   a formula's value; none when it reads a token there is none of, or is not a formula these functions take
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -37,11 +38,157 @@ struct Tok {
 using Bound = std::map<std::string, double>;
 
 constexpr double kPi = std::numbers::pi;
-inline const char* const kFuncs[] = { "calc", "min", "max", "clamp", "color-mix", "oklch", "oklab", "rgb", "rgba" };
-inline const std::map<std::string, std::string> kNamed = { { "white", "#ffffff" }, { "black", "#000000" },  { "transparent", "#00000000" }, { "red", "#ff0000" },     { "lime", "#00ff00" },
-                                                           { "blue", "#0000ff" },  { "yellow", "#ffff00" }, { "aqua", "#00ffff" },          { "fuchsia", "#ff00ff" }, { "silver", "#c0c0c0" },
-                                                           { "gray", "#808080" },  { "maroon", "#800000" }, { "olive", "#808000" },         { "green", "#008000" },   { "purple", "#800080" },
-                                                           { "teal", "#008080" },  { "navy", "#000080" } };
+inline const char* const kFuncs[] = { "calc", "min", "max", "clamp", "color-mix", "oklch", "oklab", "rgb", "rgba", "hsl", "hsla" };
+// (CSS Color 4's named colours, and transparent)
+inline const std::map<std::string, std::string> kNamed = { { "aliceblue", "#f0f8ff" },
+                                                           { "antiquewhite", "#faebd7" },
+                                                           { "aqua", "#00ffff" },
+                                                           { "aquamarine", "#7fffd4" },
+                                                           { "azure", "#f0ffff" },
+                                                           { "beige", "#f5f5dc" },
+                                                           { "bisque", "#ffe4c4" },
+                                                           { "black", "#000000" },
+                                                           { "blanchedalmond", "#ffebcd" },
+                                                           { "blue", "#0000ff" },
+                                                           { "blueviolet", "#8a2be2" },
+                                                           { "brown", "#a52a2a" },
+                                                           { "burlywood", "#deb887" },
+                                                           { "cadetblue", "#5f9ea0" },
+                                                           { "chartreuse", "#7fff00" },
+                                                           { "chocolate", "#d2691e" },
+                                                           { "coral", "#ff7f50" },
+                                                           { "cornflowerblue", "#6495ed" },
+                                                           { "cornsilk", "#fff8dc" },
+                                                           { "crimson", "#dc143c" },
+                                                           { "cyan", "#00ffff" },
+                                                           { "darkblue", "#00008b" },
+                                                           { "darkcyan", "#008b8b" },
+                                                           { "darkgoldenrod", "#b8860b" },
+                                                           { "darkgray", "#a9a9a9" },
+                                                           { "darkgreen", "#006400" },
+                                                           { "darkgrey", "#a9a9a9" },
+                                                           { "darkkhaki", "#bdb76b" },
+                                                           { "darkmagenta", "#8b008b" },
+                                                           { "darkolivegreen", "#556b2f" },
+                                                           { "darkorange", "#ff8c00" },
+                                                           { "darkorchid", "#9932cc" },
+                                                           { "darkred", "#8b0000" },
+                                                           { "darksalmon", "#e9967a" },
+                                                           { "darkseagreen", "#8fbc8f" },
+                                                           { "darkslateblue", "#483d8b" },
+                                                           { "darkslategray", "#2f4f4f" },
+                                                           { "darkslategrey", "#2f4f4f" },
+                                                           { "darkturquoise", "#00ced1" },
+                                                           { "darkviolet", "#9400d3" },
+                                                           { "deeppink", "#ff1493" },
+                                                           { "deepskyblue", "#00bfff" },
+                                                           { "dimgray", "#696969" },
+                                                           { "dimgrey", "#696969" },
+                                                           { "dodgerblue", "#1e90ff" },
+                                                           { "firebrick", "#b22222" },
+                                                           { "floralwhite", "#fffaf0" },
+                                                           { "forestgreen", "#228b22" },
+                                                           { "fuchsia", "#ff00ff" },
+                                                           { "gainsboro", "#dcdcdc" },
+                                                           { "ghostwhite", "#f8f8ff" },
+                                                           { "gold", "#ffd700" },
+                                                           { "goldenrod", "#daa520" },
+                                                           { "gray", "#808080" },
+                                                           { "green", "#008000" },
+                                                           { "greenyellow", "#adff2f" },
+                                                           { "grey", "#808080" },
+                                                           { "honeydew", "#f0fff0" },
+                                                           { "hotpink", "#ff69b4" },
+                                                           { "indianred", "#cd5c5c" },
+                                                           { "indigo", "#4b0082" },
+                                                           { "ivory", "#fffff0" },
+                                                           { "khaki", "#f0e68c" },
+                                                           { "lavender", "#e6e6fa" },
+                                                           { "lavenderblush", "#fff0f5" },
+                                                           { "lawngreen", "#7cfc00" },
+                                                           { "lemonchiffon", "#fffacd" },
+                                                           { "lightblue", "#add8e6" },
+                                                           { "lightcoral", "#f08080" },
+                                                           { "lightcyan", "#e0ffff" },
+                                                           { "lightgoldenrodyellow", "#fafad2" },
+                                                           { "lightgray", "#d3d3d3" },
+                                                           { "lightgreen", "#90ee90" },
+                                                           { "lightgrey", "#d3d3d3" },
+                                                           { "lightpink", "#ffb6c1" },
+                                                           { "lightsalmon", "#ffa07a" },
+                                                           { "lightseagreen", "#20b2aa" },
+                                                           { "lightskyblue", "#87cefa" },
+                                                           { "lightslategray", "#778899" },
+                                                           { "lightslategrey", "#778899" },
+                                                           { "lightsteelblue", "#b0c4de" },
+                                                           { "lightyellow", "#ffffe0" },
+                                                           { "lime", "#00ff00" },
+                                                           { "limegreen", "#32cd32" },
+                                                           { "linen", "#faf0e6" },
+                                                           { "magenta", "#ff00ff" },
+                                                           { "maroon", "#800000" },
+                                                           { "mediumaquamarine", "#66cdaa" },
+                                                           { "mediumblue", "#0000cd" },
+                                                           { "mediumorchid", "#ba55d3" },
+                                                           { "mediumpurple", "#9370db" },
+                                                           { "mediumseagreen", "#3cb371" },
+                                                           { "mediumslateblue", "#7b68ee" },
+                                                           { "mediumspringgreen", "#00fa9a" },
+                                                           { "mediumturquoise", "#48d1cc" },
+                                                           { "mediumvioletred", "#c71585" },
+                                                           { "midnightblue", "#191970" },
+                                                           { "mintcream", "#f5fffa" },
+                                                           { "mistyrose", "#ffe4e1" },
+                                                           { "moccasin", "#ffe4b5" },
+                                                           { "navajowhite", "#ffdead" },
+                                                           { "navy", "#000080" },
+                                                           { "oldlace", "#fdf5e6" },
+                                                           { "olive", "#808000" },
+                                                           { "olivedrab", "#6b8e23" },
+                                                           { "orange", "#ffa500" },
+                                                           { "orangered", "#ff4500" },
+                                                           { "orchid", "#da70d6" },
+                                                           { "palegoldenrod", "#eee8aa" },
+                                                           { "palegreen", "#98fb98" },
+                                                           { "paleturquoise", "#afeeee" },
+                                                           { "palevioletred", "#db7093" },
+                                                           { "papayawhip", "#ffefd5" },
+                                                           { "peachpuff", "#ffdab9" },
+                                                           { "peru", "#cd853f" },
+                                                           { "pink", "#ffc0cb" },
+                                                           { "plum", "#dda0dd" },
+                                                           { "powderblue", "#b0e0e6" },
+                                                           { "purple", "#800080" },
+                                                           { "rebeccapurple", "#663399" },
+                                                           { "red", "#ff0000" },
+                                                           { "rosybrown", "#bc8f8f" },
+                                                           { "royalblue", "#4169e1" },
+                                                           { "saddlebrown", "#8b4513" },
+                                                           { "salmon", "#fa8072" },
+                                                           { "sandybrown", "#f4a460" },
+                                                           { "seagreen", "#2e8b57" },
+                                                           { "seashell", "#fff5ee" },
+                                                           { "sienna", "#a0522d" },
+                                                           { "silver", "#c0c0c0" },
+                                                           { "skyblue", "#87ceeb" },
+                                                           { "slateblue", "#6a5acd" },
+                                                           { "slategray", "#708090" },
+                                                           { "slategrey", "#708090" },
+                                                           { "snow", "#fffafa" },
+                                                           { "springgreen", "#00ff7f" },
+                                                           { "steelblue", "#4682b4" },
+                                                           { "tan", "#d2b48c" },
+                                                           { "teal", "#008080" },
+                                                           { "thistle", "#d8bfd8" },
+                                                           { "tomato", "#ff6347" },
+                                                           { "turquoise", "#40e0d0" },
+                                                           { "violet", "#ee82ee" },
+                                                           { "wheat", "#f5deb3" },
+                                                           { "white", "#ffffff" },
+                                                           { "whitesmoke", "#f5f5f5" },
+                                                           { "yellow", "#ffff00" },
+                                                           { "yellowgreen", "#9acd32" },
+                                                           { "transparent", "#00000000" } };
 
 inline std::string trim(const std::string& s)
 {
@@ -163,6 +310,25 @@ inline void toOklch(const Col& c, double* o)
     o[2] = std::fmod(std::atan2(k[2], k[1]) * 180 / kPi + 360, 360);
 }
 inline Col fromOklch(double L, double C, double H, double alpha) { return fromOklab(L, C * std::cos(H * kPi / 180), C * std::sin(H * kPi / 180), alpha); }
+// HSL (CSS Color 4's hsl-to-rgb): its hue in degrees, its saturation and lightness 0 to 1
+inline Col fromHsl(double H, double S, double L, double alpha)
+{
+    const double h = std::fmod(std::fmod(H, 360) + 360, 360), sat = clamp01(S), lit = clamp01(L);
+    const auto f = [&](double n) {
+        const double k = std::fmod(n + h / 30, 12);
+        return lit - sat * std::min(lit, 1 - lit) * std::max(-1.0, std::min({ k - 3, 9 - k, 1.0 }));
+    };
+    return { f(0), f(8), f(4), alpha };
+}
+inline void toHsl(const Col& c, double* o)
+{
+    const double mx = std::max({ c.r, c.g, c.b }), mn = std::min({ c.r, c.g, c.b }), d = mx - mn, L = (mx + mn) / 2;
+    double H = 0;
+    if (d > 0) H = mx == c.r ? std::fmod((c.g - c.b) / d + 6, 6) : mx == c.g ? (c.b - c.r) / d + 2 : (c.r - c.g) / d + 4;
+    o[0] = H * 60;
+    o[1] = d > 0 ? d / (1 - std::abs(2 * L - 1)) * 100 : 0;
+    o[2] = L * 100;
+}
 
 inline std::optional<Col> parseHex(const std::string& h)
 {
@@ -359,7 +525,7 @@ struct Reader {
         }
         if (name == "min" || name == "max" || name == "clamp") return extremum(name, bound, again);
         if (name == "color-mix") return mix(bound, again);
-        if (name == "oklch" || name == "oklab" || name == "rgb" || name == "rgba") return colourFn(name, bound, again);
+        if (name == "oklch" || name == "oklab" || name == "rgb" || name == "rgba" || name == "hsl" || name == "hsla") return colourFn(name, bound, again);
         return fail();
     }
     // min(), max() or clamp() over its comma-separated numbers
@@ -451,8 +617,8 @@ struct Reader {
     // the colour as channels, or relative to another: "from <colour>", its channels then bound by their names
     Val colourFn(const std::string& name, const Bound* bound, Val (*again)(const std::string&, const Lookup&))
     {
-        const bool lch = name == "oklch", lab = name == "oklab";
-        ColourCall f{ lch, lab, !lch && !lab, bound ? *bound : Bound{}, std::nullopt };
+        const bool lch = name == "oklch", lab = name == "oklab", hsl = name == "hsl" || name == "hsla";
+        ColourCall f{ lch, lab, hsl, !lch && !lab, bound ? *bound : Bound{}, std::nullopt };
         if (!relativeBase(f, bound, again)) return fail();
         std::vector<Val> out;
         Val alpha;
@@ -464,29 +630,43 @@ struct Reader {
     }
     // a colour function's call: which function, and what its channels may read
     struct ColourCall {
-        bool lch, lab, commas;   // (commas: rgb() or rgba(), which may separate their channels by commas)
+        bool lch, lab, hsl, commas;   // (commas: rgb(), rgba(), hsl() or hsla(), which may separate their channels by commas)
         Bound bound;   // (the caller's names, and a relative colour's channels by theirs)
         std::optional<Col> base;   // (a relative colour's base)
     };
     // "from <colour>": the base read and its channels bound by name (l c h, l a b or r g b, and alpha); false when it is no colour
     bool relativeBase(ColourCall& f, const Bound* bound, Val (*again)(const std::string&, const Lookup&))
     {
-        const char* names[3] = { f.lch || f.lab ? "l" : "r", f.lch ? "c" : f.lab ? "a" : "g", f.lch ? "h" : "b" };
         if (!peeks('w') || peek()->s != "from") return true;
         ++at;
         f.base = colourOf(primary(bound, again));
         if (!f.base) return false;
         double ch[3];
-        if (f.lch) toOklch(*f.base, ch);
-        else if (f.lab) toOklab(*f.base, ch);
-        else {
-            ch[0] = f.base->r * 255;
-            ch[1] = f.base->g * 255;
-            ch[2] = f.base->b * 255;
-        }
+        baseChannels(f, *f.base, ch);
+        const auto names = channelNames(f);
         for (int i = 0; i < 3; ++i) f.bound[names[i]] = ch[i];
         f.bound["alpha"] = f.base->a;
         return true;
+    }
+    // (the names a relative colour binds its base's channels to, by its function)
+    static std::array<const char*, 3> channelNames(const ColourCall& f)
+    {
+        if (f.hsl) return { "h", "s", "l" };
+        if (f.lch) return { "l", "c", "h" };
+        if (f.lab) return { "l", "a", "b" };
+        return { "r", "g", "b" };
+    }
+    // (a relative colour's base, as its function's channels: rgb()'s 0 to 255)
+    static void baseChannels(const ColourCall& f, const Col& base, double* ch)
+    {
+        if (f.lch) toOklch(base, ch);
+        else if (f.lab) toOklab(base, ch);
+        else if (f.hsl) toHsl(base, ch);
+        else {
+            ch[0] = base.r * 255;
+            ch[1] = base.g * 255;
+            ch[2] = base.b * 255;
+        }
     }
     // the channels, comma-separated (rgb() and rgba() alone, alpha the fourth) or by spaces, and the alpha
     void colourArgs(ColourCall& f, Val (*again)(const std::string&, const Lookup&), std::vector<Val>& out, Val& alpha)
@@ -505,6 +685,7 @@ struct Reader {
         const double a = !alpha.num ? (f.base ? f.base->a : 1) : alpha.n > 1 ? alpha.n / 100 : alpha.n;
         if (f.lch) return colour(fromOklch(out[0].n > 1 ? out[0].n / 100 : out[0].n, out[1].n, out[2].n, a));
         if (f.lab) return colour(fromOklab(out[0].n > 1 ? out[0].n / 100 : out[0].n, out[1].n, out[2].n, a));
+        if (f.hsl) return colour(fromHsl(out[0].n, out[1].n / 100, out[2].n / 100, a));   // (its saturation and lightness percentages)
         return colour(Col{ out[0].n / 255, out[1].n / 255, out[2].n / 255, a });
     }
 };
@@ -566,6 +747,22 @@ inline std::vector<std::string> references(const json& v)
     }
     if (valueKind(v) == "reference") add(s.substr(1, s.size() - 2));
     return out;
+}
+
+// a colour as whoever draws it reads it (effects.md's Colour): a hex colour, a named one, or a colour function - rgb(), hsl(),
+// oklch(), oklab(), color-mix() - over no token; as "#rrggbb", or "#rrggbbaa" when not opaque. None when it is no colour
+inline std::optional<std::string> colourHex(const std::string& css)
+{
+    std::string low = detail::trim(css);
+    for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+    if (low.size() > 1 && low[0] == '#') {
+        const auto c = low.find_first_not_of("0123456789abcdef", 1) == std::string::npos ? detail::parseHex(low) : std::nullopt;
+        return c ? std::optional<std::string>(detail::hexOf(*c)) : std::nullopt;
+    }
+    if (const auto it = detail::kNamed.find(low); it != detail::kNamed.end()) return detail::hexOf(*detail::parseHex(it->second));
+    if (!detail::isFormula(json(low))) return std::nullopt;
+    const detail::Val x = detail::evalVal(low, [](const std::string&) { return std::optional<json>(); });
+    return x.col ? std::optional<std::string>(detail::hexOf(x.c)) : std::nullopt;
 }
 
 // a formula's value, a number or a colour as text; none when there is none
