@@ -673,8 +673,8 @@ TextStyle textStyleOf(const json& l, bool bold)
     s.css = cssFamily(s.font);
     s.family = familyAttr(s.font);
     const json colourJ = l.value("color", json());
-    s.color = colourJ.is_string() && !colourJ.get_ref<const std::string&>().empty() ? colourJ.get<std::string>() : std::string("#ffffff");
-    s.align = l.value("align", json()).is_string() ? l["align"].get<std::string>() : std::string("left");
+    s.color = attr(colourJ.is_string() && !colourJ.get_ref<const std::string&>().empty() ? colourJ.get<std::string>() : std::string("#ffffff"));
+    s.align = attr(l.value("align", json()).is_string() ? l["align"].get<std::string>() : std::string("left"));
     s.opa = l.contains("opacity") && l["opacity"].is_number() ? " opacity=\"" + jsNum(l["opacity"].get<double>()) + "\"" : std::string();
     return s;
 }

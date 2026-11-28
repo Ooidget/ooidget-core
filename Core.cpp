@@ -1,6 +1,7 @@
 #include "Trace.h"
 #include "CorePhaseTrace.h"
 #include "Core.h"
+#include "SvgSubset.h"
 #include "Utf8Input.h"
 #include "CoreDetail.h"
 #include "WidgetScript.h"
@@ -5510,10 +5511,10 @@ void Core::planLayers(NodeEval& e, DrawSegments& segs)
 {
     OOIDGET_UI_TRACE("core.evalNode.plan");
     ensureView(e);
-    std::string defs = tokenMarkup(e.def.value("defs", std::string()), tokensFor(e.n));
+    std::string defs = svgSubset(tokenMarkup(e.def.value("defs", std::string()), tokensFor(e.n)));
     json svgv = viewPart(e.view, "svg");
-    for (auto& f : svgv)
-        if (f.is_string()) f = tokenMarkup(f.get_ref<const std::string&>(), tokensFor(e.n));   // (references in what it drew, its defs other layers see too)
+    for (auto& f : svgv)   // (references in what it drew, its defs other layers see too; then held to the subset)
+        if (f.is_string()) f = svgSubset(tokenMarkup(f.get_ref<const std::string&>(), tokensFor(e.n)));
     LayerPlan p{ e, segs, viewPart(e.view, "show"), viewPart(e.view, "text"), std::move(defs), std::move(svgv), { { "w", e.w }, { "h", e.h } } };
     if (!retainLayers || !retain || onlyLayer >= 0) {
         for (size_t i = 0; i < e.layers.size(); ++i)
@@ -6114,14 +6115,14 @@ void Core::evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops)
         std::snprintf(transform, sizeof transform, "<g transform=\"rotate(%.12g %.12g %.12g)\">", turn, b[0].get<double>() + b[2].get<double>() / 2, b[1].get<double>() + b[3].get<double>() / 2);
         fragment = std::string(transform) + fragment + "</g>";
     }
-    std::string doc = std::string(svgHead) + (p.defs.empty() ? "" : "<defs>" + p.defs + "</defs>") + fragment + "</svg>";
+    std::string body = (p.defs.empty() ? "" : "<defs>" + p.defs + "</defs>") + fragment;
     if (const json ink = e.nv.value("ink", json()); ink.is_string())
-        for (size_t k = doc.find("currentColor"); k != std::string::npos; k = doc.find("currentColor", k)) {
-            doc.replace(k, 12, ink.get<std::string>());
+        for (size_t k = body.find("currentColor"); k != std::string::npos; k = body.find("currentColor", k)) {
+            body.replace(k, 12, ink.get<std::string>());
             k += ink.get<std::string>().size();
         }
     SvgOp op;
-    op.doc = std::move(doc);
+    op.doc = std::string(svgHead) + svgSubset(body) + "</svg>";   // (the whole, its ink in: a token or an ink writes markup too)
     op.w = e.w;
     op.h = e.h;
     op.opacity = l.value("opacity", 1.f);

@@ -4,6 +4,7 @@
 //   const r = new SvgRenderer(element, { drawSlot, primitives, drawUse }); r.draw(widget.frame(w, h))
 import { vkOf } from './core.mjs'
 import { callMethod, setChecked } from './interface.mjs'
+import { setAttribute, setMarkup } from './safe-markup.mjs'
 export { vkOf }
 
 const NS = 'http://www.w3.org/2000/svg'
@@ -31,10 +32,10 @@ export class SvgRenderer {
         case 'c': els.set(id, el(f[2] || 'g')); break
         case 'd': els.delete(id); break
         case 'o': els.get(id).replaceChildren(...(f[2] ? f[2].split(',').map(k => els.get(k)) : [])); break
-        case 'a': if (f.length > 3) els.get(id).setAttribute(f[2], f[3]); else els.get(id).removeAttribute(f[2]); break
-        case 'm': els.get(id).innerHTML = f[2]; cutFrames(els.get(id)); break
+        case 'a': if (f.length > 3) setAttribute(els.get(id), f[2], f[3]); else els.get(id).removeAttribute(f[2]); break
+        case 'm': setMarkup(els.get(id), f[2]); cutFrames(els.get(id)); break
         case 'h': this.hostDrawn(f); break
-        case 'e': { const e = els.get(id).getElementsByTagName('*')[+f[2]]; if (f.length > 4) e.setAttribute(f[3], f[4]); else e.removeAttribute(f[3]); cutFrames(els.get(id)); break }
+        case 'e': { const e = els.get(id).getElementsByTagName('*')[+f[2]]; if (f.length > 4) setAttribute(e, f[3], f[4]); else e.removeAttribute(f[3]); cutFrames(els.get(id)); break }
         case 't': els.get(id).getElementsByTagName('*')[+f[2]].textContent = f[3]; break
       }
     }

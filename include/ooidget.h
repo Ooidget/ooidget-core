@@ -6,7 +6,8 @@
  * WebAssembly.
  *
  * Strings returned are the library's, valid until the next call on the same thread; copy what you keep.
- * Functions that can fail return 0 / NULL and leave the reason in oo_last_error().
+ * No call throws: one that fails returns 0, NULL or an empty answer ("{}" for a frame, "[]" for faces) and leaves the
+ * reason in oo_last_error(). JSON that can't be read, or nests deeper than 256 levels, is refused.
  */
 #ifndef OOIDGET_H
 #define OOIDGET_H

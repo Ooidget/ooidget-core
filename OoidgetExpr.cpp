@@ -283,9 +283,31 @@ struct Fail : std::runtime_error {
     Fail() : std::runtime_error("not compiled") {}
 };
 
+// what the compiler takes: its parsing and the functions it makes recurse as deep as the source nests or chains, so a
+// longer or deeper one is the script engine's, which guards its own stack
+constexpr size_t kSourceLimit = 8 * 1024;
+constexpr int kNestingLimit = 256;
+constexpr int kTermLimit = 1000;   // (operands and member steps in all: a chain, "a+b+c" or "a.b.c", is as deep as it is long)
 struct Parser {
     const std::string& src;
     size_t i = 0;
+    int depth = 0, terms = 0;
+    void term()
+    {
+        if (++terms > kTermLimit) throw Fail();
+    }
+    // one level of nesting, for as long as it lives
+    struct Level {
+        int& depth;
+        explicit Level(int& d) : depth(d)
+        {
+            if (depth >= kNestingLimit) throw Fail();
+            ++depth;
+        }
+        ~Level() { --depth; }
+        Level(const Level&) = delete;
+        Level& operator=(const Level&) = delete;
+    };
     Reads reads;
     bool lastS = false;   // (the state keys it reads; lastS: the primary just parsed is s itself)
     // locals: names to slots, innermost scope last; slots in one frame an evaluation (made as big as the most it used)
@@ -444,6 +466,7 @@ struct Parser {
     bool declarationKeyword() { return keyword("const") || keyword("let") || keyword("var"); }
     St statement()
     {
+        const Level level(depth);
         ws();
         if (eat(";")) return [](const Scope&, Val&) { return 0; };
         if (peek("{")) return block();
@@ -698,6 +721,7 @@ struct Parser {
     Fn expr() { return ternary(); }
     Fn ternary()
     {
+        const Level level(depth);
         Fn c = nullish();
         if (eat("?")) {
             if (peek(".") && !(i + 1 < src.size() && src[i + 1] >= '0' && src[i + 1] <= '9')) throw Fail();   // (a leading decimal is a conditional branch; optional chaining is not ours)
@@ -825,6 +849,8 @@ struct Parser {
     }
     Fn unary()
     {
+        const Level level(depth);
+        term();
         if (eat("!")) {
             Fn a = unary();
             return [a](const Scope& sc) { return Val::boolean(!a(sc).truthy()); };
@@ -938,6 +964,7 @@ struct Parser {
             // JavaScript's optional-chain punctuator excludes a following digit:
             // condition?.35:1 is a conditional with the numeric literal .35.
             if (peek("?.") && !(i + 2 < src.size() && src[i + 2] >= '0' && src[i + 2] <= '9')) throw Fail();
+            if (peek(".") || peek("[") || peek("?.") || peek("(")) term();
             if (eat(".")) a = dotted(a, isS);
             else if (peek("[")) {
                 if (isS) {
@@ -1305,6 +1332,7 @@ struct Compiled {
 };
 Compiled compileFull(const std::string& src)
 {
+    if (src.size() > kSourceLimit) return {};
     try {
         Parser p(src);
         Fn f = p.expr();
@@ -1336,6 +1364,7 @@ const Compiled& entry(const std::string& src)
 
 std::shared_ptr<const Program> compileProgram(const std::string& src, const std::vector<std::string>& params)
 {
+    if (src.size() > kSourceLimit) return nullptr;
     try {
         Parser p(src);
         for (const auto& name : params) p.declare(name);

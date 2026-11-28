@@ -3,6 +3,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 #include <string>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 using json = nlohmann::json;
 
@@ -73,4 +76,133 @@ TEST_CASE("C API: pointer cancel never activates a click", "[capi]")
     CHECK_FALSE(oo_widget_pointer(w, OO_POINTER_UP, 20, 20, 3));
     oo_widget_free(w);
     oo_document_free(d);
+}
+
+static const char* kPlain = R"J({"components":{"a":{"widget":{"size":[10,10],"layers":[]}}}})J";
+
+static std::string nested(int depth) { return std::string((size_t)depth, '[') + std::string((size_t)depth, ']'); }
+
+TEST_CASE("C API: a value of the wrong type fails the call, never the program", "[capi]")
+{
+    OoDocument* d = oo_document_new(kPlain);
+    REQUIRE(d);
+    OoWidget* w = oo_widget_new(d, "a");
+    REQUIRE(w);
+    oo_widget_tokens(w, R"({"themes":1})");
+    CHECK(std::string(oo_last_error()).find("type") != std::string::npos);
+    CHECK(json::parse(oo_widget_frame(w, 10, 10, 1, 1, 0)).contains("ops"));
+    oo_widget_free(w);
+    oo_document_free(d);
+    OoDocument* wrong = oo_document_new(R"J({"components":{"a":{"widget":{"size":[10,10],"input":{"activate":5},"layers":[{"shape":"rect"}]}}}})J");
+    if (wrong) {
+        if (OoWidget* bad = oo_widget_new(wrong, "a")) {
+            oo_widget_frame(bad, 10, 10, 1, 1, 0);
+            oo_widget_pointer(bad, OO_POINTER_MENU, 5, 5, 1);
+            oo_widget_free(bad);
+        }
+        oo_document_free(wrong);
+    }
+}
+
+TEST_CASE("C API: JSON nested too deeply is refused", "[capi]")
+{
+    const std::string deep = R"({"components":{"a":{"widget":{"size":[10,10],"state":{"x":)" + nested(200000) + "}}}}}";
+    CHECK(oo_document_new(deep.c_str()) == nullptr);
+    CHECK(std::string(oo_last_error()).find("deeper") != std::string::npos);
+    OoDocument* d = oo_document_new(kPlain);
+    OoWidget* w = oo_widget_new(d, "a");
+    REQUIRE(w);
+    oo_widget_patch(w, (R"({"x":)" + nested(200000) + "}").c_str());
+    CHECK_FALSE(json::parse(oo_widget_get(w, OO_GET_STATE)).contains("x"));
+    const std::string brackets = R"({"x":")" + std::string(1000, '[') + R"("})";
+    oo_widget_patch(w, brackets.c_str());
+    CHECK(json::parse(oo_widget_get(w, OO_GET_STATE))["x"] == std::string(1000, '['));
+    oo_widget_free(w);
+    oo_document_free(d);
+}
+
+TEST_CASE("C API: JSON that can't be read changes nothing and says why", "[capi]")
+{
+    OoDocument* d = oo_document_new(kPlain);
+    OoWidget* w = oo_widget_new(d, "a");
+    REQUIRE(w);
+    const std::string before = oo_widget_get(w, OO_GET_STATE);
+    oo_widget_env(w, "{ not json");
+    CHECK(std::string(oo_last_error()).find("parse") != std::string::npos);
+    oo_widget_force(w, "{ not json");
+    oo_widget_patch(w, "{ not json");
+    CHECK(std::string(oo_widget_get(w, OO_GET_STATE)) == before);
+    CHECK(json::parse(oo_widget_frame(w, 10, 10, 1, 1, 0)).contains("ops"));
+    oo_widget_free(w);
+    oo_document_free(d);
+}
+
+TEST_CASE("C API: an expression nested or chained without end is not the end of the program", "[capi]")
+{
+    std::string chain = "1";
+    for (int i = 0; i < 100000; ++i) chain += "+1";
+    for (const std::string& expression : { std::string(10000, '(') + "1" + std::string(10000, ')'), std::string(100000, '!') + "1", chain }) {
+        const std::string doc = R"({"components":{"a":{"widget":{"size":[10,10],"layers":[{"shape":"rect","opacityExpr":")" + expression + R"("}]}}}})";
+        OoDocument* d = oo_document_new(doc.c_str());
+        REQUIRE(d);
+        if (OoWidget* w = oo_widget_new(d, "a")) {
+            CHECK(json::parse(oo_widget_frame(w, 10, 10, 1, 1, 0)).is_object());
+            oo_widget_free(w);
+        }
+        oo_document_free(d);
+    }
+}
+
+// work run with a Windows thread's 1 MB of stack (there, the test's own thread has no more)
+static void onSmallStack(void (*work)())
+{
+#ifdef _WIN32
+    work();
+#else
+    pthread_attr_t attributes;
+    REQUIRE(pthread_attr_init(&attributes) == 0);
+    REQUIRE(pthread_attr_setstacksize(&attributes, 1024 * 1024) == 0);
+    pthread_t thread;
+    const auto run = [](void* f) -> void* {
+        reinterpret_cast<void (*)()>(f)();
+        return nullptr;
+    };
+    REQUIRE(pthread_create(&thread, &attributes, run, reinterpret_cast<void*>(work)) == 0);
+    pthread_join(thread, nullptr);
+    pthread_attr_destroy(&attributes);
+#endif
+}
+
+// chains of every kind, from within the compiler's limits to just under its source limit, each framed once
+static void frameLongChains()
+{
+    for (const char* link : { "+1", "*1", "&&1", "||0", "??1", "==1", "<1", ".a", "[0]" })
+        for (const int links : { 300, 990, 1500, 2600 }) {
+            std::string expression = "1";
+            for (int i = 0; i < links; ++i) expression += link;
+            const std::string doc = R"({"components":{"a":{"widget":{"size":[10,10],"layers":[{"shape":"rect","opacityExpr":")" + expression + R"("}]}}}})";
+            OoDocument* d = oo_document_new(doc.c_str());
+            if (!d) continue;
+            if (OoWidget* w = oo_widget_new(d, "a")) {
+                oo_widget_frame(w, 10, 10, 1, 1, 0);
+                oo_widget_free(w);
+            }
+            oo_document_free(d);
+        }
+}
+
+TEST_CASE("C API: a long chain frames on a small stack", "[capi]")
+{
+    onSmallStack(frameLongChains);
+    SUCCEED();
+}
+
+TEST_CASE("C API: no widget is an answer, not a crash", "[capi]")
+{
+    CHECK(std::string(oo_widget_frame(nullptr, 10, 10, 1, 1, 0)) == "{}");
+    CHECK(oo_widget_pointer(nullptr, OO_POINTER_DOWN, 0, 0, 0) == 0);
+    CHECK(oo_widget_animating(nullptr) == 0);
+    CHECK(std::string(oo_widget_get(nullptr, OO_GET_STATE)).empty());
+    oo_widget_patch(nullptr, "{}");
+    CHECK(std::string(oo_last_error()) == "no widget");
 }

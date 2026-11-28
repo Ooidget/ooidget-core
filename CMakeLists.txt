@@ -96,7 +96,7 @@ if(OOIDGET_CORE_TESTS AND OOIDGET_CORE_SCRIPT)
         FetchContent_MakeAvailable(Catch2)
     endif()
     # The core alone, nothing drawn
-    add_executable(ooidget_core_tests tests/Authoring_test.cpp tests/AuthoringSvg_test.cpp tests/Core_test.cpp tests/WidgetScriptValues_test.cpp
+    add_executable(ooidget_core_tests tests/Authoring_test.cpp tests/AuthoringSvg_test.cpp tests/Core_test.cpp tests/WidgetScriptValues_test.cpp tests/SvgSubset_test.cpp
         tests/DitherStopBorrow_test.cpp tests/ScriptScope_test.cpp tests/Arrange_test.cpp tests/Conformance_test.cpp tests/Extensions_test.cpp
         tests/Plugins_test.cpp tests/ComponentResolve_test.cpp tests/Script_test.cpp tests/VectorPath_test.cpp tests/VectorPathSet_test.cpp tests/SpscLatestValue_test.cpp)
     ooidget_link_libraries(ooidget_core_tests PRIVATE ooidget_core ooidget_plugins Catch2::Catch2WithMain)
