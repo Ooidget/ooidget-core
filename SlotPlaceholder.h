@@ -2,12 +2,12 @@
 // box - its corners the slot layer's own radius, as a shape's - and "slot: name" centred in grey. One look for the
 // window (OoidgetHost) and the page (SvgWrite): both read these numbers and this outline.
 #pragma once
-#include "CoreDetail.h"
+#include "Outline.h"
 #include <cmath>
 #include <string>
 
 namespace ooidget::slotPlaceholder {
-using detail::Pts;
+using render::Pts;
 inline constexpr float pitch = 8;   // (the hatching's spacing, design units: its lines x + y = k * pitch on the screen)
 inline constexpr uint32_t hatch = 0xffffff;   // (white,
 inline constexpr const char* hatchCss = "#ffffff";
@@ -23,7 +23,7 @@ inline Pts outline(const nlohmann::json& layer, Rect at, float zoom)
     nlohmann::json shape = { { "shape", "rect" }, { "radius", layer.value("radius", nlohmann::json(0)) } };
     for (const char* k : { "corner", "smoothing" })
         if (layer.contains(k)) shape[k] = layer[k];
-    Pts p = detail::primitive(shape, at.w / zoom, at.h / zoom);
+    Pts p = render::primitive(shape, at.w / zoom, at.h / zoom);
     for (size_t i = 0; i < p.size(); i += 2) {
         p[i] = at.x + p[i] * zoom;
         p[i + 1] = at.y + p[i + 1] * zoom;

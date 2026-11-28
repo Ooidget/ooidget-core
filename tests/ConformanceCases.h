@@ -326,28 +326,47 @@ struct Scene {
         return {};
     }
 };
+// a scene's or a draw list's components, as the runtime holds them (their modules in), resolved by name; and a core set up
+// as the case's host: the root filling its area, the case's styles, tokens and shared interactions
+struct CaseComponents {
+    const json& comps;
+    std::map<std::string, json> runtime;
+    Core::Resolve resolve;
+
+    explicit CaseComponents(const json& c) : comps(c["components"])
+    {
+        const json modules = c.value("modules", json::object());
+        const Core::ModuleOf moduleOf = [&](const std::string& n) { return modules.contains(n) ? modules[n].get<std::string>() : std::string(); };
+        std::vector<std::string> names;
+        for (const auto& [n, m] : modules.items()) names.push_back(n);
+        for (const auto& [n, f] : comps.items()) runtime[n] = Core::runtimeWidget(f, n, moduleOf, names);
+        resolve = [this](const std::string& n) -> const json* {
+            const auto it = runtime.find(n);
+            return it == runtime.end() ? nullptr : &it->second;
+        };
+    }
+    CaseComponents(const CaseComponents&) = delete;   // (resolve and the core's behaviourOf hold this)
+    CaseComponents& operator=(const CaseComponents&) = delete;
+
+    const json* root(const json& c) const { return resolve(c["root"].get<std::string>()); }
+    void setUp(Core& core, const json& c) const
+    {
+        core.fillArea = true;
+        core.styles = c.value("styles", json::object());
+        core.tokens = resolvedTokens(c);
+        core.behaviourOf = [this](const std::string& n) { return comps.contains(n) ? Core::sharedInteraction(comps[n]) : std::string(); };
+    }
+};
 inline std::string runScene(const json& c)
 {
-    const json& comps = c["components"];
-    const json modules = c.value("modules", json::object());
-    std::map<std::string, json> runtime;
-    const Core::ModuleOf moduleOf = [&](const std::string& n) { return modules.contains(n) ? modules[n].get<std::string>() : std::string(); };
-    std::vector<std::string> names;
-    for (const auto& [n, m] : modules.items()) names.push_back(n);
-    for (const auto& [n, f] : comps.items()) runtime[n] = Core::runtimeWidget(f, n, moduleOf, names);
-    const Core::Resolve resolve = [&](const std::string& n) -> const json* {
-        const auto it = runtime.find(n);
-        return it == runtime.end() ? nullptr : &it->second;
-    };
-    const json* root = resolve(c["root"].get<std::string>());
+    const CaseComponents cc(c);
+    const Core::Resolve& resolve = cc.resolve;
+    const json* root = cc.root(c);
     if (!root) return "no root";
     const float W = c["size"][0].get<float>(), H = c["size"][1].get<float>();
     const ooidget::Rect area{ 0, 0, W, H };
     Core core;
-    core.fillArea = true;
-    core.styles = c.value("styles", json::object());
-    core.tokens = resolvedTokens(c);
-    core.behaviourOf = [&](const std::string& n) { return comps.contains(n) ? Core::sharedInteraction(comps[n]) : std::string(); };
+    cc.setUp(core, c);
     Scene scene{ core, *root, area, resolve };
     double now = 0;
     int step = 0;
@@ -361,6 +380,38 @@ inline std::string runScene(const json& c)
         if (auto error = scene.outputError(s, now, at); !error.empty()) return error;
     }
     return {};
+}
+
+// A draw list's numbers are compared at a float's precision, not the suite's 1e-9: the core lays out in floats (a value
+// near 300 is good to 3e-5), and what a renderer is held to is the drawing, not a double's last digits.
+constexpr double drawListWithin = 1e-4;
+
+// the root shown in its area at the case's zoom (0: fitted) and device pixels per unit: a frame, the host's state patch,
+// each input with a frame after it, then one more frame, whose draw list is held to the case's as a subset
+inline std::string runDrawList(const json& c)
+{
+    if (!c.contains("expect")) return "no expect";
+    const CaseComponents cc(c);
+    const json* root = cc.root(c);
+    if (!root) return "no root";
+    const ooidget::Rect area{ 0, 0, c["size"][0].get<float>(), c["size"][1].get<float>() };
+    const float zoom = c.value("zoom", 1.f), scale = c.value("scale", 1.f);
+    Core core;
+    cc.setUp(core, c);
+    Scene scene{ core, *root, area, cc.resolve };
+    double now = 0;
+    const auto frame = [&] {
+        now += 16;
+        return ooidget::toJson(core.frame(*root, area, cc.resolve, zoom, scale, now));
+    };
+    frame();
+    if (c.contains("state")) core.applyPatch(c["state"]);
+    for (const auto& s : c.value("inputs", json::array())) {
+        scene.input(s, now);
+        frame();
+    }
+    const json got = frame();
+    return matches(c["expect"], got, drawListWithin) ? std::string() : "gave " + got.dump();
 }
 
 // one case: its error, "" passed; a kind the runtime has not is the caller's to leave out
@@ -377,6 +428,7 @@ inline std::string runCase(const json& c)
                kind == "presence"   ? runPresence(c) :
                kind == "tokens"     ? runTokens(c) :
                kind == "scene"      ? runScene(c) :
+               kind == "drawlist"   ? runDrawList(c) :
                kind == "value"      ? runValue(c) :
                kind == "extensions" ? runExtensions(c) :
                                       "unknown kind " + kind;
