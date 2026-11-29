@@ -5,6 +5,7 @@
 // describes the format.
 #include "ContextMenu.h"
 #include "DrawList.h"
+#include "Decorate.h"
 #include "EditWrap.h"
 #include "GlyphInk.h"
 #include "Layout.h"
@@ -896,7 +897,7 @@ protected:
     bool editKey(const KeyEvent& e, bool ctrl, double nowMs);
     bool keyPastEdit(const KeyEvent& e, bool ctrl);
     void insertFree(const std::string& s);
-    int caretStep(bool forward, bool ctrl) const;
+    int caretStep(bool forward, bool ctrl);
     bool caretKey(int vk, bool shift, bool ctrl);
     struct Wrapped;
     std::optional<int> wrappedCaretKey(int vk, bool ctrl);
@@ -927,6 +928,14 @@ protected:
     void editGlyphs(RunsPass& p);
     void glyphOps(RunsPass& p);
 
+    // (a look of a multi-line input's text, as measured: its text style - the first, the input's own, left empty -,
+    // its size and face)
+    struct Face {
+        json style;
+        float size = 12;
+        bool bold = false;
+        TextMeasure::Line metrics;
+    };
     // A multi-line input's text in lines (EditWrap.h) as last laid out, in the style it is measured in - its first run's:
     // the layer's, the run's own over it -, its box, line pitch and scroll, and the state keys its scroll and content height
     // are written to. Kept by its node's path and layer: a click places the caret by it, keys move the caret along it
@@ -938,13 +947,24 @@ protected:
         bool bold = false, optical = false;
         TextMeasure::Line metrics;
         Rect box, in;
-        float pitch = 0, scroll = 0;
+        float pitch = 0, scroll = 0, lineHeight = 0, zoom = 1;   // (pitch: a line's in the input's own style)
         std::string align, scrollKey, heightKey;
         std::string path;   // (its node's, and its layer's index: kept while that is a multi-line input in the tree)
         size_t layer = 0;
-        float lineLeft(const wrap::Line& l) const;   // (where a line starts across the box, as aligned)
-        float lineTop(size_t i) const { return in.y + (float)i * pitch - scroll; }
-        float contentHeight() const { return (float)layout.lines().size() * pitch; }
+        std::vector<Face> faces;   // (by look number: the first the input's own, the only one of an undecorated input's)
+        // a decorated input's ("decorate"): its decorations, kept while what its function reads is the same - its
+        // definition, the tokens, the env: decorKey -, the script it is in, the caret they were last asked with, and
+        // whether the lines must be laid out again though text, width and style are the same
+        std::unique_ptr<decor::Decorations> decorations;
+        std::string script;
+        uint64_t decorKey = 0, envDef = 0;   // (envDef: the definition namesEnv - whether its function may read env - is of)
+        bool namesEnv = false;
+        std::optional<size_t> caret;
+        bool stale = true;
+        float lineLeft(const wrap::Line& l) const;   // (where a line starts across the box, as inset and aligned)
+        float lineTop(size_t i) const { return in.y + layout.lines()[i].top - scroll; }
+        float baseline(size_t i) const;   // (a line's: its ascent and descent centred in its height)
+        size_t pageLines(size_t from, bool down) const;   // (the lines a page up or down from a line goes: the box's height)
     };
     std::unordered_map<std::string, Wrapped> wrapped_;
     std::vector<std::pair<std::string, json>> viewWrites_;   // (what the frame's multi-line inputs write to their state after it)
@@ -953,13 +973,25 @@ protected:
     bool wheelEdit(float x, float y, float notches);
     std::optional<bool> wheelToHandler(const Node* n, float x, float y, float notches);
     bool wheelToScroll(const Node* n, float notches);
-    void layOutWrapped(Wrapped& w, std::string_view text);
+    void layOutWrapped(Wrapped& w, std::string_view text, std::optional<size_t> caret);
+    wrap::Source wrappedSource(Wrapped& w, std::string_view text, TextMeasure& measure);
+    void measureFaces(Wrapped& w, TextMeasure& measure) const;
+    // (the caret a decorated input is decorated with while edited: its own; during a drag the one it was last decorated
+    // with, so that what is pointed at stays where it is seen; none while a click's place is still to be found - the input
+    // as the click saw it)
+    std::optional<size_t> decorCaret(const Wrapped& w) const;
     // evalRuns' multi-line stages (Core.cpp): the style, the text in lines, the view scrolled, each line's glyphs in sight,
     // an edit's selection and caret
     RunsOp evalWrapped(RunsPass& p, const json& texts);
     void wrapStyle(Wrapped& w, const RunsPass& p);
+    void wrapDecorations(Wrapped& w, const RunsPass& p);
+    void placePendingClick(Wrapped& w);
+    void decoratedStyles(RunsPass& p, const Wrapped& w);
+    void wrappedPanels(RunsPass& p, const Wrapped& w);
+    void wrappedBackgrounds(RunsPass& p, const Wrapped& w);
     void wrapScroll(Wrapped& w, const RunsPass& p);
     void wrappedGlyphs(RunsPass& p, const Wrapped& w);
+    static std::vector<uint32_t> lookInks(const RunsPass& p, const Wrapped& w);
     void wrappedFills(RunsPass& p, const Wrapped& w);
     void wrappedCaret(RunsPass& p, const Wrapped& w);
     wrap::Caret caretOf() const { return { (uint32_t)edit_.caret, edit_.upstream }; }

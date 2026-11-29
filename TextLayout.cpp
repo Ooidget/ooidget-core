@@ -16,6 +16,8 @@ namespace {
 constexpr float kFit = .01f;   // (a width this little past the line's still fits it: single-precision rounding, not overflow)
 constexpr wchar_t kHyphen = L'-';
 bool isSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
+// (a space a line may break at, counted among its spaces: a hidden one is neither)
+bool breakingSpace(const Glyph& g) { return isSpace(g.ch) && !g.hidden; }
 
 // --- prepare: a paragraph's units measured and placed, its break opportunities found -----------------------------------
 
@@ -23,53 +25,39 @@ bool isSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
 // as a tab in a text editor at a stop goes to the next)
 float tabAdvance(float x, float stop) { return (std::floor(x / stop + 1e-4f) + 1) * stop - x; }
 
-// (each unit placed after the one before: by its advance and its run's letterSpacing, or - kern "optical" - by its ink,
-// as Core's measureRuns places a line's; a soft hyphen at the end of the advance before it, moving nothing)
+// (each unit placed after the one before: by its advance and that one's letterSpacing, or - kern "optical" - by its ink,
+// as Core's measureRuns places a line's; a soft hyphen and a hidden unit at the end of the advance before them, moving
+// nothing)
 struct Placer {
-    const std::vector<Run>& runs;
     const Measure& measure;
     Paragraph& p;
-    std::optional<Glyph> last;   // (the last unit placed that moves the next, and its ink)
+    std::optional<Glyph> last;   // (the last unit placed that moves the next, its ink and its letterSpacing)
     Ink before;
-    void place(wchar_t ch, uint32_t run, uint32_t byte)
+    float spacing = 0;
+    void place(wchar_t ch, uint32_t run, const Style& s, uint32_t byte)
     {
         p.bytes.push_back(byte);
-        if (unbrokenHidden(ch)) {
-            p.glyphs.push_back({ ch, run, last ? last->x + last->advance : 0, 0 });
+        if (s.hidden || unbrokenHidden(ch)) {
+            p.glyphs.push_back({ ch, run, s.hidden, last ? last->x + last->advance : 0, 0 });
             return;
         }
-        const Style& s = runs[run].style;
         Ink ink = measure(run, ch);
-        const float x = !last ? 0 : s.optical ? last->x + before.right + s.gap - ink.left : last->x + before.advance + runs[last->run].style.spacing;
+        const float x = !last ? 0 : s.optical ? last->x + before.right + s.gap - ink.left : last->x + before.advance + spacing;
         if (ch == L'\t' && s.tab > 0) ink = { 0, 0, tabAdvance(x, s.tab) };   // (to the next stop; no ink)
-        last = Glyph{ ch, run, x, ink.advance };
+        last = Glyph{ ch, run, 0, x, ink.advance };
         p.glyphs.push_back(*last);
         before = ink;
+        spacing = s.spacing;
     }
 };
 
-// (its units: each UTF-8 sequence of its text as UTF-16, a byte not well formed as Latin-1, each unit's byte its sequence's
-// first, its run the one that byte is in - a sequence its runs split is one character, in the run it starts in)
-void placeUnits(Paragraph& p, const std::vector<Run>& runs, const Measure& measure)
+// (whether nothing from unit k on takes a line of its own: spaces, and hidden units)
+bool trailingFrom(const Paragraph& p, uint32_t k)
 {
-    Placer placer{ runs, measure, p };
-    p.glyphs.reserve(p.text.size());
-    p.bytes.reserve(p.text.size() + 1);
-    size_t piece = 0;
-    for (size_t i = 0; i < p.text.size();) {
-        while (i >= p.pieces[piece].end) ++piece;
-        uint32_t cp = 0;
-        const int n = render::utf8Sequence(p.text, i, cp);
-        std::wstring units;
-        if (n < 0) units += (wchar_t)(unsigned char)p.text[i];
-        else render::appendUtf16(units, cp);
-        for (const wchar_t ch : units) placer.place(ch, p.pieces[piece].run, (uint32_t)i);
-        i += n < 0 ? 1 : (size_t)n + 1;
-    }
-    p.bytes.push_back((uint32_t)p.text.size());
+    return std::all_of(p.glyphs.begin() + k, p.glyphs.end(), [](const Glyph& g) { return g.hidden || isSpace(g.ch); });
 }
 
-// (its break opportunities in order: after each run of spaces and tabs but a trailing one, at each soft hyphen - with the
+// (its break opportunities in order: after each run of spaces and tabs but a trailing one - hidden units after it or not -, at each soft hyphen - with the
 // hyphen's advance in its run's style -, and its end; each with the spaces before its two places)
 void findBreaks(Paragraph& p, const Measure& measure)
 {
@@ -77,15 +65,18 @@ void findBreaks(Paragraph& p, const Measure& measure)
     Spaces sum;
     for (uint32_t k = 0; k < n;) {
         const Glyph& g = p.glyphs[k];
-        if (isSpace(g.ch)) {
+        if (breakingSpace(g)) {
             const Spaces atEnd = sum;
             const uint32_t from = k;
-            for (; k < n && isSpace(p.glyphs[k].ch); ++k) sum = { sum.count + 1, sum.width + p.glyphs[k].advance };
-            if (k < n) p.breaks.push_back({ from, k, Kind::Space, 0, atEnd, sum });
-            else p.breaks.push_back({ from, n, Kind::End, 0, atEnd, sum });
+            for (; k < n && breakingSpace(p.glyphs[k]); ++k) sum = { sum.count + 1, sum.width + p.glyphs[k].advance };
+            if (trailingFrom(p, k)) {
+                p.breaks.push_back({ from, n, Kind::End, 0, atEnd, sum });
+                break;
+            }
+            p.breaks.push_back({ from, k, Kind::Space, 0, atEnd, sum });
             continue;
         }
-        if (g.ch == softHyphen) p.breaks.push_back({ k + 1, k + 1, Kind::Hyphen, measure(g.run, kHyphen).advance, sum, sum });
+        if (g.ch == softHyphen && !g.hidden) p.breaks.push_back({ k + 1, k + 1, Kind::Hyphen, measure(g.run, kHyphen).advance, sum, sum });
         ++k;
     }
     if (p.breaks.empty() || p.breaks.back().kind != Kind::End) p.breaks.push_back({ n, n, Kind::End, 0, sum, sum });
@@ -116,7 +107,7 @@ Line lineTo(const Paragraph& p, const Start& s, const Break& b)
 std::optional<uint32_t> wordBreak(const Paragraph& p, uint32_t start, uint32_t end, float width)
 {
     for (uint32_t k = start + 1; k < end; ++k) {
-        if (isSpace(p.glyphs[k].ch) || p.right(k + 1) - p.origin(start) <= width + kFit) continue;
+        if (breakingSpace(p.glyphs[k]) || p.right(k + 1) - p.origin(start) <= width + kFit) continue;
         if (p.stop(k)) return k;
         if (k - 1 != start) return k - 1;
     }
@@ -316,10 +307,10 @@ std::vector<Line> given(const Paragraph& p, const std::vector<uint32_t>& starts)
     std::vector<Line> lines;
     const auto add = [&](uint32_t from, uint32_t to, bool last) {
         uint32_t end = to;
-        while (end > from && isSpace(p.glyphs[end - 1].ch)) --end;
+        while (end > from && breakingSpace(p.glyphs[end - 1])) --end;
         Line l{ 0, from, end, to, end > from ? p.right(end) - p.origin(from) : 0, 0, 0, 0, last ? End::Paragraph : end < to ? End::Space : End::Word };
         for (uint32_t k = from; k < end; ++k)
-            if (isSpace(p.glyphs[k].ch)) {
+            if (breakingSpace(p.glyphs[k])) {
                 ++l.spaces;
                 l.glue += p.glyphs[k].advance;
             }
@@ -379,7 +370,7 @@ float LineStops::x(uint32_t unit) const
 {
     uint32_t spaces = 0;
     if (delta != 0)
-        for (uint32_t k = first; k < std::min(unit, end); ++k) spaces += isSpace(p.glyphs[k].ch);
+        for (uint32_t k = first; k < std::min(unit, end); ++k) spaces += breakingSpace(p.glyphs[k]);
     return stopAt(*this, unit, spaces);
 }
 
@@ -388,9 +379,11 @@ uint32_t LineStops::nearest(float x) const
     uint32_t best = first, spaces = 0;
     float bestD = INFINITY;
     for (uint32_t k = first, stop = last(); k <= stop; ++k) {
-        if (k > first && k - 1 < end && isSpace(p.glyphs[k - 1].ch)) ++spaces;   // (the spaces before k, as x counts them)
+        if (k > first && k - 1 < end && breakingSpace(p.glyphs[k - 1])) ++spaces;   // (the spaces before k, as x counts them)
         if (!p.stop(k)) continue;
-        if (const float d = std::abs(stopAt(*this, k, spaces) - x); d < bestD) {
+        // (a hidden stretch's two edges are at one x: the first, but at the line's end the last - after what is hidden)
+        const bool afterHidden = k == stop && k > first && p.glyphs[k - 1].hidden;
+        if (const float d = std::abs(stopAt(*this, k, spaces) - x); d < bestD || (afterHidden && d == bestD)) {
             bestD = d;
             best = k;
         }
@@ -459,7 +452,7 @@ void Prepared::split(const std::vector<Run>& runs)
         for (size_t from = 0;;) {
             const size_t nl = t.find('\n', from);
             const std::string_view piece = t.substr(from, nl == std::string_view::npos ? std::string_view::npos : nl - from);
-            if (!piece.empty()) spans_.push_back({ piece, r, runs[r].style.key });
+            if (!piece.empty()) spans_.push_back({ piece, runs[r].number == ownNumber ? r : runs[r].number, runs[r].style.key, &runs[r].style });
             if (nl == std::string_view::npos) break;
             firsts_.push_back((uint32_t)spans_.size());
             from = nl + 1;
@@ -498,7 +491,7 @@ void Prepared::prepare(const std::vector<Run>& runs, const Measure& measure)
     std::vector<Entry> old = std::move(paras_);
     paras_.clear();
     split(runs);
-    reuse(old, runs, measure);
+    reuse(old, measure);
     uint32_t unit = 0, byte = 0;
     for (Entry& e : paras_) {
         e.unit = unit;
@@ -532,7 +525,7 @@ uint64_t Prepared::keyOf(size_t para) const
 
 // (the paragraphs: those unchanged at the start and the end kept as they were, the ones between kept where one of the old
 // ones between is the same - found by their content's key, built once -, measured otherwise)
-void Prepared::reuse(std::vector<Entry>& old, const std::vector<Run>& runs, const Measure& measure)
+void Prepared::reuse(std::vector<Entry>& old, const Measure& measure)
 {
     const size_t n = firsts_.size() - 1, m = old.size();
     size_t head = 0, tail = 0;
@@ -551,11 +544,34 @@ void Prepared::reuse(std::vector<Entry>& old, const std::vector<Run>& runs, cons
             continue;
         }
         auto p = copied(k);
-        placeUnits(*p, runs, measure);
+        placeUnits(*p, k, measure);
         findBreaks(*p, measure);
         paras_.push_back({ std::move(p) });
     }
     for (size_t k = m - tail; k < m; ++k) paras_.push_back(std::move(old[k]));
+}
+
+// (the paragraph para's units: each UTF-8 sequence of its text as UTF-16, a byte not well formed as Latin-1, each unit's
+// byte its sequence's first, its run the one that byte is in - a sequence its runs split is one character, in the run it
+// starts in)
+void Prepared::placeUnits(Paragraph& p, size_t para, const Measure& measure) const
+{
+    Placer placer{ measure, p };
+    p.glyphs.reserve(p.text.size());
+    p.bytes.reserve(p.text.size() + 1);
+    size_t piece = 0;
+    for (size_t i = 0; i < p.text.size();) {
+        while (i >= p.pieces[piece].end) ++piece;
+        uint32_t cp = 0;
+        const int n = render::utf8Sequence(p.text, i, cp);
+        std::wstring units;
+        if (n < 0) units += (wchar_t)(unsigned char)p.text[i];
+        else render::appendUtf16(units, cp);
+        const Style& style = *spans_[firsts_[para] + piece].style;
+        for (const wchar_t ch : units) placer.place(ch, p.pieces[piece].run, style, (uint32_t)i);
+        i += n < 0 ? 1 : (size_t)n + 1;
+    }
+    p.bytes.push_back((uint32_t)p.text.size());
 }
 
 // (of the old paragraphs whose content has the key the runs' paragraph para has, the first not yet taken that is it)
@@ -578,16 +594,17 @@ Options givenIn(const Options& o, uint32_t unit, uint32_t units)
 }
 }
 
-const std::vector<Line>& Prepared::layout(float width, const Options& options)
+const std::vector<Line>& Prepared::layout(float width, const Options& options, const std::vector<float>& insets)
 {
-    const bool again = width != width_ || !(options == options_);
-    width_ = width;
+    const bool again = !(options == options_);
     options_ = options;
     lines_.clear();
     for (uint32_t i = 0; i < paras_.size(); ++i) {
         Entry& e = paras_[i];
-        if (again || !e.laid) e.lines = breakParagraph(*e.p, width, options.breaking == Breaking::Given ? givenIn(options, e.unit, (uint32_t)e.p->glyphs.size()) : options);
+        const float room = i < insets.size() ? width - insets[i] : width;
+        if (again || !e.laid || e.width != room) e.lines = breakParagraph(*e.p, room, options.breaking == Breaking::Given ? givenIn(options, e.unit, (uint32_t)e.p->glyphs.size()) : options);
         e.laid = true;
+        e.width = room;
         for (Line l : e.lines) {
             l.para = i;
             l.start += e.unit;

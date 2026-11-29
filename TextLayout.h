@@ -32,21 +32,30 @@ struct Style {
     float spacing = 0, gap = 0;
     bool optical = false;
     float tab = 0;   // (a tab's stops, this far apart from its paragraph's start: it advances to the next; 0: its glyph's own advance)
+    bool hidden = false;   // (its units take no room and are no break opportunity; no caret stop between two of them)
 };
 
-// A run: its text (UTF-8; a byte that is not well formed taken as Latin-1) in its style
+// (a run numbered by its place among prepare's runs)
+inline constexpr uint32_t ownNumber = UINT32_MAX;
+
+// A run: its text (UTF-8; a byte that is not well formed taken as Latin-1) in its style, and the number its units are
+// given - its place among the runs, or the caller's own (a style's, shared by many runs: a paragraph keeps its units
+// whatever runs come before it)
 struct Run {
     std::string_view text;
     Style style;
+    uint32_t number = ownNumber;
 };
 
-// (one UTF-16 unit's ink in the style of the run at that index of prepare's runs)
+// (one UTF-16 unit's ink in the style of the run of that number)
 using Measure = std::function<Ink(uint32_t run, wchar_t unit)>;
 
-// a unit as placed: its origin from its paragraph's start, its advance (a soft hyphen's 0), its run
+// a unit as placed: its origin from its paragraph's start, its advance (a soft hyphen's and a hidden unit's 0), its run's
+// number, whether it is hidden (the two in one word: a unit stays 16 bytes - a long text's are thousands)
 struct Glyph {
     wchar_t ch = 0;
-    uint32_t run = 0;
+    uint32_t run : 31 = 0;
+    uint32_t hidden : 1 = 0;
     float x = 0, advance = 0;
 };
 
@@ -84,7 +93,8 @@ struct Paragraph {
     std::vector<Break> breaks;
     float origin(uint32_t k) const { return k < glyphs.size() ? glyphs[k].x : right((uint32_t)glyphs.size()); }
     float right(uint32_t k) const { return k == 0 ? 0 : glyphs[k - 1].x + glyphs[k - 1].advance; }   // (the end of the advance before unit k)
-    bool stop(uint32_t k) const { return k == 0 || k >= bytes.size() || bytes[k] != bytes[k - 1]; }
+    // (a caret stop before unit k: a character's start, and not between two hidden units - a hidden stretch's edges are)
+    bool stop(uint32_t k) const { return k == 0 || k >= glyphs.size() || (bytes[k] != bytes[k - 1] && !(glyphs[k].hidden && glyphs[k - 1].hidden)); }
 };
 
 // Given: at the units the caller names (starts) - a paginator's lines, broken by its own measure, kept exactly
@@ -153,9 +163,9 @@ public:
     // the same runs and styles - kept as they were, matched from both ends and then among the rest: an edit measures
     // only the paragraphs it changed
     void prepare(const std::vector<Run>& runs, const Measure& measure);
-    // its lines at width, set as options say: laid out again only for the paragraphs prepared anew, or all at another
-    // width or options. Arithmetic only: nothing is measured
-    const std::vector<Line>& layout(float width, const Options& options);
+    // its lines at width - paragraph i's at width less insets[i], when given -, set as options say: laid out again only
+    // for the paragraphs prepared anew or whose width changed, or all at other options. Arithmetic only: nothing is measured
+    const std::vector<Line>& layout(float width, const Options& options, const std::vector<float>& insets = {});
     const std::vector<Line>& lines() const { return lines_; }
     size_t size() const { return paras_.size(); }
     const Paragraph& paragraph(size_t i) const { return *paras_[i].p; }
@@ -171,27 +181,30 @@ public:
 private:
     struct Entry {
         std::unique_ptr<Paragraph> p;
-        std::vector<Line> lines;   // (its own, as last laid out; none: prepared anew)
+        std::vector<Line> lines;   // (its own, as last laid out at `width`; none: prepared anew)
         bool laid = false;
+        float width = 0;
         uint32_t unit = 0, byte = 0;
     };
-    // (a paragraph's piece of a run, as the runs give it: matched against the kept paragraphs before anything is copied)
+    // (a paragraph's piece of a run, as the runs give it - its text, the run's number, its key and its style: matched
+    // against the kept paragraphs before anything is copied)
     struct Span {
         std::string_view text;
         uint32_t run = 0;
         uint64_t key = 0;
+        const Style* style = nullptr;
     };
     void split(const std::vector<Run>& runs);
     bool same(const Paragraph& kept, size_t para) const;
     uint64_t keyOf(size_t para) const;
     Entry* keptAs(std::vector<Entry>& old, const std::vector<size_t>& candidates, size_t para) const;
     std::unique_ptr<Paragraph> copied(size_t para) const;
-    void reuse(std::vector<Entry>& old, const std::vector<Run>& runs, const Measure& measure);
+    void reuse(std::vector<Entry>& old, const Measure& measure);
+    void placeUnits(Paragraph& p, size_t para, const Measure& measure) const;
     std::vector<Span> spans_;   // (the runs' paragraphs as pieces, each paragraph's from firsts_[i] to firsts_[i + 1]; kept:
     std::vector<uint32_t> firsts_;   // their capacity reused)
     std::vector<Entry> paras_;
     std::vector<Line> lines_;
-    float width_ = -1;
     Options options_;
 };
 

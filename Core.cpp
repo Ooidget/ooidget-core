@@ -38,18 +38,20 @@ struct OutlineMeasure final : TextMeasure {
     const FontOutlines* o;
     std::string face = "Inter";
     int weight = 0;
+    bool italic = false;   // (the outlines name a face by family and weight alone: an italic is the port's to measure)
     OutlineMeasure(TextMeasure& m, const FontOutlines* outlines) : in(m), o(outlines) {}
     void style(const json* l) override
     {
         in.style(l);
         face = l && l->contains("font") && (*l)["font"].is_string() ? FontOutlines::firstFamily((*l)["font"].get<std::string>()) : "Inter";
         weight = l && l->contains("weight") && (*l)["weight"].is_number() ? (*l)["weight"].get<int>() : 0;
+        italic = l && flag(*l, "italic");
     }
     void family(const std::string& n) override { in.family(n); }
     Line line(float size, bool bold) override { return in.line(size, bold); }
     Ink ink(std::wstring_view g, float size, bool bold) override
     {
-        if (o && !g.empty() && o->has(face))
+        if (o && !italic && !g.empty() && o->has(face))
             if (const auto i = o->ink(face, (char32_t)g[0], size, weight ? weight : bold ? boldWeight : normalWeight)) return { i->left, i->right, i->advance };
         return in.ink(g, size, bold);
     }
@@ -670,6 +672,15 @@ struct Modules {
         return g;
     }
 };
+// (a module's function f called as the member `key` that names it calls it)
+std::string fnCall(const std::string& f, const std::string& key)
+{
+    if (key == "fn") return f + "(u, s)";
+    if (key == "interaction" || key == "behaviour") return "(" + f + ")";
+    if (key == "edge") return f + "(t, a, x, y, s, m)";   // (an edge formula: called per point as the web calls it - a knob's knurls)
+    if (key == "decorate") return f + "(text, caret, state)";
+    return f + "(s, typeof ui === 'undefined' ? {} : ui, typeof m === 'undefined' ? {} : m)";
+}
 // a value { "fn": "name" | "module#name" } as the expression that calls it (inside a gradient's "fn": a function of u, s)
 void rewriteFns(json& v, Modules& mods, const std::string& key)
 {
@@ -693,12 +704,7 @@ void rewriteFns(json& v, Modules& mods, const std::string& key)
             v = "undefined";
             return;
         }
-        const std::string f = g + "[\"" + fn + "\"]";
-        v = key == "fn"                                ? f + "(u, s)" :
-            key == "interaction" || key == "behaviour" ? "(" + f + ")" :
-            key == "edge"                              ? f + "(t, a, x, y, s, m)"   // (an edge formula: called per point as the web calls it - a knob's knurls)
-                                                         :
-                                                         f + "(s, typeof ui === 'undefined' ? {} : ui, typeof m === 'undefined' ? {} : m)";
+        v = fnCall(g + "[\"" + fn + "\"]", key);
         return;
     }
     for (auto& [k2, x] : v.items()) rewriteFns(x, mods, k2);
@@ -776,11 +782,16 @@ Core::json Core::runtimeWidget(const json& component, const std::string& name, c
 // (a character of a script's name)
 static bool nameChar(char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '$'; }
 
-static bool readsEnv(const std::string& src)
+static bool namesEnv(const std::string& src)
 {
     for (size_t k = src.find("env"); k != std::string::npos; k = src.find("env", k + 3))
         if ((k == 0 || !nameChar(src[k - 1])) && (k + 3 >= src.size() || !nameChar(src[k + 3]))) return true;
-    return ooidget_ui::exprtokens::readsTokens(src);   // (token(): env.tokens, read by the script's token)
+    return false;
+}
+
+static bool readsEnv(const std::string& src)
+{
+    return namesEnv(src) || ooidget_ui::exprtokens::readsTokens(src);   // (token(): env.tokens, read by the script's token)
 }
 
 // expressions.md's environment, to the scripts when it has changed; a part's kept drawing and subtree depend on it from then on
@@ -923,13 +934,19 @@ struct ScriptTables {
     {
         for (const auto& [k, v] : motions.items()) motion += "'" + k + "': " + fn("s, ui, m", v.contains("follow") ? exprSource(v["follow"], "0") : exprSource(v.value("to", json("0")), "0")) + ",";
     }
-    // (an input's value as text, and its commit: the state an edited text sets)
+    // (an input's value as text, its commit - the state an edited text sets - and, when it has one, its decorate)
     void addInputs(const json& def)
     {
-        for (const auto& l : def.value("layers", json::array()))
-            inputs += l.contains("input") ?
-                          "{ value: " + fn("s", l["input"].value("value", std::string("''"))) + ", commit: " + fn("s, v", l["input"].value("commit", std::string("undefined"))) + " }," :
-                          std::string("null,");
+        for (const auto& l : def.value("layers", json::array())) {
+            if (!l.contains("input")) {
+                inputs += "null,";
+                continue;
+            }
+            const json& in = l["input"];
+            inputs += "{ value: " + fn("s", in.value("value", std::string("''"))) + ", commit: " + fn("s, v", in.value("commit", std::string("undefined")));
+            if (in.contains("decorate")) inputs += ", decorate: " + fn("text, caret, state", in.value("decorate", std::string("[]")));
+            inputs += " },";
+        }
     }
     // (a layer's text: spans on one line - their texts, an array - or its one text)
     void addText(const json& l)
@@ -981,6 +998,7 @@ std::string Core::makeScript(const json& def)
         " __val(f, s, ui) { try { const v = f(s, ui); return v === undefined ? null : v } catch (x) { return null } },"
         " __inputValue(i, s) { try { const v = input[i].value(s); return v == null ? '' : String(v) } catch (e) { return '' } },"
         " __inputCommit(i, s, v) { try { return input[i].commit(s, v) } catch (e) { return undefined } },"
+        " __inputDecorate(i, text, caret, state) { return input[i].decorate(text, caret, state) },"
         " __sample(f, n, s) { const o = []; for (let i = 0; i <= n; ++i) { let v = 0; try { v = +f(i / n, s || {}) || 0 } catch (e) {} o.push(Math.min(1, Math.max(0, v))) } return o },"
         " __light(s, ui) { try { const v = +light(s, ui); return isFinite(v) ? v : 270 } catch (e) { return 270 } },"
         " __motion(s, ui, m) { const o = {}; for (const k in motion) { try { o[k] = +motion[k](s, ui, m) || 0 } catch (e) { o[k] = 0 } } return o },"
@@ -4125,6 +4143,13 @@ int Core::placeAt(float x) const
     return edit_.free ? bestByte : best;
 }
 
+std::optional<size_t> Core::decorCaret(const Wrapped& w) const
+{
+    if (edit_.placeX >= 0) return std::nullopt;
+    if (edit_.selecting) return w.caret;
+    return (size_t)edit_.caret;
+}
+
 void Core::placeCaret(float x, float y)
 {
     edit_.goalX = -1;
@@ -4140,9 +4165,7 @@ void Core::placeCaret(float x, float y)
         edit_.caret = placeAt(x);
         return;
     }
-    const auto& lines = w->layout.lines();
-    const float row = std::floor((y - w->lineTop(0)) / w->pitch);
-    const wrap::Line& l = lines[(size_t)std::clamp(row, 0.f, (float)lines.size() - 1)];
+    const wrap::Line& l = w->layout.lines()[w->layout.lineAt(y - w->in.y + w->scroll)];
     const wrap::Caret c = w->layout.nearest(l, x - w->lineLeft(l));
     edit_.caret = (int)c.byte;
     edit_.upstream = c.upstream;
@@ -4152,14 +4175,20 @@ void Core::placeCaret(float x, float y)
 // frame, and till then the caret at its end, nothing selected - a key before that frame adds to the text, never replaces it)
 void Core::placeClick(float x, float y)
 {
-    if (editWrap()) {
-        placeCaret(x, y);
-        edit_.anchor = edit_.caret;
-        return;
-    }
-    edit_.placeX = x;
+    edit_.placeX = x;   // (to be placed: till it is, a decorated input stays as the click saw it)
     edit_.placeY = y;
+    if (Wrapped* w = editWrap()) return placePendingClick(*w);
     if (edit_.free) edit_.anchor = edit_.caret;
+}
+
+// (a click's place, now there are lines to find it in: the caret there, nothing selected, a decorated input decorated
+// with it)
+void Core::placePendingClick(Wrapped& w)
+{
+    placeCaret(edit_.placeX, edit_.placeY);
+    edit_.anchor = edit_.caret;
+    edit_.placeX = edit_.placeY = -1;
+    layOutWrapped(w, edit_.text, decorCaret(w));
 }
 
 void Core::clearSelection()
@@ -4589,8 +4618,15 @@ bool Core::keyToParts(const KeyEvent& e, bool ctrl)
 }
 
 // (where the caret steps to: a word's edge for Ctrl - free text's words -, a character; a mask's places one at a time)
-int Core::caretStep(bool forward, bool ctrl) const
-{ return edit_.free ? (ctrl ? wordStep(edit_.caret, forward) : forward ? utf8input::next(edit_.text, edit_.caret) : utf8input::previous(edit_.text, edit_.caret)) : edit_.caret + (forward ? 1 : -1); }
+int Core::caretStep(bool forward, bool ctrl)
+{
+    if (!edit_.free) return edit_.caret + (forward ? 1 : -1);
+    const auto on = [&](int from) { return forward ? utf8input::next(edit_.text, from) : utf8input::previous(edit_.text, from); };
+    int to = ctrl ? wordStep(edit_.caret, forward) : on(edit_.caret);
+    if (const Wrapped* w = editWrap())   // (on past a hidden stretch's inside, to its edge)
+        while (to > 0 && to < (int)edit_.text.size() && !w->layout.stopAt((uint32_t)to)) to = on(to);
+    return to;
+}
 
 // (left, right - Ctrl: a word -, home, end: the caret moved, the selection with it unless Shift is held. False: not one)
 bool Core::caretKey(int vk, bool shift, bool ctrl)
@@ -4619,15 +4655,15 @@ std::optional<int> Core::wrappedCaretKey(int vk, bool ctrl)
 {
     Wrapped* w = editWrap();
     if (!w) return std::nullopt;
-    const wrap::Line& l = w->layout.lines()[w->layout.lineOf(caretOf())];
-    const int page = std::max(1, (int)std::floor(w->in.h / w->pitch));
+    const size_t at = w->layout.lineOf(caretOf());
+    const wrap::Line& l = w->layout.lines()[at];
     switch (vk) {
     case 0x24: edit_.upstream = false; return ctrl ? 0 : (int)l.byte0;
     case 0x23: edit_.upstream = !ctrl && l.end == wrap::End::Word; return ctrl ? (int)edit_.text.size() : (int)w->layout.byteOf(l, w->layout.lastStop(l));
     case 0x26: return verticalTarget(*w, -1);
     case 0x28: return verticalTarget(*w, 1);
-    case 0x21: return verticalTarget(*w, -page);
-    case 0x22: return verticalTarget(*w, page);
+    case 0x21: return verticalTarget(*w, -(int)w->pageLines(at, false));
+    case 0x22: return verticalTarget(*w, (int)w->pageLines(at, true));
     default: return std::nullopt;
     }
 }
@@ -6913,7 +6949,8 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
 }
 
 // --- a multi-line input (layers.md: "multiline"): its text in lines at its padded box's width (EditWrap.h), the view
-// scrolled - to the caret while edited -, each line in sight on its own baseline; an edit's selection and caret line by line
+// scrolled - to the caret while edited -, each line in sight on its own baseline; an edit's selection and caret line by
+// line. A decorated one (Decorate.h) in its decorate function's looks and blocks
 RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
 {
     p.op.clip = true;   // (lines scrolled out of the box are not drawn past it)
@@ -6921,20 +6958,22 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     if (p.runs.empty()) return std::move(p.op);
     Wrapped& w = wrapped_[wrapKey(p.n.path, p.layer)];
     wrapStyle(w, p);
+    wrapDecorations(w, p);
     std::string joined;   // (not edited: its runs' texts as one, in its first run's style - as an edit has them)
     if (!p.editing)
         for (const auto& t : texts)
             if (t.is_string()) joined += t.get_ref<const std::string&>();
-    layOutWrapped(w, p.editing ? std::string_view(edit_.text) : std::string_view(joined));
+    layOutWrapped(w, p.editing ? std::string_view(edit_.text) : std::string_view(joined), p.editing ? decorCaret(w) : std::nullopt);
     if (p.editing) {
         edit_.line = p.box;
-        if (edit_.placeX >= 0) {   // (an edit begun by a click before its text was laid out: the caret there now)
-            placeCaret(edit_.placeX, edit_.placeY);
-            edit_.anchor = edit_.caret;
-            edit_.placeX = edit_.placeY = -1;
-        }
+        if (edit_.placeX >= 0) placePendingClick(w);   // (an edit begun by a click before its text was laid out)
     }
     wrapScroll(w, p);
+    if (w.decorations) {
+        decoratedStyles(p, w);
+        wrappedPanels(p, w);
+        wrappedBackgrounds(p, w);
+    }
     wrappedGlyphs(p, w);
     if (p.editing) {
         wrappedFills(p, w);
@@ -6962,7 +7001,9 @@ void Core::wrapStyle(Wrapped& w, const RunsPass& p)
     w.path = p.n.path;
     w.layer = p.layer;
     w.style = p.op.styles.front();
-    w.styleKey = hashMix(hashJson(w.style), hashFloat(r.size));
+    w.lineHeight = lineHeightOf(p.l);
+    w.zoom = p.n.z;
+    w.styleKey = hashMix(hashMix(hashJson(w.style), hashFloat(r.size)), hashFloat(w.lineHeight));
     w.size = r.size;
     w.bold = r.bold;
     w.spacing = r.spacing;
@@ -6971,29 +7012,133 @@ void Core::wrapStyle(Wrapped& w, const RunsPass& p)
     w.metrics = r.m;
     w.box = p.box;
     w.in = p.in;
-    w.pitch = r.size * lineHeightOf(p.l);
+    w.pitch = r.size * w.lineHeight;
     w.align = p.l.value("align", std::string("left"));
     const json& in = p.l["input"];
     w.scrollKey = in.value("scroll", std::string());
     w.heightKey = in.value("contentHeight", std::string());
 }
 
-float Core::Wrapped::lineLeft(const wrap::Line& l) const
+// (a decorated input's decorations: made when its layer has "decorate", and all forgotten when what the function can
+// read changed - its definition and modules, the tokens, the env)
+void Core::wrapDecorations(Wrapped& w, const RunsPass& p)
 {
-    const float room = in.w - layout.extent(l);
-    return align == "center" ? in.x + room / 2 : align == "right" ? in.x + room : in.x;
+    if (!p.l["input"].contains("decorate")) {
+        if (w.decorations) w.stale = true;
+        w.decorations.reset();
+        return;
+    }
+    // (the env - its size changes at every step of a resize - only for a function that names it, in itself or a module)
+    uint64_t key = hashMix(hashMix(p.n.defKey, tokensHash_), hashJson(hostEnv));
+    if (w.envDef != p.n.defKey) {   // (found once a definition: its modules are long)
+        const json& def = *p.n.def;
+        w.envDef = p.n.defKey;
+        w.namesEnv = namesEnv(p.l["input"]["decorate"].dump()) || (def.contains("__modules") && namesEnv(def["__modules"].dump()));
+    }
+    if (w.namesEnv) key = hashMix(key, envHash_);
+    if (w.decorations && w.decorKey == key) return;
+    w.decorations = std::make_unique<decor::Decorations>();
+    w.decorKey = key;
+    w.script = p.n.scriptKey;
+    w.stale = true;
 }
 
-// (its lines for text: laid out again only when its text, width or style changed - and then only its changed paragraphs,
-// each UTF-16 unit - as the core draws text - measured in its style and placed by TextLayout.h)
-void Core::layOutWrapped(Wrapped& w, std::string_view text)
+float Core::Wrapped::lineLeft(const wrap::Line& l) const
 {
-    if (w.layout.current(hashText(text), w.in.w, w.styleKey)) return;
+    const float room = in.w - l.left - l.right - layout.extent(l);
+    return in.x + l.left + (align == "center" ? room / 2 : align == "right" ? room : 0);
+}
+
+float Core::Wrapped::baseline(size_t i) const
+{
+    const wrap::Line& l = layout.lines()[i];
+    return lineTop(i) + (l.height - l.ascent - l.descent) / 2 + l.ascent;
+}
+
+size_t Core::Wrapped::pageLines(size_t from, bool down) const
+{
+    const auto& lines = layout.lines();
+    const float to = lines[from].top + (down ? in.h : -in.h);
+    if (down) return to >= layout.contentHeight() ? lines.size() : std::max<size_t>(1, layout.lineAt(to) - from);
+    if (to < 0) return from + 1;
+    size_t first = layout.lineAt(to);   // (the first line wholly within the page)
+    if (lines[first].top < to) ++first;
+    return first < from ? from - first : 1;
+}
+
+// (each look's style - the input's, the look's over it -, size and face metrics, as measured now)
+void Core::measureFaces(Wrapped& w, TextMeasure& M) const
+{
+    const Face own{ {}, w.size, w.bold, w.metrics };
+    w.faces.assign(1, own);
+    if (!w.decorations) return;
+    for (size_t k = 1; k < w.decorations->looks().size(); ++k) {
+        const json& over = w.decorations->looks()[k].style;
+        Face f = own;
+        f.style = w.style;
+        f.style.update(over);
+        if (over.contains("size")) f.size = over["size"].get<float>() * w.zoom;
+        M.style(&f.style);
+        f.metrics = M.line(f.size, f.bold);
+        M.style(nullptr);
+        w.faces.push_back(std::move(f));
+    }
+}
+
+// (what TextLayout.h and EditWrap.h lay out: the text as one run in the input's style, or - decorated, asked of its
+// function now - as its looks' runs, each look's line box and each paragraph's block)
+wrap::Source Core::wrappedSource(Wrapped& w, std::string_view text, TextMeasure& M)
+{
+    if (w.decorations) {
+        w.decorations->update(text, w.caret, [&](const std::string& paragraph, const json& caret, const json& state) {
+            const std::string args = json::array({ (int)w.layer, paragraph, caret, state }).dump(-1, ' ', false, json::error_handler_t::replace);
+            std::string r = js(w.script, "__inputDecorate", args);
+            if (r.empty() && !script_->lastError.empty()) error = script_->lastError;
+            return r;
+        });
+        if (!w.decorations->problem().empty()) error = w.decorations->problem();
+    }
+    measureFaces(w, M);
+    const auto lineBox = [&](const Face& f, bool hidden) { return wrap::RunBox{ f.size * w.lineHeight, f.metrics.baseline, f.metrics.height - f.metrics.baseline, hidden }; };
+    const auto style = [&](uint64_t key, bool hidden) { return typeset::Style{ key, w.spacing, w.gap, w.optical, 0, hidden }; };
+    if (!w.decorations) return { { { text, style(w.styleKey, false) } }, { lineBox(w.faces[0], false) }, {} };
+    wrap::Source s;
+    std::vector<typeset::Style> styles;
+    for (size_t k = 0; k < w.faces.size(); ++k) {
+        const decor::Look& look = w.decorations->looks()[k];
+        styles.push_back(style(hashMix(w.styleKey, hashText(look.key)), look.hidden));
+        s.boxes.push_back(lineBox(w.faces[k], look.hidden));
+    }
+    s.runs = w.decorations->runs(text, styles);
+    const float z = w.zoom;
+    for (const decor::Paragraph* p : w.decorations->paragraphs()) {
+        const decor::Block& b = p->block;
+        const float pad = b.panel ? w.decorations->panels()[b.panel - 1].pad * z : 0;
+        s.blocks.push_back({ b.indent * z + pad, pad, b.before * z, b.after * z, pad, b.panel, p->empty });
+    }
+    return s;
+}
+
+// (its lines for text: laid out again only when its text, width, style or - decorated - caret changed - and then only its
+// changed paragraphs, each UTF-16 unit - as the core draws text - measured in its look's face and placed by TextLayout.h)
+void Core::layOutWrapped(Wrapped& w, std::string_view text, std::optional<size_t> caret)
+{
+    if (!w.decorations) caret.reset();
+    if (!w.stale && w.caret == caret && w.layout.current(hashText(text), w.in.w, w.styleKey)) return;
+    w.stale = false;
+    w.caret = caret;
     FallbackMeasure fallback;
     OutlineMeasure M(measure ? *measure : fallback, outlines.get());
-    M.style(&w.style);
-    w.layout.update(text, w.in.w, { w.styleKey, w.spacing, w.gap, w.optical }, [&](uint32_t, wchar_t ch) {
-        const TextMeasure::Ink i = M.ink(std::wstring_view(&ch, 1), w.size, w.bold);
+    const wrap::Source source = wrappedSource(w, text, M);
+    size_t styled = SIZE_MAX;
+    w.layout.update(text, w.in.w, w.styleKey, source, [&](uint32_t look, wchar_t ch) {
+        const Face& f = w.faces[look];
+        if (look != styled) {   // (the face set once for the units that follow one another in it)
+            M.style(nullptr);
+            M.style(look ? &f.style : &w.style);
+            styled = look;
+        }
+        const TextMeasure::Ink i = M.ink(std::wstring_view(&ch, 1), f.size, f.bold);
         return typeset::Ink{ i.left, i.right, i.advance };
     });
     M.style(nullptr);
@@ -7005,7 +7150,7 @@ Core::Wrapped* Core::editWrap()
     if (!edit_.active || !edit_.multiline) return nullptr;
     const auto it = wrapped_.find(wrapKey(edit_.path, edit_.layer));
     if (it == wrapped_.end() || it->second.pitch <= 0) return nullptr;
-    layOutWrapped(it->second, edit_.text);
+    layOutWrapped(it->second, edit_.text, decorCaret(it->second));
     return it->second.layout.lines().empty() ? nullptr : &it->second;
 }
 
@@ -7021,19 +7166,27 @@ void Core::wrapScroll(Wrapped& w, const RunsPass& p)
     };
     if (!w.scrollKey.empty()) w.scroll = stateOf(w.scrollKey) * p.n.z;
     if (p.editing && edit_.reveal) {
-        const float top = (float)w.layout.lineOf(caretOf()) * w.pitch;
-        w.scroll = std::min(std::max(w.scroll, top + w.pitch - w.in.h), top);
+        const wrap::Line& l = w.layout.lines()[w.layout.lineOf(caretOf())];
+        w.scroll = std::min(std::max(w.scroll, l.top + l.height - w.in.h), l.top);
         edit_.reveal = false;
     }
-    w.scroll = std::clamp(w.scroll, 0.f, std::max(0.f, w.contentHeight() - w.in.h));
+    w.scroll = std::clamp(w.scroll, 0.f, std::max(0.f, w.layout.contentHeight() - w.in.h));
     json patch = json::object();
     constexpr float kChanged = 1e-3f;
     if (!w.scrollKey.empty() && std::abs(stateOf(w.scrollKey) - w.scroll / p.n.z) > kChanged) patch[w.scrollKey] = w.scroll / p.n.z;
-    if (!w.heightKey.empty() && std::abs(stateOf(w.heightKey) - w.contentHeight() / p.n.z) > kChanged) patch[w.heightKey] = w.contentHeight() / p.n.z;
+    if (!w.heightKey.empty() && std::abs(stateOf(w.heightKey) - w.layout.contentHeight() / p.n.z) > kChanged) patch[w.heightKey] = w.layout.contentHeight() / p.n.z;
     if (!patch.empty()) viewWrites_.push_back({ p.n.path, std::move(patch) });
 }
 
 namespace {
+// (a multi-line input's lines its box shows: [first, last))
+std::pair<size_t, size_t> linesInSight(const Rect& box, const std::vector<wrap::Line>& lines, float textTop)
+{
+    const float top = box.y - textTop, bottom = top + box.h;
+    const auto first = std::partition_point(lines.begin(), lines.end(), [&](const wrap::Line& l) { return l.top + l.height <= top; });
+    const auto last = std::partition_point(first, lines.end(), [&](const wrap::Line& l) { return l.top < bottom; });
+    return { (size_t)(first - lines.begin()), (size_t)(last - lines.begin()) };
+}
 // (the lines a box shows of lines whose first's top is top, pitch apart: [first, last))
 std::pair<size_t, size_t> linesInSight(const Rect& box, float top, float pitch, size_t count)
 {
@@ -7042,32 +7195,117 @@ std::pair<size_t, size_t> linesInSight(const Rect& box, float top, float pitch, 
 }
 }
 
-// (each line in sight's glyphs, on its baseline - the line box centred on its pitch -, in its colour; a selected one's own)
+// (a decorated input's styles as its glyphs and a renderer read them: its looks', a colour written "$key" the view's)
+void Core::decoratedStyles(RunsPass& p, const Wrapped& w)
+{
+    p.op.styles.clear();
+    for (const Face& f : w.faces) {
+        json st = &f == &w.faces.front() ? w.style : f.style;
+        if (st.contains("color")) stateColour(st["color"], p.n.view());
+        p.op.styles.push_back(std::move(st));
+    }
+}
+
+// (the panels in sight, across the padded box)
+void Core::wrappedPanels(RunsPass& p, const Wrapped& w)
+{
+    const Rect& clip = p.op.clipBox;
+    for (const wrap::Panel& panel : w.layout.panels()) {
+        const float top = w.in.y + panel.top - w.scroll, bottom = w.in.y + panel.bottom - w.scroll;
+        if (bottom <= clip.y || top >= clip.y + clip.h) continue;
+        const decor::Panel& look = w.decorations->panels()[panel.panel - 1];
+        json colour = look.color;
+        stateColour(colour, p.n.view());
+        const Colour c = colourAndAlphaOf(colour, 0);
+        p.op.fills.push_back({ { w.in.x, top, w.in.w, bottom - top }, c.rgb, hexOf(colour).empty() ? 0 : c.alpha, look.radius * p.n.z });
+    }
+}
+
+// (the backgrounds of the looks that have one, line by line in sight: behind each stretch of runs in a row with the same
+// background, as high as the tallest of their faces)
+void Core::wrappedBackgrounds(RunsPass& p, const Wrapped& w)
+{
+    const auto& lines = w.layout.lines();
+    const auto [first, last] = linesInSight(p.op.clipBox, lines, w.lineTop(0));
+    for (size_t li = first; li < last; ++li) {
+        const wrap::Line& l = lines[li];
+        const typeset::Paragraph& para = w.layout.para(l);
+        const float base = w.baseline(li), x = w.lineLeft(l);
+        const decor::Look* open = nullptr;   // (the stretch being made: its look, and its fill)
+        RunsOp::Fill fill{};
+        const auto close = [&] {
+            if (open && fill.r.w > 0) p.op.fills.push_back(fill);
+            open = nullptr;
+        };
+        uint32_t at = 0;
+        for (const typeset::Paragraph::Piece& piece : para.pieces) {
+            const uint32_t from = std::max(at, para.bytes[l.g0]), to = std::min(piece.end, para.bytes[l.g1]);
+            at = piece.end;
+            const decor::Look& look = w.decorations->looks()[piece.run];
+            if (from >= to || look.hidden) continue;   // (a hidden stretch breaks none)
+            if (look.background.is_null()) {
+                close();
+                continue;
+            }
+            const uint32_t start = w.layout.byteOf(l, l.g0) - para.bytes[l.g0];   // (the paragraph's first byte in the text)
+            const float x0 = x + w.layout.xOf(l, start + from), x1 = x + w.layout.xOf(l, start + to);
+            const TextMeasure::Line& m = w.faces[piece.run].metrics;
+            const float top = base - m.baseline, bottom = top + m.height;
+            if (open && open->background == look.background && open->radius == look.radius) {
+                const float high = std::min(fill.r.y, top), low = std::max(fill.r.y + fill.r.h, bottom);
+                fill.r = { fill.r.x, high, x1 - fill.r.x, low - high };
+                continue;
+            }
+            close();
+            json colour = look.background;
+            stateColour(colour, p.n.view());
+            if (hexOf(colour).empty()) continue;
+            const Colour c = colourAndAlphaOf(colour, 0);
+            open = &look;
+            fill = { { x0, top, x1 - x0, m.height }, c.rgb, c.alpha, look.radius * p.n.z };
+        }
+        close();
+    }
+}
+
+// (each look's colour as its glyphs are drawn: a decorated input's from the styles it made, else the input's own)
+std::vector<uint32_t> Core::lookInks(const RunsPass& p, const Wrapped& w)
+{
+    std::vector<uint32_t> inks;
+    for (size_t k = 0; k < w.faces.size(); ++k) inks.push_back(colourOf((w.decorations ? p.op.styles[k] : w.style).value("color", json()), defaultTextInk));
+    return inks;
+}
+
+// (each line in sight's glyphs, on its baseline, in their looks' faces and colours - hidden ones none; a selected one's
+// colour its own)
 void Core::wrappedGlyphs(RunsPass& p, const Wrapped& w)
 {
     const auto& lines = w.layout.lines();
     const json& in = p.l["input"];
-    const uint32_t ink = colourOf(w.style.value("color", json()), defaultTextInk);
-    const uint32_t picked = in.contains("selectionText") ? colourOf(in["selectionText"], 0xffffff) : ink;
+    const std::vector<uint32_t> inks = lookInks(p, w);
+    const bool recoloured = in.contains("selectionText");
+    const uint32_t picked = recoloured ? colourOf(in["selectionText"], 0xffffff) : 0;
     const uint32_t a = p.editing ? (uint32_t)std::min(edit_.caret, edit_.anchor) : 0, b = p.editing ? (uint32_t)std::max(edit_.caret, edit_.anchor) : 0;
-    const auto [first, last] = linesInSight(p.op.clipBox, w.lineTop(0), w.pitch, lines.size());
+    const auto [first, last] = linesInSight(p.op.clipBox, lines, w.lineTop(0));
     for (size_t li = first; li < last; ++li) {
         const wrap::Line& l = lines[li];
         const typeset::Paragraph& para = w.layout.para(l);
-        const float base = w.lineTop(li) + (w.pitch - w.metrics.height) / 2 + w.metrics.baseline, x = w.lineLeft(l) - para.origin(l.g0);
+        const float base = w.baseline(li), x = w.lineLeft(l) - para.origin(l.g0);
         for (uint32_t g = l.g0; g < l.g1; ++g) {
             const typeset::Glyph& q = para.glyphs[g];
             const bool hyphen = typeset::unbrokenHidden(q.ch);   // (shown only where its line breaks, as a hyphen-minus)
-            if (hyphen && !(g + 1 == l.g1 && l.hyphen > 0)) continue;
+            if (q.hidden || (hyphen && !(g + 1 == l.g1 && l.hyphen > 0))) continue;
             const uint32_t at = w.layout.byteOf(l, g);
             const float advance = hyphen ? l.hyphen : q.advance;
-            p.op.glyphs.push_back({ hyphen ? L'-' : q.ch, { x + q.x, base - w.metrics.baseline, advance + 2, w.metrics.height }, w.size, w.bold, at >= a && at < b ? picked : ink, 0, base });
+            const Face& f = w.faces[q.run];
+            p.op.glyphs.push_back(
+                { hyphen ? L'-' : q.ch, { x + q.x, base - f.metrics.baseline, advance + 2, f.metrics.height }, f.size, f.bold, recoloured && at >= a && at < b ? picked : inks[q.run], q.run, base });
         }
     }
 }
 
 // (the selection, line by line in sight: from its start - or the line's - to its end - or the line's, a line break
-// selected shown past it -, each the line's whole pitch high)
+// selected shown past it -, each the line's whole height)
 void Core::wrappedFills(RunsPass& p, const Wrapped& w)
 {
     if (edit_.caret == edit_.anchor) return;
@@ -7076,7 +7314,7 @@ void Core::wrappedFills(RunsPass& p, const Wrapped& w)
     const uint32_t colour = colourOf(in.value("selection", json(kSelectionColour)), kSelectionRgb);
     const float alpha = in.value("selectionAlpha", kSelectionAlpha);
     const uint32_t a = (uint32_t)std::min(edit_.caret, edit_.anchor), b = (uint32_t)std::max(edit_.caret, edit_.anchor);
-    const auto [first, last] = linesInSight(p.op.clipBox, w.lineTop(0), w.pitch, lines.size());
+    const auto [first, last] = linesInSight(p.op.clipBox, lines, w.lineTop(0));
     for (size_t li = first; li < last; ++li) {
         const wrap::Line& l = lines[li];
         const uint32_t next = li + 1 < lines.size() ? lines[li + 1].byte0 : (uint32_t)edit_.text.size() + 1;
@@ -7084,20 +7322,21 @@ void Core::wrappedFills(RunsPass& p, const Wrapped& w)
         const float x0 = w.layout.xOf(l, std::max(a, l.byte0));
         const float mark = l.end == wrap::End::Paragraph && !w.layout.lastParagraph(l) ? w.size * kNewlineMark : 0;
         const float x1 = b >= next ? w.layout.end(l) + mark : w.layout.xOf(l, b);
-        p.op.fills.push_back({ { w.lineLeft(l) + x0, w.lineTop(li), x1 - x0, w.pitch }, colour, alpha, 0 });
+        p.op.fills.push_back({ { w.lineLeft(l) + x0, w.lineTop(li), x1 - x0, l.height }, colour, alpha, 0 });
     }
 }
 
-// (the caret, nothing selected: on its line - a word-broken line's end, when it was put there -, its line box high)
+// (the caret, nothing selected: on its line - a word-broken line's end, when it was put there -, as high as the line's
+// ascent and descent)
 void Core::wrappedCaret(RunsPass& p, const Wrapped& w)
 {
     if (edit_.caret != edit_.anchor) return;
-    const auto& lines = w.layout.lines();
     const size_t li = w.layout.lineOf(caretOf());
-    const float h = std::ceil(w.metrics.height), top = w.lineTop(li) + (w.pitch - h) / 2;
+    const wrap::Line& l = w.layout.lines()[li];
+    const float h = std::ceil(l.ascent + l.descent), top = w.lineTop(li) + (l.height - h) / 2;
     const Rect& clip = p.op.clipBox;
     if (top + h <= clip.y || top >= clip.y + clip.h || !caretShown()) return;
-    const float x = w.lineLeft(lines[li]) + w.layout.xOf(lines[li], (uint32_t)edit_.caret);
+    const float x = w.lineLeft(l) + w.layout.xOf(l, (uint32_t)edit_.caret);
     p.op.fills.push_back({ { x - .5f * p.n.z, top, 1.f * p.n.z, h }, p.caretInk, 1, 0 });   // (1 wide: the system's caret width)
 }
 
@@ -7864,6 +8103,7 @@ json textCommon(json o, const json& l, const char* alignBy)
 {
     for (const auto& [k, key] : { std::pair{ "font", "font" }, std::pair{ "fontFile", "fontFile" } }) o[k] = l.value(key, json());
     if (flag(l, "clip")) o["clip"] = true;
+    if (flag(l, "italic")) o["italic"] = true;
     o["color"] = textColour(l.value("color", json()));
     o["align"] = l.value("align", json(alignBy));
     o["valign"] = textValign(l);

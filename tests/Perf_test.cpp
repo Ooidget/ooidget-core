@@ -11,6 +11,7 @@
 #include "Bundle.h"
 #include "CountingAlloc.h"
 #include "Core.h"
+#include "DecorateFixture.h"
 #include "Layout.h"
 #include "SvgWrite.h"
 #include <catch2/catch_test_macros.hpp>
@@ -373,12 +374,29 @@ std::string chapterText()
     }
     return t;
 }
+
+// (a chapter as Markdown: headings, paragraphs with emphasis and code, lists and fenced code, as decorate reads them)
+std::string markdownChapterText()
+{
+    static const char* words[] = { "the", "light", "came", "slowly", "over", "a", "harbour", "where", "nothing", "moved", "and", "she", "waited", "for", "morning" };
+    std::string t;
+    for (int p = 0; t.size() < 50000; ++p) {
+        if (p) t += "\n";
+        if (p % 12 == 0) t += "## A harbour at morning\n";
+        if (p % 7 == 3) t += "```\nlet light = 1\n\nwait(light)\n```\n";
+        if (p % 5 == 2) t += "- a list item with `code`\n- another item\n";
+        for (int w = 0; w < 90; ++w) {
+            const std::string word = words[(p * 7 + w * 3) % 15];
+            t += std::string(w ? " " : "") + (w % 23 == 11 ? "**" + word + "**" : w % 31 == 17 ? "`" + word + "`" : word);
+        }
+    }
+    return t;
 }
 
-// The chapter edited as markdown_area edits it: a multi-line input committed as typed, its view scrolled and its
-// height written for its scrollbar. Each keystroke - the key and the frame after it - timed, its allocations counted, and
-// the glyphs measured for it: one paragraph's, not the chapter's
-TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]")
+// A chapter edited as markdown_area edits it: a multi-line input committed as typed, its view scrolled and its
+// height written for its scrollbar - decorated by `decorate` when it names one. Each keystroke - the key and the frame
+// after it - timed, its allocations counted, and the glyphs measured for it: one paragraph's, not the chapter's
+void typeChapter(const std::string& name, const std::string& text, const char* decorate)
 {
     struct Counting final : TextMeasure {
         size_t inks = 0;
@@ -387,23 +405,25 @@ TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]")
         Line line(float s, bool) override { return { s * .8f, s * 1.2f, s * .7f, s * .3f }; }
         Ink ink(std::wstring_view, float s, bool) override { return ++inks, Ink{ 0, s * .5f, s * .5f }; }
     } m;
-    const json input = { { "text", true }, { "multiline", true }, { "live", true }, { "value", "s.text" }, { "commit", "({ text: v })" }, { "scroll", "top" }, { "contentHeight", "textH" } };
+    json input = { { "text", true }, { "multiline", true }, { "live", true }, { "value", "s.text" }, { "commit", "({ text: v })" }, { "scroll", "top" }, { "contentHeight", "textH" } };
+    if (decorate) input["decorate"] = decorate;
     const json layer = { { "runs", json::array({ { { "text", "s.text" } } }) }, { "box", { 20, 0, 720, 600 } }, { "size", 17 }, { "align", "left" }, { "input", input } };
-    const json widget = { { "size", { 760, 600 } }, { "focusable", true }, { "state", { { "text", chapterText() }, { "top", 0 }, { "textH", 0 } } }, { "layers", json::array({ layer }) } };
+    const json widget = { { "size", { 760, 600 } }, { "focusable", true }, { "state", { { "text", text }, { "top", 0 }, { "textH", 0 } } }, { "layers", json::array({ layer }) } };
     Page p(json{ { "components", { { "chapter", { { "widget", widget } } } } } }, "chapter");
     p.core->measure = &m;
     const Sample first = p.frame();
-    timing("chapter.first.frame", first.msFrame);
-    counter("chapter.first.glyphsMeasured", (double)m.inks);
+    timing(name + ".first.frame", first.msFrame);
+    counter(name + ".first.glyphsMeasured", (double)m.inks);
     p.warm();
     p.core->pointerDown(380, 300, p.now);
     p.core->pointerUp(380, 300, p.now);
     p.warm(2);
     REQUIRE(p.core->editing());
-    std::vector<double> ms, keyMs, keyAllocations, allocations, bytes, measured;
+    std::vector<double> ms, keyMs, keyAllocations, allocations, bytes, measured, asked;
     Run frames;
     for (int i = 0; i < 120; ++i) {
         const size_t inks = m.inks;
+        const int calls = p.core->jsCalls["__inputDecorate"];
         const auto a0 = counting_alloc::now();
         const auto t0 = bench::Clock::now();
         if (i % 40 == 39) p.core->key(0x0D, false, false, false, p.now);   // (now and then a new paragraph)
@@ -416,17 +436,25 @@ TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]")
         allocations.push_back((double)a.allocations);
         bytes.push_back((double)a.bytes);
         measured.push_back((double)(m.inks - inks));
+        asked.push_back((double)(p.core->jsCalls["__inputDecorate"] - calls));
     }
-    frames.record("chapter.typing");   // (the frames alone: laid out, evaluated, written as the page's SVG)
-    timing("chapter.keystroke", bench::median(ms));
-    timing("chapter.keystroke.key", bench::median(keyMs));
-    counter("chapter.keystroke.key.allocations", bench::median(keyAllocations));
-    counter("chapter.keystroke.allocations", bench::median(allocations));
-    counter("chapter.keystroke.allocBytes", bench::median(bytes));
-    counter("chapter.keystroke.glyphsMeasured", bench::median(measured));
+    CHECK(p.core->error == "");
+    if (decorate) counter(name + ".keystroke.paragraphsDecorated", bench::median(asked));
+    frames.record(name + ".typing");   // (the frames alone: laid out, evaluated, written as the page's SVG)
+    timing(name + ".keystroke", bench::median(ms));
+    timing(name + ".keystroke.key", bench::median(keyMs));
+    counter(name + ".keystroke.key.allocations", bench::median(keyAllocations));
+    counter(name + ".keystroke.allocations", bench::median(allocations));
+    counter(name + ".keystroke.allocBytes", bench::median(bytes));
+    counter(name + ".keystroke.glyphsMeasured", bench::median(measured));
     CHECK(p.core->state["text"].get<std::string>().size() > 50000);
     CHECK(bench::median(measured) < 1000);   // (the paragraph typed into, some 600 glyphs - not the chapter's 50000)
 }
+}
+
+TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]") { typeChapter("chapter", chapterText(), nullptr); }
+
+TEST_CASE("perf: a decorated 50 KB Markdown chapter typed into", "[perf][multiline][decorate]") { typeChapter("chapter.decorated", markdownChapterText(), ooidget_test::kDecorate); }
 
 namespace {
 // (a proportional face's advances, roughly, at 17 units: letters 6 to 11, a space 4.5 - every unit counted)

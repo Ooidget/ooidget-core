@@ -118,3 +118,58 @@ TEST_CASE("wrap: a line broken inside a word - its end and the next line's start
     CHECK(end.upstream);
     CHECK_FALSE(l.nearest(l.lines()[1], 0).upstream);
 }
+
+TEST_CASE("wrap: hidden units take no room and break no line; a caret stops at their stretch's edges only", "[wrap][decorate]")
+{
+    Units u;
+    Layout l;
+    const std::string text = "aaaa ## bbbb";   // ("## " hidden)
+    Source s;
+    s.runs = { { std::string_view(text).substr(0, 5), { 1 }, 0 }, { std::string_view(text).substr(5, 3), { 2, 0, 0, false, 0, true }, 1 }, { std::string_view(text).substr(8), { 1 }, 0 } };
+    l.update(text, 90, 1, s, u.measure());
+    CHECK(u.measured == 9);   // (the hidden units never measured)
+    REQUIRE(l.lines().size() == 1);   // (90 across: the nine seen)
+    const Line& line = l.lines().front();
+    CHECK(l.xOf(line, 5) == 50);
+    CHECK(l.xOf(line, 8) == 50);
+    CHECK(l.stopAt(5));
+    CHECK_FALSE(l.stopAt(6));
+    CHECK_FALSE(l.stopAt(7));
+    CHECK(l.stopAt(8));
+    CHECK(l.nearest(line, 50).byte == 5);
+    l.update(text, 50, 2, s, u.measure());   // (narrower: broken after the space before the hidden stretch, never at its own)
+    CHECK(starts(l) == std::vector<uint32_t>{ 0, 5 });
+}
+
+TEST_CASE("wrap: a line as tall as its tallest visible run; blocks inset and space paragraphs, a panel shared", "[wrap][decorate]")
+{
+    Units u;
+    Layout l;
+    const std::string text = "ab\ncd\n\nef";
+    Source s;
+    s.runs = { { std::string_view(text).substr(0, 1), { 1 }, 0 },
+               { std::string_view(text).substr(1, 2), { 2 }, 1 },
+               { std::string_view(text).substr(3, 4), { 3, 0, 0, false, 0, true }, 2 },
+               { std::string_view(text).substr(7), { 1 }, 0 } };
+    s.boxes = { { 10, 7, 2, false }, { 30, 21, 6, false }, { 50, 35, 10, true } };
+    s.blocks = { { 0, 0, 1, 2 }, { 20, 5, 0, 0, 4, 1, 0 }, { 20, 5, 0, 0, 4, 1, 1 }, { 0, 0, 3, 0 } };
+    l.update(text, 100, 1, s, u.measure());
+    const auto& lines = l.lines();
+    REQUIRE(lines.size() == 4);
+    CHECK(lines[0].height == 30);
+    CHECK(lines[0].ascent == 21);
+    CHECK(lines[0].top == 1);
+    CHECK(lines[1].height == 50);   // (nothing visible on it: its hidden run's)
+    CHECK(lines[1].top == 37);   // (1 + 30 + 2, and the panel's pad)
+    CHECK(lines[1].left == 20);
+    CHECK(lines[2].height == 30);   // (empty: its block's)
+    CHECK(lines[3].height == 10);
+    CHECK(lines[3].top == 37 + 50 + 30 + 4 + 3);
+    CHECK(l.contentHeight() == 134);
+    REQUIRE(l.panels().size() == 1);
+    CHECK(l.panels()[0].top == 33);
+    CHECK(l.panels()[0].bottom == 121);
+    CHECK(l.lineAt(0) == 0);
+    CHECK(l.lineAt(40) == 1);
+    CHECK(l.lineAt(1000) == 3);
+}
