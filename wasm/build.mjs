@@ -1,6 +1,7 @@
-// The headless core and QuickJS as WebAssembly, by emcc alone (no make or ninja on this machine): objects kept by flags and
+// The headless core and QuickJS as WebAssembly, by emcc alone (no make or ninja needed): objects kept by flags and
 // time, two compiles at once. Sources: Core.cpp and what it needs, QuickJS and nlohmann/json at the tags CMakeLists.txt pins.
 //   node wasm/build.mjs [--variant os-lto|os|o2-lto|o2] [--target core|conformance] [--names] [--extra "<flags>"] [--tag <name>] [--build <dir>] [--emsdk <dir>] [--native <dir>]
+// emscripten: --emsdk, else tools-emsdk beside the checkout, else the system's (emsdk.mjs).
 // QuickJS and nlohmann/json: <build>/deps, else those of the native build given by --native (its _deps, the tags CMakeLists.txt pins).
 // Writes <build>/<variant>/ooidget-core.{js,wasm}, stripped as shipped; with --names also <variant>/names/, the same with its function
 // names, what size.mjs splits by origin (a third of the file: never shipped). A variant's objects stay for the next run.
@@ -9,18 +10,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { staleObject } from './deps.mjs'
+import { emTool } from './emsdk.mjs'
 import { prepareQuickjs } from './quickjs-atom-patch.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url)), core = path.dirname(here), dev = path.dirname(core)
 const arg = (name, fallback) => { const k = process.argv.indexOf(`--${name}`); return k < 0 ? fallback : process.argv[k + 1] }
 const variant = arg('variant', 'os-lto'), target = arg('target', 'core')
 const build = path.resolve(arg('build', path.join(dev, 'build-core-wasm')))
-const emsdk = path.resolve(arg('emsdk', path.join(dev, 'tools-emsdk')))
 const native = arg('native') && path.join(path.resolve(arg('native')), '_deps'), own = path.join(build, 'deps')
 const [quickjs, jsonDir, harfbuzz] = fs.existsSync(path.join(own, 'quickjs')) || !native ? [path.join(own, 'quickjs'), path.join(own, 'json'), path.join(own, 'harfbuzz')] : [path.join(native, 'quickjs-src'), path.join(native, 'nlohmann_json-src'), path.join(native, 'harfbuzz-src')]
 const out = path.join(build, arg('tag', variant))   // (--extra: more compiler flags for an experiment, kept apart by --tag)
 const patchedQuickjs = prepareQuickjs(path.join(quickjs, 'quickjs.c'), path.join(out, 'quickjs-patched', 'quickjs.c'))
-const em = name => path.join(emsdk, 'upstream', 'emscripten', `${name}.exe`)
 
 // (-Oz for our C++ and -fno-rtti, which nothing here uses: 1640 KB down to 1343, no slower in the benchmark. QuickJS stays -Os: at -Oz its
 // frames leave the engine's own stack, not the 512 KB limit it checks, to overflow first on deep recursion, a trap instead of an error)
@@ -37,7 +37,7 @@ const includes = [core, path.join(core, 'plugin'), path.join(jsonDir, 'single_in
 const cxxFlags = [...level, '-std=c++20', '-fno-rtti', '-fwasm-exceptions', '-DNOMINMAX', '-DUNICODE', '-D_UNICODE', ...includes]
 const hbFlags = [...level, '-std=c++17', '-fno-rtti', '-fno-exceptions', '-DHB_NO_MT', ...includes]   // (one thread on the page; HarfBuzz uses no exceptions)
 const cFlags = [...level, '-Os', '-fwasm-exceptions', '-D_GNU_SOURCE', '-w', ...includes]
-const run = (tool, args) => new Promise((resolve, reject) => execFile(em(tool), args, { maxBuffer: 1 << 26 }, (e, so, se) => e ? reject(new Error(`${tool} ${args.at(-1)}\n${se}`)) : resolve(so)))
+const run = (tool, args) => new Promise((resolve, reject) => execFile(emTool(tool, arg('emsdk')), args, { maxBuffer: 1 << 26 }, (e, so, se) => e ? reject(new Error(`${tool} ${args.at(-1)}\n${se}`)) : resolve(so)))
 
 async function pool (jobs, width = 2) {   // (the brief's -j2)
   let next = 0

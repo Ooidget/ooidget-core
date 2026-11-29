@@ -5,8 +5,9 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { emTool } from './emsdk.mjs'
 
-const emnm = process.env.EMNM || path.resolve(import.meta.dirname, '..', '..', 'tools-emsdk', 'upstream', 'emscripten', 'emnm.exe')
+const emnm = process.env.EMNM || emTool('emnm')
 const kb = n => (n / 1024).toFixed(0).padStart(6)
 const gz = b => zlib.gzipSync(b, { level: 9 }).length
 const br = b => zlib.brotliCompressSync(b, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11, [zlib.constants.BROTLI_PARAM_LGWIN]: 24 } }).length

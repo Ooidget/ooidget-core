@@ -5,11 +5,12 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { emTool } from './emsdk.mjs'
 
-const here = path.dirname(fileURLToPath(import.meta.url)), core = path.dirname(here), dev = path.dirname(core)
+const here = path.dirname(fileURLToPath(import.meta.url)), core = path.dirname(here)
 
-export async function buildPlugin ({ sources, out, emsdk = path.join(dev, 'tools-emsdk'), timeout = 180000 }) {
-  const emcc = path.join(path.resolve(emsdk), 'upstream', 'emscripten', 'emcc.exe')
+export async function buildPlugin ({ sources, out, emsdk, timeout = 180000 }) {
+  const emcc = emTool('emcc', emsdk)
   fs.mkdirSync(path.dirname(out), { recursive: true })
   const args = ['-Oz', '-I', path.join(core, 'plugin'), '-sSTANDALONE_WASM=1', '--no-entry', '-sERROR_ON_UNDEFINED_SYMBOLS=0', '-sALLOW_MEMORY_GROWTH=1',
     ...sources, path.join(core, 'plugin', 'ooidget_plugin_wasm.c'), '-o', out]
