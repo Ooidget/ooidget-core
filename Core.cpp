@@ -58,13 +58,18 @@ struct OutlineMeasure final : TextMeasure {
 
 Core::Core() : script_(std::make_unique<Script>())
 {
-    // (a script's measure(text, size, family): its advances, as a text layer lays it out; no port: an estimate)
-    script_->measure = [this](const std::string& text, double size, const std::string& family) -> double {
+    // (a script's measure(text, size, family, weight): its advances, as a text or runs layer lays it out - a weight styled
+    // as a run's "weight" is, so a page's script measures a bold word as its runs layer draws it; no port: an estimate)
+    script_->measure = [this](const std::string& text, double size, const std::string& family, int weight) -> double {
         if (!measure) return text.size() * size * 0.5;
-        if (!family.empty()) measure->family(family);
+        json style = json::object();
+        if (!family.empty()) style["font"] = family;
+        if (weight > 0) style["weight"] = weight;
+        OutlineMeasure M(*measure, outlines.get());   // (as runStyles and prepareParagraph measure a run)
+        M.style(&style);
         float w = 0;
-        for (wchar_t ch : wide(text)) w += measure->ink(std::wstring_view(&ch, 1), (float)size, false).advance;
-        if (!family.empty()) measure->family({});
+        for (wchar_t ch : wide(text)) w += M.ink(std::wstring_view(&ch, 1), (float)size, false).advance;
+        M.style(nullptr);
         return w;
     };
     // (and its capHeight(size, family): the face's outlines when they are here - the same number on every runtime - else the port's)
@@ -7146,15 +7151,24 @@ void Core::selectionFills(RunsPass& p, const PreparedText& t)
 // (its runs as TextLayout.h takes them: each its text and style - hashed with its size, as an input's is -, measured in it)
 void Core::prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& prepared)
 {
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    // (a layer's tabSize: its tabs' stops that many of a run's spaces apart - a listing's columns -, else a tab's own glyph)
+    const float tabSize = p.l.value("tabSize", 0.f);
+    const auto tabOf = [&](size_t k) {
+        if (!(tabSize > 0)) return 0.f;
+        M.style(&p.op.styles[k]);
+        const float space = M.ink(L" ", p.runs[k].size, p.runs[k].bold).advance;
+        M.style(nullptr);
+        return tabSize * space;
+    };
     std::vector<typeset::Run> runs;
     for (size_t k = 0; k < p.runs.size(); ++k) {
         const RunStyle& r = p.runs[k];
         p.op.texts.push_back(k < texts.size() && texts[k].is_string() ? texts[k].get<std::string>() : std::string());
-        runs.push_back({ {}, { hashMix(hashJson(p.op.styles[k]), hashFloat(r.size)), r.spacing, r.gap, r.optical } });
+        runs.push_back({ {}, { hashMix(hashJson(p.op.styles[k]), hashFloat(r.size)), r.spacing, r.gap, r.optical, tabOf(k) } });
     }
     for (size_t k = 0; k < runs.size(); ++k) runs[k].text = p.op.texts[k];   // (views of the op's own texts, now they stay put)
-    FallbackMeasure fallback;
-    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
     std::optional<uint32_t> styled;
     prepared.prepare(runs, [&](uint32_t run, wchar_t ch) {
         if (styled != run) M.style(&p.op.styles[run]);
@@ -7206,7 +7220,8 @@ static float leadingSpace(const typeset::Paragraph& para)
 }
 
 // (its lines lineHeight x the first run's size apart, placed in the box as one block by valign, each line box centred in
-// its pitch; each line across the box by align, at its width as set - a line that continues its paragraph past the hang)
+// its pitch; each line across the box by align, at its width as set - a paragraph's first line in by the layer's indent,
+// a line that continues its paragraph past the hang)
 void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
 {
     const auto& lines = prepared.lines();
@@ -7215,11 +7230,12 @@ void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
     const std::string_view align = paragraphAlign(p.l);
     const float top = paragraphTop(p, lines.size(), pitch);
     const bool aLine = lines.size() == 1 && !breaksLines(p.l);   // (selectable, the one line it is without: placed as one)
-    const float hang = p.l.value("hang", 0.f) * p.n.z;
+    const float hang = p.l.value("hang", 0.f) * p.n.z, firstIndent = p.l.value("indent", 0.f) * p.n.z;
     for (size_t li = 0; li < lines.size(); ++li) {
         const typeset::Line& l = lines[li];
         const bool continues = li > 0 && lines[li - 1].para == l.para;   // (broken, not begun by a line feed: hung)
-        const float indent = continues && hang ? hang + leadingSpace(prepared.paragraph(l.para)) : 0;
+        // (a paragraph's first line in by its indent - CSS's text-indent -, a continuing one past the hang)
+        const float indent = !continues ? firstIndent : hang ? hang + leadingSpace(prepared.paragraph(l.para)) : 0;
         const float room = p.in.w - indent - (l.width + l.delta * (float)l.spaces);
         const float x = aLine && l.next > l.start ? lineOfRunsX(p, prepared, l) : p.in.x + indent + (align == "center" ? room / 2 : align == "right" ? room : 0);
         const float base = top + (float)li * pitch + (pitch - first.m.height) / 2 + first.m.baseline;
@@ -7263,7 +7279,7 @@ void Core::paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const ty
     for (uint32_t g = g0; g < g1; ++g) {
         const typeset::Glyph& q = para.glyphs[g];
         if (typeset::unbrokenHidden(q.ch)) continue;
-        glyph(q.ch, q.run, x0 + q.x + shift, q.advance);
+        if (q.ch != L'\t') glyph(q.ch, q.run, x0 + q.x + shift, q.advance);   // (a tab draws nothing: its advance is the gap)
         if (q.ch == L' ' || q.ch == L'\t') shift += l.delta;
     }
     if (l.ending == typeset::End::Hyphen) {

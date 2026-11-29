@@ -31,6 +31,7 @@ struct Style {
     uint64_t key = 0;
     float spacing = 0, gap = 0;
     bool optical = false;
+    float tab = 0;   // (a tab's stops, this far apart from its paragraph's start: it advances to the next; 0: its glyph's own advance)
 };
 
 // A run: its text (UTF-8; a byte that is not well formed taken as Latin-1) in its style

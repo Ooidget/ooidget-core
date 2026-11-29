@@ -19,6 +19,10 @@ bool isSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
 
 // --- prepare: a paragraph's units measured and placed, its break opportunities found -----------------------------------
 
+// (a tab at x: to the next of its stops, `stop` apart from the paragraph's start - one a hair past x is the next but one,
+// as a tab in a text editor at a stop goes to the next)
+float tabAdvance(float x, float stop) { return (std::floor(x / stop + 1e-4f) + 1) * stop - x; }
+
 // (each unit placed after the one before: by its advance and its run's letterSpacing, or - kern "optical" - by its ink,
 // as Core's measureRuns places a line's; a soft hyphen at the end of the advance before it, moving nothing)
 struct Placer {
@@ -34,9 +38,10 @@ struct Placer {
             p.glyphs.push_back({ ch, run, last ? last->x + last->advance : 0, 0 });
             return;
         }
-        const Ink ink = measure(run, ch);
         const Style& s = runs[run].style;
+        Ink ink = measure(run, ch);
         const float x = !last ? 0 : s.optical ? last->x + before.right + s.gap - ink.left : last->x + before.advance + runs[last->run].style.spacing;
+        if (ch == L'\t' && s.tab > 0) ink = { 0, 0, tabAdvance(x, s.tab) };   // (to the next stop; no ink)
         last = Glyph{ ch, run, x, ink.advance };
         p.glyphs.push_back(*last);
         before = ink;

@@ -178,7 +178,7 @@ Script::Script()
     ctx = JS_NewContext(rt);   // (the standard built-ins only: no std / os modules, nothing reaches the host)
     JS_SetContextOpaque(ctx, this);   // (but measure: a text's width, the host's answer)
     JSValue g = JS_GetGlobalObject(ctx);
-    JS_SetPropertyStr(ctx, g, "measure", JS_NewCFunction(ctx, &measureFn, "measure", 3));
+    JS_SetPropertyStr(ctx, g, "measure", JS_NewCFunction(ctx, &measureFn, "measure", 4));
     JS_SetPropertyStr(ctx, g, "__ooExtension", JS_NewCFunction(ctx, &extensionFn, "__ooExtension", 2));
     JS_SetPropertyStr(ctx, g, "capHeight", JS_NewCFunction(ctx, &capHeightFn, "capHeight", 2));
     JS_SetPropertyStr(ctx, g, "token", JS_NewCFunction(ctx, &tokenFn, "token", 2));
@@ -243,7 +243,8 @@ static JSValue measureFn(JSContext* c, JSValue, int argc, JSValue* argv)
             JS_FreeCString(c, f);
         }
     }
-    return JS_NewFloat64(c, s && s->measure ? s->measure(text, size, family) : text.size() * size * 0.5);   // (no host: an estimate)
+    const int weight = (int)std::clamp(numArg(c, argc, argv, 3, 0), 0.0, 1000.0);   // (a CSS weight; none: the regular)
+    return JS_NewFloat64(c, s && s->measure ? s->measure(text, size, family, weight) : text.size() * size * 0.5);   // (no host: an estimate)
 }
 static JSValue capHeightFn(JSContext* c, JSValue, int argc, JSValue* argv)
 {

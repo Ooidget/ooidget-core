@@ -52,6 +52,11 @@ lines by the core, once, for every runtime. What the core does, and where:
   a line feed - that far past the paragraph's own indentation (the advance of the spaces and tabs it begins with,
   `leadingSpace`): a wrapped listing line stays under its own code. Its place is the line's x for the pointer and the
   highlight too.
+- **Indent** (`Core::paragraphLines`): a layer's `indent` sets each paragraph's first line that far in (CSS's
+  text-indent) - a book's paragraph after a paragraph.
+- **Tab stops** (`Style::tab`, `Placer`'s `tabAdvance`): a layer's `tabSize` puts its tabs' stops that many of a run's
+  spaces apart from the paragraph's start; a tab advances to the next (one a hair past a stop to the one after), draws
+  nothing, and stays a tab in the text - a copy is exact. Without it a tab is its glyph's own advance, as before.
 
 ## The breaking's parameters
 

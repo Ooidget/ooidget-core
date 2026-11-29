@@ -67,9 +67,10 @@ public:
     bool overBudget() const { return interrupts > kScriptBudget; }
     unsigned lastInterrupts() const { return interrupts; }
     static unsigned peakInterrupts();   // (the most any call in this process has used, for calibrating)
-    // measure(text, size, family) in a script: the text's width in px, as the host lays it out (a check box's focus rect
-    // round its label) - the host's to answer; unset, an estimate
-    std::function<double(const std::string& text, double size, const std::string& family)> measure;
+    // measure(text, size, family, weight) in a script: the text's width in px, as the host lays it out (a check box's focus
+    // rect round its label) at that CSS weight (0, or none given: the face's regular) - the host's to answer; unset, an
+    // estimate
+    std::function<double(const std::string& text, double size, const std::string& family, int weight)> measure;
     // capHeight(size, family): the face's cap height in px (text centred optically: its caps in a row's middle, a menu's
     // labels) - the host's to answer; unset, an estimate (0.7 em)
     std::function<double(double size, const std::string& family)> capHeight;

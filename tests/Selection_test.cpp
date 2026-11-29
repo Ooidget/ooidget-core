@@ -273,6 +273,60 @@ TEST_CASE("selection: breaks given by the layer are its lines, soft - copied as 
     CHECK(r.c.selectionText() == "cd");
 }
 
+TEST_CASE("selection: a paragraph's first line in by indent; tabs to stops tabSize spaces apart, drawing nothing, copied as tabs", "[core][selection]")
+{
+    // (every glyph 10, the stops 40 apart from the paragraph's start: the tab after "a" - at 10 - goes to 40, the one
+    //  after "cd" - at 80 - to 120; a line broken before "cd"; "e" the second paragraph's first line, in too)
+    const json t = text("a\tb cd\tx\ne", 0, 0, 300, 80, { { "breaks", { 4 } }, { "indent", 15 }, { "tabSize", 4 }, { "align", "left" } });
+    Reader r(page({ { "layers", json::array({ t }) } }));
+    const auto drawn = drawnRuns(r.frame());
+    REQUIRE(drawn.size() == 1);
+    REQUIRE(drawn[0].lines.size() == 3);
+    CHECK(drawn[0].lines[0].x == Catch::Approx(15));   // (the first line in by its indent)
+    CHECK(drawn[0].lines[1].x == Catch::Approx(0));   // (a continuing line: no hang given)
+    CHECK(drawn[0].lines[2].x == Catch::Approx(15));   // (a paragraph's first, after a line feed)
+    std::vector<std::pair<wchar_t, float>> glyphs;
+    for (const auto& g : drawn[0].glyphs) glyphs.push_back({ g.ch, g.at.x });
+    CHECK(std::none_of(glyphs.begin(), glyphs.end(), [](const auto& g) { return g.first == L'\t'; }));   // (a tab draws nothing)
+    const auto at = [&](wchar_t ch) {
+        for (const auto& g : glyphs)
+            if (g.first == ch) return g.second;
+        return -1.f;
+    };
+    CHECK(at(L'b') == Catch::Approx(15 + 40));   // ("a", then the tab to the first stop)
+    CHECK(at(L'x') == Catch::Approx(120 - 60));   // (at the paragraph's 120; its line starts at "c", the paragraph's 60)
+    CHECK(r.key(kA, false, true));
+    CHECK(r.key(kC, false, true));
+    CHECK(r.clip == "a\tb cd\tx\ne");
+}
+
+// (a face whose bold is wider: 12 a glyph at weight 600 or more, as a run's "weight" styles it, else 10)
+struct Weighted final : ooidget::TextMeasure {
+    int weight = 0;
+    void style(const json* l) override { weight = l && l->contains("weight") ? (*l)["weight"].get<int>() : 0; }
+    void family(const std::string&) override {}
+    Line line(float s, bool) override { return { s, s, s * .7f, 0 }; }
+    Ink ink(std::wstring_view, float, bool) override { return weight >= 600 ? Ink{ 1, 11, 12 } : Ink{ 1, 9, 10 }; }
+};
+
+TEST_CASE("selection: a script's measure takes a weight, and measures as a runs layer at that weight is laid out", "[core][selection]")
+{
+    Weighted w;
+    const json runs = { { "runs", json::array() },
+                        { "runsExpr", "[{ text: measure('ab', 10, 'F', 700) + ',' + measure('ab', 10, 'F') + ',' + measure('ab', 10, 'F', 400) }]" },
+                        { "selectable", true } };
+    Reader r(page({ { "layers", json::array({ runs }) } }), none, &w);
+    const auto drawn = drawnRuns(r.frame());
+    REQUIRE(drawn.size() == 1);
+    CHECK(drawn[0].texts[0] == "24,20,20");
+    // (a bold run of the same text: its glyphs 12 apart, as measured)
+    const json bold = { { "runs", json::array({ { { "text", "'ab'" }, { "weight", 700 } } }) }, { "selectable", true }, { "align", "left" } };
+    Reader b(page({ { "layers", json::array({ bold }) } }), none, &w);
+    const auto glyphs = drawnRuns(b.frame())[0].glyphs;
+    REQUIRE(glyphs.size() == 2);
+    CHECK(glyphs[1].at.x - glyphs[0].at.x == Catch::Approx(12));
+}
+
 TEST_CASE("selection: set by the host as selection() gives it, checked by the next frame; null clears it and its menu", "[core][selection]")
 {
     Reader r(page());

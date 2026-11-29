@@ -74,11 +74,14 @@ and where:
 - **Set by the host** (`Core::select`, 29 Nov 2026): the selection as `selection()` gives it, or null - nothing selected,
   its menu closed. The next frame checks it as any (`settleSelection`): an end no selectable layer has drops it. A
   host clears it when what it shows is replaced under the same instances - the app's reader turning a page, whose blocks
-  keep their paths (`1.<block>`) -, and sets one for a snapshot (ooidget_app's `oo_snapshot_png` input).
+  keep their paths (`1.<block>`) -, and sets one for a snapshot (ooidget_app's `oo_snapshot_png_input`, a
+  `{ "select": … }` step).
 - **A page's own lines** (29 Nov 2026): a paginator that breaks a block's lines by its own measure gives them as the
   layer's `breaks` (paragraph-layout.md's Given) - soft breaks, so a copy across them keeps the text's spaces -, and its
   runs, as many as the block has, as `runsExpr` (computed runs carry their own `text`). The app's `page_text` is
-  built so. A runs layer's `boxExpr` places it, as a text layer's does (before that, a runs layer was drawn in its
+  built so. Its script measures a word as the layer draws it: `measure(text, size, family, weight)` - the weight styled
+  as a run's `weight` is, through the same `OutlineMeasure` (29 Nov 2026; a measure without a weight is the regular,
+  as before) -, so a line with bold in it ends where the paginator put it. A runs layer's `boxExpr` places it, as a text layer's does (before that, a runs layer was drawn in its
   static box or the node's).
 
 ## Cost
