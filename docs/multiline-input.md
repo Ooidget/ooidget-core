@@ -20,7 +20,7 @@ core does, and where:
   line's glyphs, its first byte, its end, and its extent and end widths the same).
 - **The layer** (`Core::evalWrapped`, Core.cpp): a runs layer with such an input, or a text layer (`evalWrappedText`, as
   a text area's input with no text of its own is), whether edited or not. Its first run's style; lines `lineHeight` (1.35
-  by default) x size apart from the box's top, aligned by `align` (left by default), clipped to the box. Only the lines in the box become glyphs
+  by default) x size apart from the box's top (a decorated input's each its own height), aligned by `align` (left by default), clipped to the box. Only the lines in the box become glyphs
   in its `RunsOp`; the selection is a fill per line, the caret a fill on its line. `Core::wrapped_` keeps each layer's
   lines by node path and layer, so a click places the caret at once, from the lines drawn the frame before; an entry
   goes at the end of the frame its node leaves the tree, or its layer stops being a multi-line input (`pruneWrapped`).
@@ -36,6 +36,81 @@ core does, and where:
 - **Writers**: native (`OoidgetHost::paintRunsOp`) and the page's SVG (`SvgWrite.cpp`'s `runGlyphs`) draw each glyph at
   its own place and baseline and each fill as a rectangle, so they draw the lines, the caret and the selection with no
   change of their own. The JSON draw list gives the lines drawn as the span's text, a newline between them.
+
+## Decorated input
+
+A multi-line input with `decorate` draws its text styled - headings, emphasis, code, lists, marks that show only near the
+caret - while its value stays the plain source: the caret, the selection, the clipboard, undo and what is committed are
+places in that text. Nothing of any markup language is in the core.
+
+```json
+"input": { "text": true, "multiline": true, "value": "s.body", "commit": "({ body: v })",
+           "decorate": { "fn": "markdown#decorate" } }
+```
+
+`decorate` is an expression with `text`, `caret` and `state`, or `{ "fn": ... }`, a module's function called
+`f(text, caret, state)`. It is asked for **one paragraph at a time** (the text between two line feeds):
+
+| argument | |
+|---|---|
+| `text` | the paragraph, without its line feed |
+| `caret` | the caret's offset in it, in UTF-16 units (0 to `text.length`, a JavaScript index); `null` when the caret is in another paragraph, or the input is not edited |
+| `state` | what the paragraph before returned as its `state`; `null` for the first |
+
+It returns an array of spans, or `{ "spans": [...], "state": any JSON }` - `state` is handed to the next paragraph (a
+fence open, a list's depth); left out, `null`.
+
+A span is `{ "from": n, "to": n, "style": {...} }`, `from` and `to` UTF-16 offsets in the paragraph (clamped to it).
+Spans may overlap: each stretch's style is the styles of the spans over it laid one on the other, in the array's order,
+member by member. Every member is optional:
+
+| `style` member | |
+|---|---|
+| `font` | a font family, as a layer's `font` |
+| `size` | in design units (above 0) |
+| `weight` | 100 to 900 |
+| `italic` | `true`: the family's italic face, where it has one (a font file added under the family's name, or an installed face; macOS: an added file only) |
+| `color` | a colour, or `"$key"`, the view's member `key` |
+| `background` | a colour or `"$key"`, filled behind the stretch, line by line, as high as its face's line box |
+| `radius` | the background's corner radius, design units |
+| `hidden` | `true`: no room, not drawn, not a break opportunity, and no caret stop between two hidden units - the stretch's two edges are stops |
+| `block` | the paragraph's block (below): of any span in it, whatever its stretch; later spans over earlier, member by member |
+
+| `block` member | |
+|---|---|
+| `indent` | the lines' inset from the left, design units: every line, wrapped ones too |
+| `before`, `after` | space above and below the paragraph |
+| `panel` | `{ "color": c, "radius": r, "pad": p }`: a fill across the padded box behind the paragraph; paragraphs one after another with an equal panel share one. `pad` is the room above the first line, below the last, and left and right of the text (added to `indent`) |
+
+An empty paragraph's line takes the style of all its spans (`{ "from": 0, "to": 0, "style": ... }`).
+
+**What it may read.** The three arguments, its module's constants, `token()` and the extensions every expression has -
+not the component's state (`s`): a colour that follows the state is written `"$key"`. It must be pure: a paragraph is
+asked for again only when its text, the caret in it or the incoming state changed (a state that changes asks for the
+paragraphs after it, until one hands on the same state as before). All are asked again when the definition, the tokens or
+the host's `env` change - and the frame's `env`, only for a function whose source (or whose component's modules) names
+`env`. Each call has a script call's budget. A call that fails, or returns something else, leaves its paragraph plain
+and sets the core's `error`.
+
+**Lines.** A line is as tall as the tallest visible run on it: its size times the layer's `lineHeight`; runs share one
+baseline, their tallest ascent and descent centred in the line. A line with nothing visible is as tall as its hidden
+runs.
+
+**Caret and pointer.** Left and Right (and with Ctrl, a word) step over a hidden stretch to its edge. Up, Down, Page Up
+and Page Down keep the goal x across lines of any height, choosing among the stops of the target line as it is drawn
+before the caret gets there. A click takes the nearest stop; where a hidden stretch ends a line, the stop after it.
+Backspace and Delete take the source's characters. While the pointer is held down - a click, a drag - the decorations
+stay as they were drawn at the press, so what is pointed at does not move; they follow the caret once it is let go. A
+click that begins the edit is placed on the text as it was shown.
+
+**Core:** `Decorate.h` (`decor::Decorations`: the calls, cached per paragraph; the spans as looks and blocks),
+`EditWrap.h` (`wrap::Source`: runs, line boxes, blocks), `TextLayout.h` (a hidden run's units; a paragraph's own
+width), `Core.cpp` (`wrappedSource`, `wrappedPanels`, `wrappedBackgrounds`). The draw list is a runs op as any
+multi-line input's: panels and backgrounds are its `fills` (panels, then backgrounds, then the selection and the caret),
+each look one of its `runs`. Conformance cases: `tests/conformance/decorate.json`.
+
+Not in this version: a hanging indent, tables, images and boxes in place of text, a panel inset with its block's indent,
+and the state the function reads.
 
 ## Cost
 
@@ -54,3 +129,8 @@ Release build of 28 Nov 2026 (the core's fallback measure, counted):
 | allocations for a keystroke | 17 456 (85 277 before `runGlyphs` built a run's attributes once) |
 
 The SVG of an edited layer is written whole at each change (311 KB a keystroke here): the page's cost now, not the core's.
+
+Decorated (`perf: a decorated 50 KB Markdown chapter typed into`, the tests' decorate function), 29 Nov 2026, Linux
+Release, medians of 15 runs: first frame 2.8 ms (every paragraph asked for), a keystroke 1.8 ms (the key
+0.57 ms, evaluation 0.17 ms, the rest the SVG), one paragraph asked for and its 103 glyphs measured. The same machine
+typed the undecorated chapter in 2.1 ms, as before the change.

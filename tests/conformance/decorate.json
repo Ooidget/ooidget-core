@@ -1,0 +1,414 @@
+{
+ "cases": [
+  {
+   "name": "mixed sizes: each line as tall as its tallest run",
+   "kind": "drawlist",
+   "components": {
+    "area": {
+     "widget": {
+      "size": [
+       100,
+       100
+      ],
+      "focusable": true,
+      "state": {
+       "t": "A\nb",
+       "high": 0
+      },
+      "layers": [
+       {
+        "runs": [
+         {
+          "text": "s.t"
+         }
+        ],
+        "box": [
+         0,
+         0,
+         100,
+         100
+        ],
+        "align": "left",
+        "lineHeight": 1.5,
+        "input": {
+         "text": true,
+         "multiline": true,
+         "live": true,
+         "value": "s.t",
+         "commit": "({ t: v })",
+         "decorate": "[{ from: 0, to: text.length, style: { size: text === 'A' ? 24 : 12, background: '#ff0000' } }]",
+         "contentHeight": "high"
+        }
+       }
+      ]
+     }
+    }
+   },
+   "root": "area",
+   "size": [
+    100,
+    100
+   ],
+   "expect": {
+    "ops": [
+     {
+      "op": "runs",
+      "runs": [
+       {
+        "text": ""
+       },
+       {
+        "text": "A",
+        "size": 24
+       },
+       {
+        "text": "\nb",
+        "size": 12
+       }
+      ],
+      "fills": [
+       {
+        "rect": [
+         0,
+         3.6,
+         12,
+         28.8
+        ],
+        "color": "#ff0000",
+        "radius": 0
+       },
+       {
+        "rect": [
+         0,
+         37.8,
+         6,
+         14.4
+        ],
+        "color": "#ff0000",
+        "radius": 0
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "mixed sizes: the content height is the lines'",
+   "kind": "scene",
+   "components": {
+    "area": {
+     "widget": {
+      "size": [
+       100,
+       100
+      ],
+      "focusable": true,
+      "state": {
+       "t": "A\nb",
+       "high": 0
+      },
+      "layers": [
+       {
+        "runs": [
+         {
+          "text": "s.t"
+         }
+        ],
+        "box": [
+         0,
+         0,
+         100,
+         100
+        ],
+        "align": "left",
+        "lineHeight": 1.5,
+        "input": {
+         "text": true,
+         "multiline": true,
+         "live": true,
+         "value": "s.t",
+         "commit": "({ t: v })",
+         "decorate": "[{ from: 0, to: text.length, style: { size: text === 'A' ? 24 : 12, background: '#ff0000' } }]",
+         "contentHeight": "high"
+        }
+       }
+      ]
+     }
+    }
+   },
+   "root": "area",
+   "size": [
+    100,
+    100
+   ],
+   "steps": [
+    {
+     "expect": {
+      "high": 54
+     }
+    }
+   ]
+  },
+  {
+   "name": "a block: its space around it and a panel with its pad, an empty paragraph too",
+   "kind": "drawlist",
+   "components": {
+    "area": {
+     "widget": {
+      "size": [
+       100,
+       100
+      ],
+      "focusable": true,
+      "state": {
+       "t": "",
+       "high": 0
+      },
+      "layers": [
+       {
+        "runs": [
+         {
+          "text": "s.t"
+         }
+        ],
+        "box": [
+         0,
+         0,
+         100,
+         100
+        ],
+        "align": "left",
+        "lineHeight": 1.5,
+        "input": {
+         "text": true,
+         "multiline": true,
+         "live": true,
+         "value": "s.t",
+         "commit": "({ t: v })",
+         "decorate": "[{ from: 0, to: 0, style: { block: { indent: 4, before: 2, after: 3, panel: { color: '#00ff00', pad: 5, radius: 2 } } } }]",
+         "contentHeight": "high"
+        }
+       }
+      ]
+     }
+    }
+   },
+   "root": "area",
+   "size": [
+    100,
+    100
+   ],
+   "expect": {
+    "ops": [
+     {
+      "op": "runs",
+      "runs": [
+       {
+        "text": ""
+       }
+      ],
+      "fills": [
+       {
+        "rect": [
+         0,
+         2,
+         100,
+         28
+        ],
+        "color": "#00ff00",
+        "radius": 2
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "hidden units: no caret stop inside, one at each edge",
+   "kind": "scene",
+   "components": {
+    "area": {
+     "widget": {
+      "size": [
+       100,
+       100
+      ],
+      "focusable": true,
+      "state": {
+       "t": "a<<x>>b",
+       "high": 0
+      },
+      "layers": [
+       {
+        "runs": [
+         {
+          "text": "s.t"
+         }
+        ],
+        "box": [
+         0,
+         0,
+         100,
+         100
+        ],
+        "align": "left",
+        "lineHeight": 1.5,
+        "input": {
+         "text": true,
+         "multiline": true,
+         "live": true,
+         "value": "s.t",
+         "commit": "({ t: v })",
+         "decorate": "(m => m ? [{ from: m.index, to: m.index + m[0].length, style: { hidden: true } }] : [])(/<<[^>]*>>/.exec(text))",
+         "contentHeight": "high"
+        }
+       }
+      ]
+     }
+    }
+   },
+   "root": "area",
+   "size": [
+    100,
+    100
+   ],
+   "steps": [
+    {
+     "down": [
+      1,
+      8
+     ]
+    },
+    {
+     "up": [
+      1,
+      8
+     ]
+    },
+    {
+     "key": {
+      "vk": 39
+     }
+    },
+    {
+     "key": {
+      "vk": 39
+     }
+    },
+    {
+     "text": "!",
+     "expect": {
+      "t": "a<<x>>!b"
+     }
+    }
+   ]
+  },
+  {
+   "name": "hidden units: a selection across them copies the source; cut and undo",
+   "kind": "scene",
+   "components": {
+    "area": {
+     "widget": {
+      "size": [
+       100,
+       100
+      ],
+      "focusable": true,
+      "state": {
+       "t": "a<<x>>b",
+       "high": 0
+      },
+      "layers": [
+       {
+        "runs": [
+         {
+          "text": "s.t"
+         }
+        ],
+        "box": [
+         0,
+         0,
+         100,
+         100
+        ],
+        "align": "left",
+        "lineHeight": 1.5,
+        "input": {
+         "text": true,
+         "multiline": true,
+         "live": true,
+         "value": "s.t",
+         "commit": "({ t: v })",
+         "decorate": "(m => m ? [{ from: m.index, to: m.index + m[0].length, style: { hidden: true } }] : [])(/<<[^>]*>>/.exec(text))",
+         "contentHeight": "high"
+        }
+       }
+      ]
+     }
+    }
+   },
+   "root": "area",
+   "size": [
+    100,
+    100
+   ],
+   "steps": [
+    {
+     "down": [
+      1,
+      8
+     ]
+    },
+    {
+     "up": [
+      1,
+      8
+     ]
+    },
+    {
+     "key": {
+      "vk": 39,
+      "shift": true
+     }
+    },
+    {
+     "key": {
+      "vk": 39,
+      "shift": true
+     }
+    },
+    {
+     "key": {
+      "vk": 39,
+      "shift": true
+     }
+    },
+    {
+     "key": {
+      "vk": 67,
+      "ctrl": true
+     },
+     "copied": "a<<x>>b"
+    },
+    {
+     "key": {
+      "vk": 88,
+      "ctrl": true
+     },
+     "expect": {
+      "t": ""
+     }
+    },
+    {
+     "key": {
+      "vk": 90,
+      "ctrl": true
+     },
+     "expect": {
+      "t": "a<<x>>b"
+     }
+    }
+   ]
+  }
+ ]
+}
