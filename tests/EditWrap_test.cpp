@@ -173,3 +173,35 @@ TEST_CASE("wrap: a line as tall as its tallest visible run; blocks inset and spa
     CHECK(l.lineAt(40) == 1);
     CHECK(l.lineAt(1000) == 3);
 }
+
+TEST_CASE("wrap: a line too narrow for a unit still starts only at a caret stop, never inside a hidden stretch", "[wrap][decorate]")
+{
+    Units u;
+    Layout l;
+    const std::string text = "axyzbc<<<<d";
+    const auto part = [&](size_t from, size_t n, bool hidden) {
+        return ooidget::typeset::Run{ std::string_view(text).substr(from, n), { hidden ? 2u : 1u, 0, 0, false, 0, hidden }, hidden ? 1u : 0u };
+    };
+    Source s;
+    s.runs = { part(0, 1, false), part(1, 3, true), part(4, 2, false), part(6, 4, true), part(10, 1, false) };
+    for (const float width : { -50.f, 0.f, 5.f, 15.f }) {
+        INFO(width);
+        l.update(text, width, (uint64_t)(width + 100), s, u.measure());
+        for (const Line& line : l.lines()) CHECK(l.stopAt(line.byte0));
+    }
+}
+
+TEST_CASE("wrap: the line at a y in the space above a block is that block's", "[wrap][decorate]")
+{
+    Units u;
+    Layout l;
+    Source s;
+    const std::string text = "ab\ncd";
+    s.runs = { { text, { 1 }, 0 } };
+    s.boxes = { { 10, 7, 2, false } };
+    s.blocks = { { 0, 0, 0, 5 }, { 0, 0, 8, 0, 4, 1 } };
+    l.update(text, 100, 1, s, u.measure());
+    CHECK(l.lineAt(12) == 0);   // (the first's space after it)
+    CHECK(l.lineAt(16) == 1);   // (the second's space before)
+    CHECK(l.lineAt(24) == 1);   // (its panel's pad)
+}

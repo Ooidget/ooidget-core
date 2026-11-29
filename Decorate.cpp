@@ -2,6 +2,8 @@
 #include "Hash.h"
 #include "RenderValues.h"
 #include <algorithm>
+#include <numeric>
+#include <set>
 
 namespace ooidget::decor {
 
@@ -33,14 +35,17 @@ size_t unitsBefore(std::string_view text, size_t byte)
     return at.size() - 1;
 }
 
-// (the spans of what was returned, their offsets as bytes within the text; one without a from, a to and a style: a problem)
+// (the spans of what was returned, their offsets as bytes within the text; one without a from, a to and a style, or more
+// than a paragraph takes: a problem)
 std::vector<Span> spansOf(const json& list, const std::string& text, std::string& problem)
 {
     std::vector<Span> spans;
     if (list.empty()) return spans;
     const std::vector<uint32_t> at = unitBytes(text);
     const auto byte = [&](const json& v) { return at[(size_t)std::clamp(v.get<double>(), 0.0, (double)(at.size() - 1))]; };
-    for (const json& s : list) {
+    if (list.size() > kMostSpans) problem = "decorate: a paragraph takes " + std::to_string(kMostSpans) + " spans, not " + std::to_string(list.size());
+    for (size_t k = 0; k < std::min(list.size(), kMostSpans); ++k) {
+        const json& s = list[k];
         const bool whole = s.is_object() && s.contains("from") && s["from"].is_number() && s.contains("to") && s["to"].is_number() && s.contains("style") && s["style"].is_object();
         if (whole) spans.push_back({ byte(s["from"]), byte(s["to"]), &s["style"] });
         else problem = "decorate: a span is { from, to, style }, not " + s.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -87,9 +92,36 @@ Look lookOf(const json& style)
     return look;
 }
 
+// (the spans over one place after another: those begun at or before it and not ended, in the array's order - found by
+// the spans' starts and ends in turn, not by asking each span at each place)
+class Over {
+public:
+    explicit Over(const std::vector<Span>& spans) : spans_(spans), starts_(spans.size()), ends_(spans.size())
+    {
+        std::iota(starts_.begin(), starts_.end(), size_t{ 0 });
+        ends_ = starts_;
+        std::sort(starts_.begin(), starts_.end(), [&](size_t a, size_t b) { return spans[a].from < spans[b].from; });
+        std::sort(ends_.begin(), ends_.end(), [&](size_t a, size_t b) { return spans[a].to < spans[b].to; });
+    }
+    // the spans over the stretch from byte `at` to the next place any begins or ends; asked in order
+    const std::set<size_t>& from(uint32_t at)
+    {
+        for (; begun_ < starts_.size() && spans_[starts_[begun_]].from <= at; ++begun_)
+            if (spans_[starts_[begun_]].to > at) on_.insert(starts_[begun_]);
+        for (; ended_ < ends_.size() && spans_[ends_[ended_]].to <= at; ++ended_) on_.erase(ends_[ended_]);
+        return on_;
+    }
+
+private:
+    const std::vector<Span>& spans_;
+    std::vector<size_t> starts_, ends_;
+    size_t begun_ = 0, ended_ = 0;
+    std::set<size_t> on_;
+};
+
 // (the segments of a text the spans lie over: cut at every span's ends, each cut's style the styles of the spans over it
-// laid one on the other, in order)
-std::vector<std::pair<uint32_t, json>> cutsOf(const std::vector<Span>& spans, uint32_t size)
+// - the last kMostOverlap of them, more a problem - laid one on the other, in order)
+std::vector<std::pair<uint32_t, json>> cutsOf(const std::vector<Span>& spans, uint32_t size, std::string& problem)
 {
     std::vector<uint32_t> at{ 0, size };
     for (const Span& s : spans) {
@@ -99,42 +131,128 @@ std::vector<std::pair<uint32_t, json>> cutsOf(const std::vector<Span>& spans, ui
     std::sort(at.begin(), at.end());
     at.erase(std::unique(at.begin(), at.end()), at.end());
     std::vector<std::pair<uint32_t, json>> cuts;
+    Over over(spans);
     for (size_t k = 1; k < at.size(); ++k) {
+        const std::set<size_t>& on = over.from(at[k - 1]);
+        auto first = on.begin();
+        if (on.size() > kMostOverlap) {
+            problem = "decorate: more than " + std::to_string(kMostOverlap) + " spans over one another";
+            first = std::prev(on.end(), (std::ptrdiff_t)kMostOverlap);
+        }
         json style = json::object();
-        for (const Span& s : spans)
-            if (s.from <= at[k - 1] && s.to >= at[k]) overlay(style, *s.style);
+        for (auto it = first; it != on.end(); ++it) overlay(style, *spans[*it].style);
         cuts.emplace_back(at[k], std::move(style));
     }
     return cuts;
 }
 }
 
+struct Decorations::Pass {
+    const Decorate& call;
+    std::optional<size_t> caret;   // (in the paragraph at hand's bytes, when it is in it)
+    std::string state = "null";
+    int stateAsks = kStateAsks;
+    bool stopped = false;
+};
+
 void Decorations::clear()
 {
     entries_.clear();
     paragraphs_.clear();
+    plain_.clear();
     looks_.clear();
     panels_.clear();
     lookNumber_.clear();
     panelNumber_.clear();
+    pending_ = false;
     intern(json::object());
 }
 
-// (a style's look's number, one the same as another's the same look)
+// (a style's look's number, one the same as another's the same look; past the most kept, the plain one, a problem)
 uint32_t Decorations::intern(const json& style)
 {
     Look look = lookOf(style);
-    const auto [it, added] = lookNumber_.try_emplace(look.key, (uint32_t)looks_.size());
-    if (added) looks_.push_back(std::move(look));
-    return it->second;
+    if (const auto it = lookNumber_.find(look.key); it != lookNumber_.end()) return it->second;
+    if (looks_.size() >= kMostLooks) {
+        problem_ = "decorate: more than " + std::to_string(kMostLooks) + " looks";
+        return 0;
+    }
+    lookNumber_.emplace(look.key, (uint32_t)looks_.size());
+    looks_.push_back(std::move(look));
+    return (uint32_t)looks_.size() - 1;
 }
 
 uint32_t Decorations::panelOf(const json& panel)
 {
     if (!panel.is_object() || !panel.contains("color")) return 0;
-    const auto [it, added] = panelNumber_.try_emplace(panel.dump(-1, ' ', false, json::error_handler_t::replace), (uint32_t)panels_.size() + 1);
-    if (added) panels_.push_back({ panel["color"], numberAt(panel, "radius"), numberAt(panel, "pad") });
-    return it->second;
+    const std::string key = panel.dump(-1, ' ', false, json::error_handler_t::replace);
+    if (const auto it = panelNumber_.find(key); it != panelNumber_.end()) return it->second;
+    if (panels_.size() >= kMostPanels) {
+        problem_ = "decorate: more than " + std::to_string(kMostPanels) + " panels";
+        return 0;
+    }
+    panels_.push_back({ panel["color"], numberAt(panel, "radius"), numberAt(panel, "pad") });
+    return panelNumber_[key] = (uint32_t)panels_.size();
+}
+
+namespace {
+// (the looks and panels still used given numbers in a row, in their order, the others dropped: old number -> new)
+template <class T> std::vector<uint32_t> keepUsed(std::vector<T>& all, const std::vector<bool>& used)
+{
+    std::vector<uint32_t> to(all.size(), 0);
+    std::vector<T> kept;
+    for (size_t k = 0; k < all.size(); ++k) {
+        if (!used[k]) continue;
+        to[k] = (uint32_t)kept.size();
+        kept.push_back(std::move(all[k]));
+    }
+    all = std::move(kept);
+    return to;
+}
+}
+
+// (which looks and panels the paragraphs kept use - the plain look always)
+void Decorations::markUsed(std::vector<bool>& looks, std::vector<bool>& panels) const
+{
+    looks[0] = true;
+    for (const auto& [key, variants] : entries_)
+        for (const auto& v : variants) {
+            for (const Segment& s : v->paragraph.segments) looks[s.look] = true;
+            looks[v->paragraph.empty] = true;
+            if (v->paragraph.block.panel) panels[v->paragraph.block.panel - 1] = true;
+        }
+}
+
+// (the paragraphs kept, and the tables' numbers by key, given the looks' and panels' new numbers)
+void Decorations::renumber(const std::vector<uint32_t>& look, const std::vector<uint32_t>& panel, const std::vector<bool>& panels)
+{
+    for (auto& [key, variants] : entries_)
+        for (auto& v : variants) {
+            for (Segment& s : v->paragraph.segments) s.look = look[s.look];
+            v->paragraph.empty = look[v->paragraph.empty];
+            if (uint32_t& p = v->paragraph.block.panel) p = panel[p - 1] + 1;
+        }
+    lookNumber_.clear();
+    for (size_t k = 0; k < looks_.size(); ++k) lookNumber_.emplace(looks_[k].key, (uint32_t)k);
+    std::unordered_map<std::string, uint32_t> numbers;
+    for (const auto& [key, number] : panelNumber_)
+        if (panels[number - 1]) numbers.emplace(key, panel[number - 1] + 1);
+    panelNumber_ = std::move(numbers);
+}
+
+// The looks and panels no paragraph kept uses dropped, once they are most of a table that has grown: a function whose
+// styles follow the text (a colour typed) leaves one behind at every change. Numbers change: the next layout measures
+// what moved to another number
+void Decorations::compact()
+{
+    constexpr size_t kSlack = 64;
+    if (looks_.size() <= kSlack && panels_.size() <= kSlack) return;
+    std::vector<bool> looks(looks_.size(), false), panels(panels_.size(), false);
+    markUsed(looks, panels);
+    const auto count = [](const std::vector<bool>& used) { return (size_t)std::count(used.begin(), used.end(), true); };
+    if (looks_.size() <= kSlack + 2 * count(looks) && panels_.size() <= kSlack + 2 * count(panels)) return;
+    const std::vector<uint32_t> look = keepUsed(looks_, looks), panel = keepUsed(panels_, panels);
+    renumber(look, panel, panels);
 }
 
 // (the spans of what the function returned - spans, or { spans, state } -, its state into the paragraph; anything else a
@@ -169,7 +287,7 @@ Paragraph Decorations::read(const std::string& text, const std::string& returned
     }
     out.block = { numberAt(block, "indent"), numberAt(block, "before"), numberAt(block, "after"), panelOf(block.value("panel", json())) };
     if (text.empty()) out.empty = intern(whole);
-    for (const auto& [end, style] : cutsOf(spans, (uint32_t)text.size())) {
+    for (const auto& [end, style] : cutsOf(spans, (uint32_t)text.size(), problem_)) {
         const uint32_t look = intern(style);
         if (!out.segments.empty() && out.segments.back().look == look) out.segments.back().end = end;
         else out.segments.push_back({ end, look });
@@ -177,31 +295,91 @@ Paragraph Decorations::read(const std::string& text, const std::string& returned
     return out;
 }
 
-const std::vector<const Paragraph*>& Decorations::update(std::string_view text, std::optional<size_t> caret, const Decorate& ask)
+// (a paragraph left plain, handing on the state it got: this update's alone)
+const Paragraph& Decorations::plain(size_t size, const std::string& state)
 {
+    auto p = std::make_unique<Paragraph>();
+    if (size) p->segments.push_back({ (uint32_t)size, 0 });
+    p->state = state;
+    plain_.push_back(std::move(p));
+    return *plain_.back();
+}
+
+// (the function asked for a paragraph under the pass's state, its answer kept - a failed one too, plain, handing on the
+// state it got: not asked again until something of it changes)
+const Paragraph& Decorations::ask(Variants& variants, std::string_view line, Pass& pass)
+{
+    const std::string own(line);
+    const json at = pass.caret ? json(unitsBefore(line, *pass.caret)) : json();
+    const Answer answer = pass.call(own, at, json::parse(pass.state));
+    pass.stopped = answer.overBudget;
+    auto v = std::make_unique<Variant>(Variant{ pass.state, read(own, answer.returned), update_ });
+    if (answer.returned.empty()) v->paragraph.state = pass.state;
+    variants.push_back(std::move(v));
+    return variants.back()->paragraph;
+}
+
+// (a paragraph as decorated under the pass's state: kept; else asked; else - the asks used up, or a call out of its
+// budget before it - as it was last decorated, or plain)
+const Paragraph& Decorations::decorated(std::string_view line, Pass& pass)
+{
+    key_.assign(pass.caret ? std::to_string(*pass.caret) : std::string()).append(1, '\n').append(line);   // (the caret holds no line feed)
+    Variants& variants = entries_[key_];
+    Variant* last = nullptr;
+    for (const auto& v : variants) {
+        if (v->state == pass.state) {
+            v->used = update_;
+            return v->paragraph;
+        }
+        if (!last || v->used > last->used) last = v.get();
+    }
+    if (!pass.stopped) {
+        if (!last) return ask(variants, line, pass);
+        if (pass.stateAsks > 0) {
+            --pass.stateAsks;
+            return ask(variants, line, pass);
+        }
+        pending_ = true;
+    }
+    if (!last) return plain(line.size(), pass.state);
+    last->used = update_;
+    return last->paragraph;
+}
+
+// (what this update did not have goes: a text no longer there, and of a paragraph's other states all but the last)
+void Decorations::prune()
+{
+    std::erase_if(entries_, [&](auto& entry) {
+        Variants& variants = entry.second;
+        if (std::none_of(variants.begin(), variants.end(), [&](const auto& v) { return v->used == update_; })) return true;
+        uint64_t before = 0;
+        for (const auto& v : variants)
+            if (v->used != update_) before = std::max(before, v->used);
+        std::erase_if(variants, [&](const auto& v) { return v->used != update_ && v->used != before; });
+        return false;
+    });
+}
+
+const std::vector<const Paragraph*>& Decorations::update(std::string_view text, std::optional<size_t> caret, const Decorate& call)
+{
+    compact();
     ++update_;
     problem_.clear();
     paragraphs_.clear();
-    std::string state = "null";
+    plain_.clear();
+    pending_ = false;
+    Pass pass{ call, std::nullopt };
     for (size_t from = 0;;) {
         const size_t nl = text.find('\n', from), end = nl == std::string_view::npos ? text.size() : nl;
-        const std::string_view line = text.substr(from, end - from);
-        const bool here = caret && *caret >= from && *caret <= end;
-        const json at = here ? json(unitsBefore(line, *caret - from)) : json();
-        key_.assign(here ? at.dump() : std::string()).append(1, '\n').append(state).append(1, '\n').append(line);   // (neither holds a line feed)
-        auto it = entries_.find(key_);
-        if (it == entries_.end()) {
-            const std::string own(line);
-            Paragraph made = read(own, ask(own, at, json::parse(state)));
-            it = entries_.emplace(key_, Entry{ std::move(made) }).first;
-        }
-        it->second.used = update_;
-        paragraphs_.push_back(&it->second.paragraph);
-        state = it->second.paragraph.state;
+        pass.caret = caret && *caret >= from && *caret <= end ? std::optional<size_t>(*caret - from) : std::nullopt;
+        const Paragraph& p = decorated(text.substr(from, end - from), pass);
+        paragraphs_.push_back(&p);
+        pass.state = p.state;
         if (nl == std::string_view::npos) break;
         from = nl + 1;
     }
-    std::erase_if(entries_, [&](const auto& e) { return e.second.used != update_; });
+    if (pass.stopped) pending_ = false;   // (not gone on with by itself: it would run out again at every frame)
+    prune();
     return paragraphs_;
 }
 

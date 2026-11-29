@@ -79,11 +79,14 @@ void Layout::place(const Source& source)
         const Block& b = blockOf(source, para);
         const bool opens = b.panel && (para == 0 || blockOf(source, para - 1).panel != b.panel);
         const bool closes = b.panel && (para + 1 == prepared_.size() || blockOf(source, para + 1).panel != b.panel);
+        const double above = y;
         y += b.before;
         if (opens) {
             panels_.push_back({ (float)y, (float)y, b.panel });
             y += b.pad;
         }
+        const size_t first = i;
+        if (first < lines_.size()) lines_[first].lead = (float)(y - above);
         for (; i < lines_.size() && lines_[i].para == para; ++i) {
             lines_[i].top = (float)y;
             y += lines_[i].height;
@@ -99,7 +102,7 @@ void Layout::place(const Source& source)
 
 size_t Layout::lineAt(float y) const
 {
-    const auto it = std::upper_bound(lines_.begin(), lines_.end(), y, [](float v, const Line& l) { return v < l.top; });
+    const auto it = std::upper_bound(lines_.begin(), lines_.end(), y, [](float v, const Line& l) { return v < l.top - l.lead; });
     return it == lines_.begin() ? 0 : (size_t)(it - lines_.begin()) - 1;
 }
 

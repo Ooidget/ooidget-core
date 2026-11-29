@@ -84,6 +84,10 @@ member by member. Every member is optional:
 
 An empty paragraph's line takes the style of all its spans (`{ "from": 0, "to": 0, "style": ... }`).
 
+**Limits.** A paragraph takes 2000 spans (more are passed over), and of those over one place the last 32 apply. At most
+1024 looks and 256 panels are kept (past them, plain); those no paragraph uses any more are dropped. Sizes and a block's
+room are at most 100 000, a weight 1 to 1000. Each of these sets the core's `error` when it cuts something off.
+
 **What it may read.** The three arguments, its module's constants, `token()` and the extensions every expression has -
 not the component's state (`s`): a colour that follows the state is written `"$key"`. It must be pure: a paragraph is
 asked for again only when its text, the caret in it or the incoming state changed (a state that changes asks for the
@@ -92,13 +96,28 @@ the host's `env` change - and the frame's `env`, only for a function whose sourc
 `env`. Each call has a script call's budget. A call that fails, or returns something else, leaves its paragraph plain
 and sets the core's `error`.
 
+**A change carried down.** A paragraph's decoration under the state it had before its present one is kept, so a fence
+closed and opened again asks only for the paragraph typed into. Where a new state reaches far, one update asks at most
+64 paragraphs only because their state changed; the others keep their decoration, and each frame after carries the change
+on (frames are asked for until it reaches the end, or a paragraph hands on the state it did). Paragraphs go from the top,
+so those after the change - what is in sight, while typing - come first; until it ends, the content height is partly the
+old one. So an update's worst case is: every new text asked (a first frame, a paste: all of it), 64 more, and one call
+out of its budget. A state change over n paragraphs is done in n / 64 frames; its toggle back is drawn whole in one
+frame, which measures again every paragraph that changed.
+
+**A call out of its budget** (some 50 ms) ends the asking for that update: its paragraph is kept plain until its text,
+caret or state changes, the others keep what they had, a new one is plain for now, and no frames are asked for by this.
+The next change asks again. So a function that never returns costs one budget an update, not one a paragraph.
+
 **Lines.** A line is as tall as the tallest visible run on it: its size times the layer's `lineHeight`; runs share one
 baseline, their tallest ascent and descent centred in the line. A line with nothing visible is as tall as its hidden
 runs.
 
 **Caret and pointer.** Left and Right (and with Ctrl, a word) step over a hidden stretch to its edge. Up, Down, Page Up
 and Page Down keep the goal x across lines of any height, choosing among the stops of the target line as it is drawn
-before the caret gets there. A click takes the nearest stop; where a hidden stretch ends a line, the stop after it.
+before the caret gets there. A click takes the nearest stop - in the space above a block or in its panel's pad, a stop of
+that block -; where a hidden stretch ends a line, the stop after it. Once the button is let go, the view shows the caret's
+line wherever the new decorations moved it.
 Backspace and Delete take the source's characters. While the pointer is held down - a click, a drag - the decorations
 stay as they were drawn at the press, so what is pointed at does not move; they follow the caret once it is let go. A
 click that begins the edit is placed on the text as it was shown.
@@ -134,3 +153,9 @@ Decorated (`perf: a decorated 50 KB Markdown chapter typed into`, the tests' dec
 Release, medians of 15 runs: first frame 2.8 ms (every paragraph asked for), a keystroke 1.8 ms (the key
 0.57 ms, evaluation 0.17 ms, the rest the SVG), one paragraph asked for and its 103 glyphs measured. The same machine
 typed the undecorated chapter in 2.1 ms, as before the change.
+
+A fence at the top of that chapter, each line numbered so that none shares a decoration (`perf: a fence opened and
+closed at the top of a decorated 50 KB chapter`, medians of 9 runs, the key and its frame): a key that changes no state
+1.9 ms; opening it 4.0 ms, the change carried to the end in 4 more frames of at most 1.6 ms (205 paragraphs asked);
+closing it 3.3 ms and opening it again 3.6 ms, one paragraph asked, every changed paragraph measured again in that
+frame (a key typed with the fence open, most of the chapter then small code, 3.4 ms).

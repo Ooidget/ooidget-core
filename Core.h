@@ -985,6 +985,7 @@ protected:
     RunsOp evalWrapped(RunsPass& p, const json& texts);
     void wrapStyle(Wrapped& w, const RunsPass& p);
     void wrapDecorations(Wrapped& w, const RunsPass& p);
+    void keepDecorating(const Wrapped& w);
     void placePendingClick(Wrapped& w);
     void decoratedStyles(RunsPass& p, const Wrapped& w);
     void wrappedPanels(RunsPass& p, const Wrapped& w);
@@ -1047,7 +1048,8 @@ protected:
     bool menuPressed_ = false;
     bool menuAnswers_ = false;   // (the open menu is a part's $menu: a pick is its menu(s, id), not a command)
     Rect area_;   // (the window the last frame was laid out in: the menu kept inside it)
-    bool drawnLive(const Node& n) const { return editing(n) || selectedPaths_.count(n.path) || highlightedBefore_.count(n.path); }
+    std::unordered_set<std::string> decorating_;   // (the nodes whose decorated input has a state change still to carry)
+    bool drawnLive(const Node& n) const { return editing(n) || selectedPaths_.count(n.path) || highlightedBefore_.count(n.path) || decorating_.count(n.path); }
     const Node* above(const Node& n) const;   // (its parent; the root's: none)
     const Node* nodeAt(const std::string& path) const { return path.empty() ? &root_ : find(path); }
     const std::vector<Selectable>& selectables();

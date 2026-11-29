@@ -396,20 +396,28 @@ std::string markdownChapterText()
 // A chapter edited as markdown_area edits it: a multi-line input committed as typed, its view scrolled and its
 // height written for its scrollbar - decorated by `decorate` when it names one. Each keystroke - the key and the frame
 // after it - timed, its allocations counted, and the glyphs measured for it: one paragraph's, not the chapter's
-void typeChapter(const std::string& name, const std::string& text, const char* decorate)
+struct Counting final : TextMeasure {
+    size_t inks = 0;
+    void style(const json*) override {}
+    void family(const std::string&) override {}
+    Line line(float s, bool) override { return { s * .8f, s * 1.2f, s * .7f, s * .3f }; }
+    Ink ink(std::wstring_view, float s, bool) override { return ++inks, Ink{ 0, s * .5f, s * .5f }; }
+};
+
+// (the page of a chapter edited: a multi-line input, decorated by `decorate` when it names one)
+json chapterPage(const std::string& text, const char* decorate)
 {
-    struct Counting final : TextMeasure {
-        size_t inks = 0;
-        void style(const json*) override {}
-        void family(const std::string&) override {}
-        Line line(float s, bool) override { return { s * .8f, s * 1.2f, s * .7f, s * .3f }; }
-        Ink ink(std::wstring_view, float s, bool) override { return ++inks, Ink{ 0, s * .5f, s * .5f }; }
-    } m;
     json input = { { "text", true }, { "multiline", true }, { "live", true }, { "value", "s.text" }, { "commit", "({ text: v })" }, { "scroll", "top" }, { "contentHeight", "textH" } };
     if (decorate) input["decorate"] = decorate;
     const json layer = { { "runs", json::array({ { { "text", "s.text" } } }) }, { "box", { 20, 0, 720, 600 } }, { "size", 17 }, { "align", "left" }, { "input", input } };
     const json widget = { { "size", { 760, 600 } }, { "focusable", true }, { "state", { { "text", text }, { "top", 0 }, { "textH", 0 } } }, { "layers", json::array({ layer }) } };
-    Page p(json{ { "components", { { "chapter", { { "widget", widget } } } } } }, "chapter");
+    return { { "components", { { "chapter", { { "widget", widget } } } } } };
+}
+
+void typeChapter(const std::string& name, const std::string& text, const char* decorate)
+{
+    Counting m;
+    Page p(chapterPage(text, decorate), "chapter");
     p.core->measure = &m;
     const Sample first = p.frame();
     timing(name + ".first.frame", first.msFrame);
@@ -450,6 +458,69 @@ void typeChapter(const std::string& name, const std::string& text, const char* d
     CHECK(p.core->state["text"].get<std::string>().size() > 50000);
     CHECK(bench::median(measured) < 1000);   // (the paragraph typed into, some 600 glyphs - not the chapter's 50000)
 }
+}
+
+namespace {
+// (the Markdown chapter after an empty line, each line its own - numbered - so that no two share a decoration)
+std::string numberedChapterText()
+{
+    std::string t, chapter = markdownChapterText();
+    int line = 0;
+    for (size_t from = 0; from < chapter.size(); ++line) {
+        const size_t end = std::min(chapter.find('\n', from), chapter.size());
+        t += "\n" + chapter.substr(from, end - from) + " " + std::to_string(line);
+        from = end + 1;
+    }
+    return t;
+}
+
+// (a key, and the frames until no paragraph is asked for any more: the key's own frame, the slowest after it, how many
+// frames carried the change on and how many paragraphs they all asked for)
+void fenceKey(const std::string& name, Page& p, const std::function<void()>& key)
+{
+    const auto asked = [&] { return p.core->jsCalls["__inputDecorate"]; };
+    const int before = asked();
+    const auto t0 = bench::Clock::now();
+    key();
+    p.frame();
+    timing(name + ".keystroke", bench::ms(t0, bench::Clock::now()));
+    double slowest = 0;
+    int frames = 0;
+    for (int last = before; asked() != last && frames < 100; ++frames) {
+        last = asked();
+        const auto t = bench::Clock::now();
+        p.frame();
+        slowest = std::max(slowest, bench::ms(t, bench::Clock::now()));
+    }
+    timing(name + ".slowestFrameAfter", slowest);
+    counter(name + ".frames", (double)frames);
+    counter(name + ".paragraphsDecorated", (double)(asked() - before));
+}
+}
+
+// A code fence opened and closed at the top of a decorated chapter: every paragraph below gets another state. The first
+// opening is carried down over frames, a bounded number of paragraphs asked at each; closing it, and opening it again,
+// find the decorations of the state before
+TEST_CASE("perf: a fence opened and closed at the top of a decorated 50 KB chapter", "[perf][multiline][decorate]")
+{
+    Counting m;
+    Page p(chapterPage(numberedChapterText(), ooidget_test::kDecorate), "chapter");
+    p.core->measure = &m;
+    p.frame();
+    p.warm();
+    p.core->pointerDown(700, 8, p.now);   // (the empty first line)
+    p.core->pointerUp(700, 8, p.now);
+    p.warm(2);
+    REQUIRE(p.core->editing());
+    p.core->character(L'`', p.now);
+    p.warm(2);
+    fenceKey("chapter.fence.before", p, [&] { p.core->character(L'`', p.now); });   // (a key that changes no state: the control)
+    p.warm(2);
+    fenceKey("chapter.fence.open", p, [&] { p.core->character(L'`', p.now); });
+    fenceKey("chapter.fence.close", p, [&] { p.core->key(0x08, false, false, false, p.now); });
+    fenceKey("chapter.fence.reopen", p, [&] { p.core->character(L'`', p.now); });
+    fenceKey("chapter.fence.letter", p, [&] { p.core->character(L'x', p.now); });
+    CHECK(p.core->error == "");
 }
 
 TEST_CASE("perf: a 50 KB chapter typed into", "[perf][multiline]") { typeChapter("chapter", chapterText(), nullptr); }

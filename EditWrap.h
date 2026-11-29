@@ -19,12 +19,13 @@ enum class End : uint8_t { Paragraph, Space, Word };
 
 // A line: its paragraph, its glyphs [g0, g1) - g1 the next line's first -, its first byte in the whole text, its end, and
 // the advance of the hyphen it shows when it breaks at a soft hyphen (0: none); its box - its top from the text's, its
-// height, its insets from the box's sides - and the tallest ascent and descent on it
+// height, its insets from the box's sides -, the tallest ascent and descent on it, and its lead: the space above it that
+// is its paragraph's, a first line's block space and panel pad
 struct Line {
     uint32_t para = 0, g0 = 0, g1 = 0, byte0 = 0;
     End end = End::Paragraph;
     float hyphen = 0;
-    float top = 0, height = 0, ascent = 0, descent = 0, left = 0, right = 0;
+    float top = 0, height = 0, ascent = 0, descent = 0, left = 0, right = 0, lead = 0;
 };
 
 // What a run adds to its lines: their height it asks (its size times the line height), its face's ascent and descent;
@@ -75,7 +76,7 @@ public:
     const std::vector<Line>& lines() const { return lines_; }
 
     size_t lineOf(Caret c) const;   // (the line a caret is on)
-    size_t lineAt(float y) const;   // (the last line whose top is at y or above it: the first, above them all)
+    size_t lineAt(float y) const;   // (the last line whose top, its lead included, is at y or above: the first, above all)
     float contentHeight() const { return height_; }
     const std::vector<Panel>& panels() const { return panels_; }
     bool stopAt(uint32_t byte) const;   // (whether a caret stops at a byte: not inside a character or a hidden stretch)

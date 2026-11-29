@@ -102,14 +102,16 @@ End endingOf(Kind k) { return k == Kind::Space ? End::Space : k == Kind::Hyphen 
 Line lineTo(const Paragraph& p, const Start& s, const Break& b)
 { return { 0, s.unit, b.end, b.next, naturalWidth(p, s, b), 0, b.atEnd.count - s.before.count, b.atEnd.width - s.before.width, endingOf(b.kind) }; }
 
-// (greedy's break inside a word: before the first unit after the line's first, not a space, that does not fit - a
-// surrogate pair kept whole, before it or, when it begins the line, on it; none: the word fits, or only a pair overflows)
+// (greedy's break inside a word: at the last caret stop after the line's first unit up to the first unit, not a space,
+// that does not fit - a surrogate pair and a hidden stretch kept whole, before it or, when it begins the line, on it;
+// none: the word fits, or only what begins the line overflows)
 std::optional<uint32_t> wordBreak(const Paragraph& p, uint32_t start, uint32_t end, float width)
 {
     for (uint32_t k = start + 1; k < end; ++k) {
         if (breakingSpace(p.glyphs[k]) || p.right(k + 1) - p.origin(start) <= width + kFit) continue;
-        if (p.stop(k)) return k;
-        if (k - 1 != start) return k - 1;
+        uint32_t at = k;
+        while (at > start && !p.stop(at)) --at;
+        if (at > start) return at;
     }
     return std::nullopt;
 }

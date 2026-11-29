@@ -459,3 +459,20 @@ TEST_CASE("multiline: the layouts kept follow the tree - an area gone, its lines
         CHECK(c.wraps() >= 1);
     }
 }
+
+TEST_CASE("multiline: Page Up from the line a page and a bit down goes to the first line, at the goal x", "[core][multiline]")
+{
+    constexpr int kPageUp = 0x21;
+    Area a(area("aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh\niiii\njjjj", 100));   // (a page: six lines)
+    a.click(20, lineMiddle(0));
+    for (int i = 0; i < 6; ++i) a.key(kDown);
+    a.key(kPageUp);
+    a.type("X");
+    CHECK(a.text().substr(0, 5) == "aaXaa");
+    Area b(area("aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg", 100));   // (less than a page down: the text's start)
+    b.click(20, lineMiddle(0));
+    for (int i = 0; i < 4; ++i) b.key(kDown);
+    b.key(kPageUp);
+    b.type("X");
+    CHECK(b.text().substr(0, 5) == "Xaaaa");
+}

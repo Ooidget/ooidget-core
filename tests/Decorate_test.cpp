@@ -462,3 +462,120 @@ TEST_CASE("decorate: the conformance cases for the spec", "[core][decorate][conf
         CHECK(ooidget_conformance::runCase(c) == "");
     }
 }
+
+TEST_CASE("decorate: once the button is let go, the caret's line is in view however the decorations moved it", "[core][decorate]")
+{
+    Area a(area("a\nb", "caret !== null && text === 'b' ? [{ from: 0, to: 0, style: { block: { before: 60 } } }] : []", 100, 40));
+    a.click(5, kPitch / 2);
+    a.now += 500;
+    a.c.pointerDown(5, kPitch * 1.5f, a.now);
+    a.frame();   // (the press seen, the decorations as they were)
+    a.c.pointerUp(5, kPitch * 1.5f, a.now += 1);
+    a.frame();
+    const auto r = a.runs();
+    bool shown = false;
+    for (const auto& g : r.glyphs) shown = shown || (g.ch == L'b' && g.baseline > 0 && g.baseline <= 40);
+    CHECK(shown);
+}
+
+TEST_CASE("decorate: a click in the space above a block, or a panel's pad, goes to that block", "[core][decorate]")
+{
+    for (const char* block : { "{ before: 30 }", "{ panel: { color: '#eeeeee', pad: 30 } }" }) {
+        INFO(block);
+        Area a(area("aaaa\nbbbb", std::string("text === 'bbbb' ? [{ from: 0, to: 4, style: { block: ") + block + " } }] : []"));
+        a.click(200, kPitch / 2);
+        a.click(block[2] == 'p' ? 50.f : 20.f, kPitch + 10);
+        CHECK(a.typedAt() == (block[2] == 'p' ? "aaaa\nbb^bb" : "aaaa\nbb^bb"));
+    }
+}
+
+TEST_CASE("decorate: a function out of its budget is asked once an update, the rest left plain", "[core][decorate]")
+{
+    std::string text = "x";
+    for (int i = 0; i < 100; ++i) text += "\nline " + std::to_string(i);
+    Area a(area(text, "(() => { for (;;) {} })()"));
+    CHECK(a.asked() == 1);
+    CHECK(a.lines().front() == "x");
+    CHECK_FALSE(a.c.error.empty());
+    a.frame();
+    a.frame();
+    CHECK(a.asked() == 1);
+    a.click(200, kPitch / 2);
+    const int before = a.asked();
+    a.type("y");
+    CHECK(a.asked() <= before + 1);
+}
+
+namespace {
+// a fence opened above many lines: what an update asks, and how many frames until the last line has it
+std::string lines(int n)
+{
+    std::string text;
+    for (int i = 0; i < n; ++i) text += "\nline " + std::to_string(i);   // (each its own text: none shares a decoration)
+    return text;
+}
+}
+
+TEST_CASE("decorate: a fence opened is carried down over frames, a bounded number of paragraphs asked at each; closed and opened again, none", "[core][decorate]")
+{
+    constexpr int kLines = 300, kMost = 66;
+    Area a(area(lines(kLines)));
+    a.click(200, kPitch / 2);
+    a.type("``");
+    const float plain = a.c.state.value("high", 0.0f);
+    int before = a.asked();
+    a.c.character(L'`', a.now += 1);
+    ooidget::Frame f = a.frame();
+    CHECK(a.asked() - before <= kMost);
+    CHECK(f.animating);
+    for (int i = 0; i < 10; ++i) {
+        const int at = a.asked();
+        a.frame();
+        CHECK(a.asked() - at <= kMost);
+    }
+    CHECK(a.asked() - before == kLines + 1);   // (all of them, once)
+    const float fenced = a.c.state.value("high", 0.0f);
+    CHECK(fenced < plain);   // (code's lines are shorter: the whole text in it)
+    before = a.asked();
+    a.key(kBackspace);
+    CHECK(a.asked() - before <= 1);
+    CHECK(a.c.state.value("high", 0.0f) == Approx(plain));
+    before = a.asked();
+    a.type("`");
+    CHECK(a.asked() - before <= 1);
+    CHECK(a.c.state.value("high", 0.0f) == Approx(fenced));
+}
+
+TEST_CASE("decorate: not edited, frames are asked for until a long state change has reached the end", "[core][decorate]")
+{
+    Area a(area(lines(200)));
+    CHECK_FALSE(a.frame().animating);
+    const float plain = a.c.state.value("high", 0.0f);
+    a.c.applyPatch({ { "t", "```" + lines(200) } });
+    CHECK(a.frame().animating);
+    int frames = 0;
+    while (a.frame().animating && ++frames < 20) {}
+    CHECK(frames < 10);
+    CHECK(a.c.state.value("high", 0.0f) < plain);
+}
+
+TEST_CASE("decorate: a paragraph's spans are capped, and where too many lie on one another the last count", "[core][decorate]")
+{
+    Area many(area(std::string(100, 'a'), "Array.from({ length: 20000 }, (_, i) => ({ from: i % 99, to: i % 99 + 1, style: { size: 12 } }))"));
+    CHECK(many.c.error.find("spans") != std::string::npos);
+    Area deep(area(std::string(2000, 'a'), "Array.from({ length: 1000 }, (_, i) => ({ from: i, to: 2000 - i, style: { weight: 1 + i % 900 } }))"));
+    CHECK(deep.c.error.find("over one another") != std::string::npos);
+    const auto r = deep.runs();
+    REQUIRE_FALSE(r.glyphs.empty());
+}
+
+TEST_CASE("decorate: looks no paragraph uses any more are dropped", "[core][decorate]")
+{
+    Area a(area("", "[{ from: 0, to: text.length, style: { color: '#' + (0x100000 + text.length).toString(16) } }]"));
+    a.click(200, kPitch / 2);
+    for (int i = 0; i < 300; ++i) a.type("a");
+    const auto r = a.runs();
+    CHECK(r.styles.size() < 100);
+    REQUIRE_FALSE(r.glyphs.empty());
+    CHECK(r.glyphs.back().ink == 0x100000 + 300);
+}

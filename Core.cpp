@@ -3925,6 +3925,7 @@ bool Core::pointerUp(float x, float y, double nowMs)
     if (menu_.isOpen()) return menuPointerUp(x, y);
     if (edit_.selecting) {
         edit_.selecting = false;
+        if (const Wrapped* w = editWrap(); w && w->decorations) edit_.reveal = true;   // (decorated for the caret now: lines may move)
         return true;
     }
     if (select_.dragging)
@@ -6959,6 +6960,7 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     Wrapped& w = wrapped_[wrapKey(p.n.path, p.layer)];
     wrapStyle(w, p);
     wrapDecorations(w, p);
+    if (w.decorations && w.decorations->pending()) w.stale = true;   // (a state change carried on, a frame at a time)
     std::string joined;   // (not edited: its runs' texts as one, in its first run's style - as an edit has them)
     if (!p.editing)
         for (const auto& t : texts)
@@ -6968,6 +6970,7 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
         edit_.line = p.box;
         if (edit_.placeX >= 0) placePendingClick(w);   // (an edit begun by a click before its text was laid out)
     }
+    keepDecorating(w);
     wrapScroll(w, p);
     if (w.decorations) {
         decoratedStyles(p, w);
@@ -6982,6 +6985,16 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     return std::move(p.op);
 }
 
+// (while a decorated input's state change is still being carried down: another frame asked for, its node drawn live so
+// that it is evaluated at it)
+void Core::keepDecorating(const Wrapped& w)
+{
+    if (w.decorations && w.decorations->pending()) {
+        decorating_.insert(w.path);
+        animating_ = true;
+    } else decorating_.erase(w.path);
+}
+
 // (the multi-line inputs' and paragraphs' layouts of nodes no longer in the tree, or whose layer is no longer one, dropped)
 void Core::pruneWrapped()
 {
@@ -6990,7 +7003,11 @@ void Core::pruneWrapped()
         const auto layers = n ? n->def->find("layers") : json::const_iterator();
         return !n || layers == n->def->end() || !layers->is_array() || layer >= layers->size() || !kind((*layers)[layer]);
     };
-    std::erase_if(wrapped_, [&](const auto& kv) { return gone(kv.second.path, kv.second.layer, wrapsInput); });
+    std::erase_if(wrapped_, [&](const auto& kv) {
+        if (!gone(kv.second.path, kv.second.layer, wrapsInput)) return false;
+        decorating_.erase(kv.second.path);
+        return true;
+    });
     std::erase_if(paragraphs_, [&](const auto& kv) { return gone(kv.second.path, kv.second.layer, paragraphLayer); });
 }
 
@@ -7059,10 +7076,11 @@ size_t Core::Wrapped::pageLines(size_t from, bool down) const
 {
     const auto& lines = layout.lines();
     const float to = lines[from].top + (down ? in.h : -in.h);
-    if (down) return to >= layout.contentHeight() ? lines.size() : std::max<size_t>(1, layout.lineAt(to) - from);
-    if (to < 0) return from + 1;
-    size_t first = layout.lineAt(to);   // (the first line wholly within the page)
-    if (lines[first].top < to) ++first;
+    constexpr float kRounding = .01f;   // (the tops' float rounding)
+    if (down) return to >= layout.contentHeight() - kRounding ? lines.size() : std::max<size_t>(1, layout.lineAt(to + kRounding) - from);
+    if (to <= kRounding - lines.front().height) return from + 1;   // (a whole line past the text's start: to the start)
+    size_t first = layout.lineAt(to + kRounding);   // (the first line wholly within the page)
+    if (lines[first].top < to - kRounding) ++first;
     return first < from ? from - first : 1;
 }
 
@@ -7092,9 +7110,12 @@ wrap::Source Core::wrappedSource(Wrapped& w, std::string_view text, TextMeasure&
     if (w.decorations) {
         w.decorations->update(text, w.caret, [&](const std::string& paragraph, const json& caret, const json& state) {
             const std::string args = json::array({ (int)w.layer, paragraph, caret, state }).dump(-1, ' ', false, json::error_handler_t::replace);
-            std::string r = js(w.script, "__inputDecorate", args);
-            if (r.empty() && !script_->lastError.empty()) error = script_->lastError;
-            return r;
+            decor::Answer a{ js(w.script, "__inputDecorate", args) };
+            if (a.returned.empty() && !script_->lastError.empty()) {
+                error = script_->lastError;
+                a.overBudget = script_->overBudget();
+            }
+            return a;
         });
         if (!w.decorations->problem().empty()) error = w.decorations->problem();
     }

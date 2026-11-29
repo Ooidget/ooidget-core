@@ -1,11 +1,13 @@
 #pragma once
 // A decorated multi-line input (docs/multiline-input.md's "Decorated input"): its "decorate" function's spans, asked for a
 // paragraph at a time, as looks (how a stretch of units is drawn) and blocks (how a paragraph is set). A paragraph is
-// asked for again only when its text, the caret in it or the state handed to it changed. Data only: the call is the
-// core's, and so are the measuring and the drawing.
+// asked for again only when its text, the caret in it or the state handed to it changed - and its decoration under the
+// state before is kept, for a change undone. A state change that reaches far is carried down over several updates. Data
+// only: the call is the core's, and so are the measuring and the drawing.
 #include "TextLayout.h"
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -54,16 +56,28 @@ struct Paragraph {
     std::string state = "null";
 };
 
-// The decorate function: a paragraph's text, the caret in it (a UTF-16 offset; null: elsewhere) and the state before it,
-// to what it returned, as JSON text ("": it failed)
-using Decorate = std::function<std::string(const std::string& text, const nlohmann::json& caret, const nlohmann::json& state)>;
+// What a call of the function gave: what it returned, as JSON text ("": it failed), and whether it ran out of its budget
+struct Answer {
+    std::string returned;
+    bool overBudget = false;
+};
+// The decorate function: a paragraph's text, the caret in it (a UTF-16 offset; null: elsewhere) and the state before it
+using Decorate = std::function<Answer(const std::string& text, const nlohmann::json& caret, const nlohmann::json& state)>;
+
+// The most paragraphs one update asks again only because the state handed to them changed; the most spans a paragraph
+// takes, and of those over one place; the most looks and panels kept
+inline constexpr int kStateAsks = 64;
+inline constexpr size_t kMostSpans = 2000, kMostOverlap = 32, kMostLooks = 1024, kMostPanels = 256;
 
 class Decorations {
 public:
     Decorations() { clear(); }
     // text's paragraphs (split at its line feeds) decorated, the caret a byte in it (none: nowhere). A paragraph the last
-    // update had with the same text, caret and incoming state is not asked for again
+    // update had with the same text, caret and incoming state - or had under it before its last state - is not asked for
+    // again. Past kStateAsks paragraphs whose incoming state alone changed, the rest keep their decoration for now
+    // (pending()); once a call has run out of its budget, no more are made: the rest as they were, a new one plain
     const std::vector<const Paragraph*>& update(std::string_view text, std::optional<size_t> caret, const Decorate& ask);
+    bool pending() const { return pending_; }   // (a state change not yet carried to the end: another update goes on)
     const std::vector<const Paragraph*>& paragraphs() const { return paragraphs_; }
     const std::vector<Look>& looks() const { return looks_; }   // (the first: the input's own, nothing laid over it)
     const std::vector<Panel>& panels() const { return panels_; }
@@ -75,16 +89,31 @@ public:
     std::vector<typeset::Run> runs(std::string_view text, const std::vector<typeset::Style>& looks) const;
 
 private:
-    struct Entry {
+    // A paragraph's decoration under one incoming state, and the update that last had it
+    struct Variant {
+        std::string state;
         Paragraph paragraph;
-        uint64_t used = 0;   // (the update that last had it)
+        uint64_t used = 0;
     };
+    using Variants = std::vector<std::unique_ptr<Variant>>;   // (held apart: paragraphs() points into them)
+    // an update's way through the text: the caret and the state the next paragraph gets, the asks left, whether a call
+    // has run out of its budget
+    struct Pass;
+    const Paragraph& decorated(std::string_view line, Pass& pass);
+    const Paragraph& ask(Variants& variants, std::string_view line, Pass& pass);
+    const Paragraph& plain(size_t size, const std::string& state);
+    void prune();
+    void compact();
+    void markUsed(std::vector<bool>& looks, std::vector<bool>& panels) const;
+    void renumber(const std::vector<uint32_t>& look, const std::vector<uint32_t>& panel, const std::vector<bool>& panels);
     Paragraph read(const std::string& text, const std::string& returned);
     std::vector<Span> returnedSpans(const nlohmann::json& r, const std::string& text, Paragraph& out);
     uint32_t intern(const nlohmann::json& style);
     uint32_t panelOf(const nlohmann::json& panel);
-    std::unordered_map<std::string, Entry> entries_;   // (by caret, incoming state and text)
+    std::unordered_map<std::string, Variants> entries_;   // (by caret and text)
+    std::vector<std::unique_ptr<Paragraph>> plain_;   // (the last update's paragraphs left plain, not kept)
     std::vector<const Paragraph*> paragraphs_;
+    bool pending_ = false;
     std::vector<Look> looks_;
     std::vector<Panel> panels_;
     std::unordered_map<std::string, uint32_t> lookNumber_, panelNumber_;
