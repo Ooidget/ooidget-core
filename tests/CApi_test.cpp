@@ -83,6 +83,23 @@ TEST_CASE("C API: the text selection read, set and cleared as the host asks", "[
         CHECK(oo_widget_select(w, bad) == 0);
         CHECK(!std::string(oo_last_error()).empty());
     }
+    // (a layer or an offset that is no whole number from 0, or too large to hold: refused, never wrapped or truncated)
+    for (const char* key : { "layer", "offset" })
+        for (const char* number : { "-1", "1.7", "1.0", "true", "\"1\"", "null", "18446744073709551616" }) {
+            json bad = json::parse(ello);
+            bad["focus"][key] = "?";
+            std::string text = bad.dump();
+            text.replace(text.find("\"?\""), 3, number);
+            INFO(text);
+            CHECK(oo_widget_select(w, text.c_str()) == 0);
+            CHECK(std::string(oo_last_error()).find(key) != std::string::npos);
+        }
+    json past = json::parse(ello);
+    past["focus"]["offset"] = 4294967296ULL;   // (one past an offset's 32 bits; 99999999999 would wrap too)
+    CHECK(oo_widget_select(w, past.dump().c_str()) == 0);
+    past["focus"]["offset"] = 99999999999ULL;
+    CHECK(oo_widget_select(w, past.dump().c_str()) == 0);
+    CHECK(json::parse(oo_widget_get(w, OO_GET_SELECTION)) == json::parse(ello));
     CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)) == "ello");
     CHECK(oo_widget_select(w, "null") == 1);
     CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");

@@ -322,7 +322,8 @@ std::string tooltipAnswer(Instance& i)
 }
 }
 OO_API const char* oo_get(int h, int what)
-{   // (what: include/ooidget.h's OoGet, with the page's own 6 - the work counted - and 10 - the profile)
+{   // (what: include/ooidget.h's OoGet, with the page's own 6 - the work counted - and 10 - the profile; not 12, OO_GET_COPIED: the page's
+    //  clipboardSet port takes a copy)
     auto* i = of(h);
     switch (what) {
     case 0: return give(textOf(i->state));

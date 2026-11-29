@@ -93,7 +93,7 @@ OO_API void oo_widget_reduced_motion(OoWidget* w, int on);
  * it is a "$menu" command, the host's to show and answer by oo_widget_menu_chosen. */
 OO_API void oo_widget_draws_menus(OoWidget* w, int on);
 /* The text selection set, as OO_GET_SELECTION gives it, or "null" (or NULL): nothing selected, its menu closed. Returns 1,
- * or 0 for one that can't be read. Its ends are checked against what is drawn, by the next frame at the latest: one that no
+ * or 0 for one that can't be read (layer and offset: whole numbers from 0, in range). Its ends are checked against what is drawn, by the next frame at the latest: one that no
  * selectable layer has drops it, so set it after the frame that draws its text. Draw again. */
 OO_API int oo_widget_select(OoWidget* w, const char* selection_json);
 OO_API int oo_widget_method(OoWidget* w, const char* name, const char* args_json, double now_ms);

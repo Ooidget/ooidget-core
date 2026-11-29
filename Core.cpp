@@ -14,7 +14,9 @@
 #include "TokenResolve.h"
 #include <atomic>
 #include <cstdio>
+#include <limits>
 #include <regex>
+#include <stdexcept>
 #include <numbers>
 #include <tuple>
 
@@ -7608,6 +7610,16 @@ json Core::selection() const
     return { { "anchor", point(select_.anchor) }, { "focus", point(select_.focus) } };
 }
 
+namespace {
+// (a selection's layer or offset as a T: a whole number from 0 that T holds - get<T> alone would wrap or truncate another)
+template <class T> T countOf(const json& point, const char* key)
+{
+    const json& v = point.at(key);
+    if (!v.is_number_unsigned() || v.get<uint64_t>() > std::numeric_limits<T>::max()) throw std::invalid_argument(std::string("a selection's ") + key + " out of range: " + v.dump());
+    return v.get<T>();
+}
+}
+
 void Core::select(const json& range)
 {
     if (range.is_null()) {
@@ -7615,7 +7627,7 @@ void Core::select(const json& range)
         menu_.close();
         return;
     }
-    const auto point = [](const json& t) { return TextPoint{ t.at("path").get<std::string>(), t.at("layer").get<size_t>(), t.at("offset").get<uint32_t>() }; };
+    const auto point = [](const json& t) { return TextPoint{ t.at("path").get<std::string>(), countOf<size_t>(t, "layer"), countOf<uint32_t>(t, "offset") }; };
     setSelection(point(range.at("anchor")), point(range.at("focus")));
 }
 
