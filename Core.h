@@ -823,7 +823,7 @@ protected:
     void evalSlotLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops);
     void evalUseLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops);
     void evalShapeLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
-    void evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops);
+    void evalSvgLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, DrawOp& head, DrawOps& ops);

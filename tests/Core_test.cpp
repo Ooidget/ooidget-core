@@ -4937,3 +4937,41 @@ TEST_CASE("zIndex: a list reordered, its count kept - the pointer takes its item
     REQUIRE(t.core.hit(50, 10, path));
     CHECK(path == "0.1");
 }
+
+// layers.md's boxExpr: "when it yields a box" - what is no box leaves the layer's own.
+TEST_CASE("layers: a computed box that is none leaves the layer's own", "[core][layers]")
+{
+    const json widget = json::parse(R"J({ "size": [100, 100], "layers": [
+      { "image": "a.png", "box": [1, 2, 3, 4], "boxExpr": "[1, 2]" },
+      { "svg": "<rect width=\"4\" height=\"4\"/>", "rotate": 90, "box": [10, 20, 4, 4], "boxExpr": "[1, 'a', 3, 4]" } ] })J");
+    Core core;
+    const json ops = ooidget::toJson(core.frame(widget, { 0, 0, 100, 100 }, {}, 1, 1, 0))["ops"];
+    REQUIRE(ops.size() == 2);
+    CHECK(ops[0]["rect"] == json::array({ 1.f, 2.f, 3.f, 4.f }));
+    CHECK(ops[1]["svg"].get<std::string>().find("rotate(90 12 22)\"><g transform=\"translate(10 20)") != std::string::npos);
+    CHECK(core.error.empty());
+}
+
+// layers.md's boxExpr: a computed box is a layer's whatever it draws, not only a shape's or a text's.
+TEST_CASE("layers: a computed box places an image, a slot, a primitive, a used component and SVG fragments", "[core][layers]")
+{
+    const json widget = json::parse(R"J({ "size": [100, 100], "state": { "x": 10 }, "layers": [
+      { "image": "a.png", "boxExpr": "[s.x, 1, 20, 30]" },
+      { "slot": "stage", "boxExpr": "[s.x, 2, 20, 30]" },
+      { "primitive": "lcd", "boxExpr": "[s.x, 3, 20, 30]" },
+      { "use": "other", "boxExpr": "[s.x, 4, 20, 30]" },
+      { "svg": "<rect width=\"4\" height=\"4\"/>", "boxExpr": "[s.x, 5, 20, 30]" },
+      { "svgExpr": "'<rect width=\"4\" height=\"4\"/>'", "boxExpr": "[s.x, 6, 20, 30]" } ] })J");
+    const Core::Resolve other = [](const std::string&) -> const json* {
+        static const json def = json::parse(R"({ "size": [20, 30], "layers": [] })");
+        return &def;
+    };
+    Core core;
+    for (const float x : { 10.f, 40.f }) {
+        core.applyPatch({ { "x", x } });
+        const json ops = ooidget::toJson(core.frame(widget, { 0, 0, 100, 100 }, other, 1, 1, 0))["ops"];
+        REQUIRE(ops.size() == 6);
+        for (int i = 0; i < 4; ++i) CHECK(ops[(size_t)i]["rect"] == json::array({ x, i + 1.f, 20.f, 30.f }));
+        for (int i = 4; i < 6; ++i) CHECK(ops[(size_t)i]["svg"].get<std::string>().find("translate(" + std::to_string((int)x) + " " + std::to_string(i + 1) + ")") != std::string::npos);
+    }
+}

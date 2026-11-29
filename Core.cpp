@@ -6188,7 +6188,7 @@ void Core::evalLayerOps(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
     head.clearText = clearText && antialias != "grayscale" && (e.layers[i].contains("text") || e.layers[i].contains("svgExpr"));
     if (placedLayer(p, i, l, head, ops)) return;
     if (l.contains("shape") || l.contains("pathExpr")) evalShapeLayer(p, i, l, head, ops);
-    else if (l.contains("svg")) evalSvgLayer(p, l, head, ops);
+    else if (l.contains("svg")) evalSvgLayer(p, i, l, head, ops);
     else if (l.contains("runs")) evalRunsLayer(p, i, l, head, ops);
     else if (l.contains("text")) evalTextLayer(p, i, l, head, ops);
 }
@@ -6319,11 +6319,29 @@ std::optional<json> Core::kindDrawing(const json& l, float bw, float bh, const j
     return json::array({ std::move(f) });
 }
 
+// (a layer's box: computed - a thumb, a meter - when it has a boxExpr; else its own, else the node's)
+static json givenBox(const json& view, size_t i, const json& l)
+{
+    const json& boxes = viewPart(view, "box");
+    if (l.contains("boxExpr") && i < boxes.size()) {
+        const json& b = boxes[i];
+        if (b.is_array() && b.size() == 4 && std::all_of(b.begin(), b.end(), [](const json& v) { return v.is_number(); })) return b;
+    }
+    return l.value("box", json());
+}
+
+static json layerBox(const json& view, size_t i, const json& l, float w, float h)
+{
+    json b = givenBox(view, i, l);
+    if (b.is_null()) b = json::array({ 0, 0, w, h });
+    return b;
+}
+
 // (an extension's layer kind: its drawing - else its fallback - drawn as a node in its box)
 void Core::evalKindLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    const json box = l.value("box", json::array({ 0, 0, e.w, e.h }));
+    const json box = layerBox(e.view, i, l, e.w, e.h);
     const Rect at = e.boxOf(box);
     const bool sized = box.is_array() && box.size() == 4;
     const float bw = sized ? box[2].get<float>() : e.w, bh = sized ? box[3].get<float>() : e.h;
@@ -6339,9 +6357,8 @@ void Core::evalKindLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 
 // (layers.md's SVG: a fragment's origin the corner of its box - the widget's when it has none - moved there in the node's
 // document, as the web moves a computed one)
-static std::string inLayerBox(const json& l, std::string frag)
+static std::string inLayerBox(const json& b, std::string frag)
 {
-    const json b = l.value("box", json());
     if (!b.is_array() || b.size() != 4 || !b[0].is_number() || !b[1].is_number()) return frag;
     char g[96];
     std::snprintf(g, sizeof g, "<g transform=\"translate(%g %g)\">", b[0].get<double>(), b[1].get<double>());
@@ -6354,12 +6371,12 @@ static void svgHeadOf(char (&head)[200], float w, float h)
 
 // (a fragment turned by its layer's rotate, degrees clockwise about its box's centre - the widget's box when it has none -
 // as a given fragment and a computed one both are)
-static std::string turnedFragment(std::string fragment, double turn, const json& l, float w, float h)
+static std::string turnedFragment(std::string fragment, double turn, const json& given, float w, float h)
 {
     if (turn == 0 || !std::isfinite(turn)) return fragment;
-    const json b = l.value("box", json::array({ 0, 0, w, h }));
+    const auto middle = [&](size_t axis, float whole) { return given.is_null() ? whole / 2.0 : given[axis].get<double>() + given[axis + 2].get<double>() / 2; };
     char transform[240];
-    std::snprintf(transform, sizeof transform, "<g transform=\"rotate(%.12g %.12g %.12g)\">", turn, b[0].get<double>() + b[2].get<double>() / 2, b[1].get<double>() + b[3].get<double>() / 2);
+    std::snprintf(transform, sizeof transform, "<g transform=\"rotate(%.12g %.12g %.12g)\">", turn, middle(0, w), middle(1, h));
     return std::string(transform) + fragment + "</g>";
 }
 
@@ -6377,7 +6394,8 @@ void Core::evalSvgExprLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head,
     {
         OOIDGET_UI_TRACE("core.svg.expandUses");
         const double turn = l.contains("rotate") ? num(l["rotate"], e.nv, p.uiN, 0, &e.m) : 0;
-        frag = turnedFragment(inLayerBox(l, expandUses(p.svgv[i].get<std::string>())), turn, l, e.w, e.h);
+        const json b = givenBox(e.view, i, l);
+        frag = turnedFragment(inLayerBox(b, expandUses(p.svgv[i].get<std::string>())), turn, b, e.w, e.h);
     }
     const auto texts = [&] {
         OOIDGET_UI_TRACE("core.svg.takeTexts");
@@ -6403,7 +6421,7 @@ void Core::evalSvgExprLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head,
 void Core::evalPaintLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const Rect at = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     const std::string name = l["paint"].get<std::string>();
     const auto painters = e.def.find("painters");
     if (painters != e.def.end() && painters->is_object())
@@ -6415,7 +6433,7 @@ void Core::evalPaintLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 void Core::evalPrimitiveLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const Rect at = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     if (!extension || !extension->emit(l.value("primitive", std::string()), l, at, e.nv, ops)) hostOp(e, i, l, ops, "primitive", l.value("primitive", std::string()), at);
     drawn_.push_back({ e.n.path, (int)i, at, "primitive " + l.value("primitive", std::string()) });
 }
@@ -6433,7 +6451,7 @@ static std::string stateNamed(const json& nv, std::string name)
 void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const Rect at = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     const std::string name = stateNamed(e.nv, l["image"].is_string() ? l["image"].get<std::string>() : std::string());
     const int frames = std::max(1, l.value("frames", 1));
     int frame = 0;
@@ -6453,7 +6471,7 @@ void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, D
 void Core::evalSlotLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
     NodeEval& e = p.e;
-    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const Rect at = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     const std::string name = stateNamed(e.nv, l["slot"].is_string() ? l["slot"].get<std::string>() : std::string());
     if (name.empty()) return;
     hostOp(e, i, l, ops, "slot", name, at);
@@ -6490,7 +6508,7 @@ static json usedView(const json& def, const json& l, const json& nv)
 void Core::evalUseLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    const Rect at = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
+    const Rect at = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     const std::string use = stateNamed(e.nv, l["use"].get<std::string>());
     const json* wd = resolveIn_ && !use.empty() ? resolveIn_(use, scopeOf(*e.n.def), l.contains("tokenOverrides") ? &l["tokenOverrides"] : nullptr) : nullptr;
     if (wd) {
@@ -6503,13 +6521,6 @@ void Core::evalUseLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
                   use, ops);
     } else if (!use.empty()) hostOp(e, i, l, ops, "use", use, at);
     drawn_.push_back({ e.n.path, (int)i, at, "use " + use });
-}
-
-// (a layer's box: computed - a thumb, a meter - when it has a boxExpr; else its own, else the node's)
-static json layerBox(const json& view, size_t i, const json& l, float w, float h)
-{
-    const json& boxes = viewPart(view, "box");
-    return l.contains("boxExpr") && i < boxes.size() && boxes[i].is_array() ? boxes[i] : l.value("box", json::array({ 0, 0, w, h }));
 }
 
 // (a shape layer with its outline computed - from the state, the motion: the layer with it written in; null when it is not.
@@ -6551,13 +6562,14 @@ void Core::evalShapeLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, D
 
 // (a drawing: its fragment, in its box, in a document of the widget's size, its defs with it; turned about its box's centre;
 // currentColor in it its ink - an icon asset tinted by its user. Its layer: its snap, its blend, read from it)
-void Core::evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops)
+void Core::evalSvgLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     NodeEval& e = p.e;
     char svgHead[200];
     svgHeadOf(svgHead, e.w, e.h);
     const double turn = l.contains("rotate") ? num(l["rotate"], e.nv, p.uiN, 0, &e.m) : 0;
-    std::string body = widgetDefs(p.defs) + turnedFragment(inLayerBox(l, tokenMarkup(l["svg"].get<std::string>(), tokensFor(e.n))), turn, l, e.w, e.h);
+    const json b = givenBox(e.view, i, l);
+    std::string body = widgetDefs(p.defs) + turnedFragment(inLayerBox(b, tokenMarkup(l["svg"].get<std::string>(), tokensFor(e.n))), turn, b, e.w, e.h);
     if (const json ink = e.nv.value("ink", json()); ink.is_string())
         for (size_t k = body.find("currentColor"); k != std::string::npos; k = body.find("currentColor", k)) {
             body.replace(k, 12, ink.get<std::string>());
