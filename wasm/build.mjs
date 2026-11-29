@@ -3,15 +3,16 @@
 //   node wasm/build.mjs [--variant os-lto|os|o2-lto|o2] [--target core|conformance] [--names] [--extra "<flags>"] [--tag <name>] [--build <dir>] [--emsdk <dir>] [--native <dir>]
 // emscripten: --emsdk, else tools-emsdk beside the checkout, else the system's (emsdk.mjs).
 // QuickJS and nlohmann/json: <build>/deps, else those of the native build given by --native (its _deps, the tags CMakeLists.txt pins).
-// Writes <build>/<variant>/ooidget-core.{js,wasm}, stripped as shipped; with --names also <variant>/names/, the same with its function
+// Writes <build>/<variant>/ooidget-core.{js,wasm} and what they were made from (ooidget-core.sources.json, sources.mjs), stripped as shipped; with --names also <variant>/names/, the same with its function
 // names, what size.mjs splits by origin (a third of the file: never shipped). A variant's objects stay for the next run.
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { staleObject } from './deps.mjs'
+import { parseDepfile, staleObject } from './deps.mjs'
 import { emTool } from './emsdk.mjs'
 import { prepareQuickjs } from './quickjs-atom-patch.mjs'
+import { writeSources } from './sources.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url)), core = path.dirname(here), dev = path.dirname(core)
 const arg = (name, fallback) => { const k = process.argv.indexOf(`--${name}`); return k < 0 ? fallback : process.argv[k + 1] }
@@ -59,6 +60,10 @@ const link = [...level, '-fwasm-exceptions', '-sMODULARIZE=1', '-sEXPORT_ES6=1',
   ...units.map(u => objectOf(u.src))]
 await run('em++', [...link, '-o', path.join(out, `${name}.js`)])
 console.log(`linked ${path.join(out, `${name}.js`)}`)
+// (the core's own files: those each compile read, and what else shapes the build - this script and QuickJS's patch)
+const read = units.flatMap(u => parseDepfile(fs.readFileSync(`${objectOf(u.src)}.d`, 'utf8')))
+const shaping = [path.join(here, 'build.mjs'), path.join(here, 'quickjs-atom-patch.mjs'), path.join(core, 'quickjs-atom-patch.json')]
+writeSources(path.join(out, `${name}.sources.json`), { root: core, inputs: [...read, ...shaping], outputs: ['js', 'wasm'].map(ext => path.join(out, `${name}.${ext}`)) })
 if (process.argv.includes('--names')) {
   fs.mkdirSync(path.join(out, 'names'), { recursive: true })
   await run('em++', [...link, '--profiling-funcs', '-o', path.join(out, 'names', `${name}.js`)])
