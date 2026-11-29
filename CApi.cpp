@@ -61,6 +61,19 @@ template <class F> void doWidget(OoWidget* w, F&& f) noexcept
         return 0;
     });
 }
+const char* focusRequestAnswer(OoWidget& w)
+{
+    std::string p;
+    return give(w.takeFocusRequest(p) ? text(json(p)) : std::string());
+}
+const char* tooltipAnswer(OoWidget& w)
+{
+    std::string t;
+    Rect r;
+    float beside = -1;
+    if (!w.tooltipLive(t, r) && !w.tooltip(t, r, &beside)) return give("");
+    return give(text({ { "text", t }, { "beside", beside }, { "rect", { r.x, r.y, r.w, r.h } } }));
+}
 // oo_widget_get's answers
 const char* widgetGet(OoWidget& w, int what)
 {
@@ -70,21 +83,14 @@ const char* widgetGet(OoWidget& w, int what)
     case OO_GET_ACCESSIBILITY: return give(text(w.accessibility()));
     case OO_GET_BOXES: return give(text(w.boxes()));
     case OO_GET_ERROR: return give(w.error);
-    case OO_GET_FOCUS_REQUEST: {
-        std::string p;
-        return give(w.takeFocusRequest(p) ? text(json(p)) : std::string());
-    }
-    case OO_GET_TOOLTIP: {
-        std::string t;
-        Rect r;
-        float beside = -1;
-        if (!w.tooltipLive(t, r) && !w.tooltip(t, r, &beside)) return give("");
-        return give(text({ { "text", t }, { "beside", beside }, { "rect", { r.x, r.y, r.w, r.h } } }));
-    }
+    case OO_GET_FOCUS_REQUEST: return focusRequestAnswer(w);
+    case OO_GET_TOOLTIP: return tooltipAnswer(w);
     case OO_GET_CURSOR: return give(w.cursor());
     case OO_GET_TOKENS: return give(text(w.tokens));
     case OO_GET_SLOTS: return give(text(w.slots()));
     case OO_GET_COPIED: return give(std::exchange(w.copied, {}));
+    case OO_GET_SELECTION: return give(text(w.selection()));
+    case OO_GET_SELECTION_TEXT: return give(w.selectionText());
     default: return give("");
     }
 }
@@ -202,6 +208,11 @@ OO_API const char* oo_widget_hit(OoWidget* w, float x, float y)
     });
 }
 
+OO_API const char* oo_widget_find_all(OoWidget* w, const char* key)
+{
+    return onWidget(w, "[]", [&](OoWidget& it) { return give(text(it.found(key ? key : ""))); });
+}
+
 OO_API void oo_widget_patch(OoWidget* w, const char* patch)
 {
     doWidget(w, [&](OoWidget& it) { it.applyPatch(parsed(patch)); });
@@ -221,6 +232,17 @@ OO_API void oo_widget_env(OoWidget* w, const char* s)
 OO_API void oo_widget_reduced_motion(OoWidget* w, int on)
 {
     doWidget(w, [&](OoWidget& it) { it.reducedMotion = !!on; });
+}
+OO_API void oo_widget_draws_menus(OoWidget* w, int on)
+{
+    doWidget(w, [&](OoWidget& it) { it.drawsMenus = !!on; });
+}
+OO_API int oo_widget_select(OoWidget* w, const char* selection)
+{
+    return onWidget(w, 0, [&](OoWidget& it) {
+        it.select(parsed(selection));
+        return 1;
+    });
 }
 OO_API int oo_widget_method(OoWidget* w, const char* name, const char* args, double t)
 {

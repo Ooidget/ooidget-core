@@ -7667,7 +7667,7 @@ void Core::listSelectables()
     unlistSelectables();
     ordered_ = true;
     const std::function<void(const Node&)> walk = [&](const Node& n) {
-        if (n.hidden) return;
+        if (n.hidden || !n.def) return;   // (no def: no tree yet - before the first frame, or after forget())
         const auto layers = n.def->find("layers");
         for (size_t i = 0; layers != n.def->end() && layers->is_array() && i < layers->size(); ++i)
             if (const PreparedText* t = selectableText(n, i)) {

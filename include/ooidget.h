@@ -6,7 +6,7 @@
  * WebAssembly.
  *
  * Strings returned are the library's, valid until the next call on the same thread; copy what you keep.
- * No call throws: one that fails returns 0, NULL or an empty answer ("{}" for a frame, "[]" for faces) and leaves the
+ * No call throws: one that fails returns 0, NULL or an empty answer ("{}" for a frame, "[]" for a list) and leaves the
  * reason in oo_last_error(). JSON that can't be read, or nests deeper than 256 levels, is refused.
  */
 #ifndef OOIDGET_H
@@ -41,7 +41,9 @@ enum OoGet {
     OO_GET_CURSOR = 8,
     OO_GET_TOKENS = 9,
     OO_GET_SLOTS = 11,
-    OO_GET_COPIED = 12 /* the text a copy gave since last asked - an edit's or a selection's, by a key, the menu or oo_widget_edit -, for the host's clipboard; "" none */
+    OO_GET_COPIED = 12, /* the text a copy gave since last asked - an edit's or a selection's, by a key, the menu or oo_widget_edit -, for the host's clipboard; "" none */
+    OO_GET_SELECTION = 13, /* the text selection over the selectable layers: { anchor, focus }, each { path, layer, offset (UTF-16 units) }; null while nothing is selected */
+    OO_GET_SELECTION_TEXT = 14 /* what a copy of that selection gives; "" none */
 };
 
 OO_API const char* oo_version(void);
@@ -77,6 +79,9 @@ OO_API int oo_widget_focus_in(OoWidget* w, int backward);
 OO_API void oo_widget_focus_out(OoWidget* w);
 OO_API int oo_widget_menu_chosen(OoWidget* w, const char* path, const char* id_json, double now_ms);
 OO_API const char* oo_widget_hit(OoWidget* w, float x, float y); /* the path of what is under (x, y), "" for nothing */
+/* Every instance shown whose state holds `key`, in drawing order, as last laid out: [{ view, box: [x, y, w, h] }], the box in
+ * the frame's units. */
+OO_API const char* oo_widget_find_all(OoWidget* w, const char* key);
 
 /* State and settings, as JSON. */
 OO_API void oo_widget_patch(OoWidget* w, const char* patch_json); /* state keys written */
@@ -84,6 +89,13 @@ OO_API void oo_widget_force(OoWidget* w, const char* force_json); /* interaction
 OO_API void oo_widget_tokens(OoWidget* w, const char* json); /* { tokens?, themes? } */
 OO_API void oo_widget_env(OoWidget* w, const char* json); /* the host's environment, merged */
 OO_API void oo_widget_reduced_motion(OoWidget* w, int on);
+/* On: a part's $menu is drawn in the frame and answered by the core, for a host with no menu of its own. Off (as at first):
+ * it is a "$menu" command, the host's to show and answer by oo_widget_menu_chosen. */
+OO_API void oo_widget_draws_menus(OoWidget* w, int on);
+/* The text selection set, as OO_GET_SELECTION gives it, or "null" (or NULL): nothing selected, its menu closed. Returns 1,
+ * or 0 for one that can't be read. Its ends are checked against what is drawn, by the next frame at the latest: one that no
+ * selectable layer has drops it, so set it after the frame that draws its text. Draw again. */
+OO_API int oo_widget_select(OoWidget* w, const char* selection_json);
 OO_API int oo_widget_method(OoWidget* w, const char* name, const char* args_json, double now_ms);
 OO_API const char* oo_widget_get(OoWidget* w, int what); /* enum OoGet */
 

@@ -13,6 +13,39 @@ let core
 before(async () => { core = await createCore({ moduleUrl: pathToFileURL(path.join(buildDir, process.env.VARIANT || 'os-lto', 'ooidget-core.js')).href, measure: false }) })
 const pressable = handlers => core.widget({ components: { t: { widget: { size: [10, 10], state: {}, layers: [{ shape: 'rect', effects: [{ type: 'fill', color: '#ffffff' }] }], interaction: `({ ${handlers} })` } } }, root: 't' })
 
+test('selection, drawn menus and findAll cross the boundary', () => {
+  const page = { size: [120, 20], state: { tag: 'page' }, layers: [{ text: "'hello world'", box: [0, 0, 120, 20], selectable: true }] }
+  const menu = { size: [200, 100], state: { picked: '' }, layers: [{ shape: 'rect', effects: [{ type: 'fill', color: '#ffffff' }] }], interaction: "({ context() { return { $menu: [{ id: 'drop', label: 'Drop' }] } }, menu(s, id) { return { picked: id } } })" }
+  const w = core.widget({ components: { page: { widget: page } }, root: 'page' })
+  const range = { anchor: { path: '', layer: 0, offset: 1 }, focus: { path: '', layer: 0, offset: 5 } }
+  try {
+    assert.equal(w.selection(), null)
+    assert.equal(w.selectionText(), '')
+    w.list(120, 20, { now: 16 })
+    assert.equal(w.select(range), true)
+    assert.deepEqual(w.selection(), range)
+    assert.equal(w.selectionText(), 'ello')
+    assert.equal(w.select({}), false)
+    assert.notEqual(w.error(), '')
+    assert.deepEqual(w.selection(), range)
+    assert.equal(w.select(null), true)
+    assert.equal(w.selection(), null)
+    assert.equal(w.findAll('tag').length, 1)
+  } finally { w.destroy() }
+  const m = core.widget({ components: { menu: { widget: menu } }, root: 'menu' })
+  try {
+    m.list(200, 100, { now: 16 })
+    m.contextMenu(20, 10, 17)
+    assert.equal(m.commands()[0].method, '$menu')
+    m.drawsMenus(true)
+    m.contextMenu(20, 10, 18)
+    m.list(200, 100, { now: 19 })
+    assert.deepEqual(m.commands(), [])
+    m.key(0x28, {}, 20); m.key(0x0D, {}, 21)
+    assert.equal(m.state().picked, 'drop')
+  } finally { m.destroy() }
+})
+
 test('retained root bindings refresh nested data, deletion and hidden instances in wasm', () => {
   const literal = { size: [100, 80], children: [{ use: 'control', props: { parameter: 'payload' }, bindRoot: { data: 'payload' }, frame: { l: 0, t: 0, w: 80, h: 60 } }] }
   const dynamic = structuredClone(literal)

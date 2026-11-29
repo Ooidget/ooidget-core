@@ -164,6 +164,10 @@ export async function createCore ({ moduleUrl, measure = true, wasmBinary, field
         accessibility: () => JSON.parse(get(2)),
         boxes: () => JSON.parse(get(3)),
         findAll: key => withText(key,p=>JSON.parse(taken(M._oo_find_all(h,p)))),
+        selection: () => JSON.parse(get(13)),   // (over the selectable layers: { anchor, focus }, each { path, layer, offset }; null: none)
+        selectionText: () => get(14),   // (what a copy of it gives)
+        select: range => withText(JSON.stringify(range ?? null), p => !!M._oo_select(h, p)),   // (as selection() gives it, null clears: false for one that can't be read, why in error(); checked against what is drawn by the next frame)
+        drawsMenus: on => M._oo_draws_menus(h, on),   // (on: a part's $menu drawn and answered by the core; off, as at first: a "$menu" command, answered by menuChosen)
         slots: () => JSON.parse(get(11)),   // (the last frame's: { name: [x, y, w, h] } in design units, drawn by the host or not)
         error: () => get(4),
         focusRequest: () => { const t = get(5); return t ? JSON.parse(t) : null },

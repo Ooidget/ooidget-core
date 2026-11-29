@@ -80,6 +80,14 @@ struct Embed : Core {
         return callMethod({}, m.value("source", std::string()), name, args, t);
     }
 
+    // findAll as both hosts give it: [{ view, box: [x, y, w, h] }]
+    json found(const std::string& key) const
+    {
+        json out = json::array();
+        for (const auto& [view, box] : findViews(key)) out.push_back({ { "view", view }, { "box", { box.x, box.y, box.w, box.h } } });
+        return out;
+    }
+
     // the root's draw list for a frame, in the spec's form (draw-list.md)
     json list(float w, float h, float zoom, float scale, double now)
     {

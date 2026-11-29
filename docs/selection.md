@@ -66,7 +66,8 @@ and where:
 - **A part's menu** (`openPartMenu`): with `drawsMenus` (native's host), a part's `$menu` - `[{ id, label, … }]`, a
   secondary click's `context` result - opens this same menu (`openMenu`, which the text menu uses too) at the pointer, or
   at the part's centre when the pointer is outside the window (a key's); a pick is the part's `menu(s, id)`
-  (`menuAnswers_`), not a command. Without it, `$menu` is a command for the host (the web's).
+  (`menuAnswers_`), not a command. Without it, `$menu` is a command for the host (the web's). A host of the C API or the
+  web turns it on by `oo_widget_draws_menus` or `drawsMenus(on)`.
 - **The selected option's keys** (`selectedOptionKey`): after the parts and the selection, the menu key (Shift+F10) on a
   focused part opens the context of its first shown descendant whose `aria.selected` holds and that has a `context`, at
   its centre; F2 begins the input of the first such one with an input (`editableInputOf`: `"activate": "key"` inputs
@@ -75,7 +76,9 @@ and where:
   its menu closed. The next frame checks it as any (`settleSelection`): an end no selectable layer has drops it. A
   host clears it when what it shows is replaced under the same instances - the app's reader turning a page, whose blocks
   keep their paths (`1.<block>`) -, and sets one for a snapshot (ooidget_app's `oo_snapshot_png_input`, a
-  `{ "select": … }` step).
+  `{ "select": … }` step). The C API sets it by `oo_widget_select` and reads it by `oo_widget_get`
+  (`OO_GET_SELECTION`, `OO_GET_SELECTION_TEXT`); the web by a widget's `select`, `selection` and `selectionText`. With no
+  tree yet (before the first frame, after `forget`) no layer is selectable, so a selection set then is dropped.
 - **A page's own lines** (29 Nov 2026): a paginator that breaks a block's lines by its own measure gives them as the
   layer's `breaks` (paragraph-layout.md's Given) - soft breaks, so a copy across them keeps the text's spaces -, and its
   runs, as many as the block has, as `runsExpr` (computed runs carry their own `text`). The app's `page_text` is

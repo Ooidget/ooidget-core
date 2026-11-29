@@ -60,6 +60,102 @@ TEST_CASE("C API: a document that can't be read is NULL, its reason said", "[cap
     CHECK(!std::string(oo_last_error()).empty());
 }
 
+TEST_CASE("C API: the text selection read, set and cleared as the host asks", "[capi]")
+{
+    OoDocument* doc = oo_document_new(R"J({ "components": { "page": { "widget": { "size": [120, 20],
+      "layers": [ { "text": "'hello world'", "box": [0, 0, 120, 20], "selectable": true } ] } } } })J");
+    REQUIRE(doc);
+    OoWidget* w = oo_widget_new(doc, "page");
+    REQUIRE(w);
+    // (nothing drawn yet: no text to select, and asking is safe)
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)).empty());
+    CHECK(oo_widget_edit(w, "selectAll", 0) == 0);
+    const char* ello = R"J({ "anchor": { "path": "", "layer": 0, "offset": 1 }, "focus": { "path": "", "layer": 0, "offset": 5 } })J";
+    CHECK(oo_widget_select(w, ello) == 1);
+
+    oo_widget_frame(w, 120, 20, 1, 1, 0);
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");   // (set before its text was drawn: dropped)
+    REQUIRE(oo_widget_select(w, ello) == 1);
+    CHECK(json::parse(oo_widget_get(w, OO_GET_SELECTION)) == json::parse(ello));
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)) == "ello");
+    for (const char* bad : { "{ not json", "{}", "5", R"J({ "anchor": { "path": "" } })J" }) {
+        CHECK(oo_widget_select(w, bad) == 0);
+        CHECK(!std::string(oo_last_error()).empty());
+    }
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)) == "ello");
+    CHECK(oo_widget_select(w, "null") == 1);
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");
+    REQUIRE(oo_widget_select(w, ello) == 1);
+    CHECK(oo_widget_select(w, nullptr) == 1);
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");
+
+    // (a layer that is not there: dropped by the next frame)
+    REQUIRE(oo_widget_select(w, R"J({ "anchor": { "path": "9", "layer": 0, "offset": 0 }, "focus": { "path": "9", "layer": 0, "offset": 1 } })J") == 1);
+    oo_widget_frame(w, 120, 20, 1, 1, 16);
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");
+
+    // (the tree dropped, as new tokens do: asked again before the next frame)
+    REQUIRE(oo_widget_select(w, ello) == 1);
+    oo_widget_tokens(w, R"({ "tokens": {} })");
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)).empty());
+
+    CHECK(oo_widget_select(nullptr, ello) == 0);
+    CHECK(std::string(oo_widget_get(nullptr, OO_GET_SELECTION)).empty());
+    oo_widget_free(w);
+    oo_document_free(doc);
+}
+
+TEST_CASE("C API: a part's $menu is the host's command, or drawn and answered by the core when asked", "[capi]")
+{
+    OoDocument* doc = oo_document_new(R"J({ "components": { "row": { "widget": { "size": [200, 100], "state": { "picked": "" },
+      "layers": [ { "shape": "rect", "box": [0, 0, 200, 100] } ],
+      "interaction": "({ context() { return { $menu: [{ id: 'drop', label: 'Drop' }] } }, menu(s, id) { return { picked: id } } })" } } } })J");
+    REQUIRE(doc);
+    OoWidget* w = oo_widget_new(doc, "row");
+    REQUIRE(w);
+    oo_widget_frame(w, 200, 100, 1, 1, 0);
+    REQUIRE(oo_widget_pointer(w, OO_POINTER_MENU, 20, 10, 1));
+    const json commands = json::parse(oo_widget_get(w, OO_GET_COMMANDS));
+    REQUIRE(commands.size() == 1);
+    CHECK(commands[0]["method"] == "$menu");
+
+    oo_widget_draws_menus(w, 1);
+    REQUIRE(oo_widget_pointer(w, OO_POINTER_MENU, 20, 10, 2));
+    oo_widget_frame(w, 200, 100, 1, 1, 16);
+    CHECK(json::parse(oo_widget_get(w, OO_GET_COMMANDS)).empty());
+    CHECK(oo_widget_key(w, 0x28, "ArrowDown", "ArrowDown", 0, 0, 0, 0, 17));
+    CHECK(oo_widget_key(w, 0x0D, "Enter", "Enter", 0, 0, 0, 0, 18));
+    CHECK(json::parse(oo_widget_get(w, OO_GET_STATE))["picked"] == "drop");
+    oo_widget_draws_menus(nullptr, 1);
+    CHECK(std::string(oo_last_error()) == "no widget");
+    oo_widget_free(w);
+    oo_document_free(doc);
+}
+
+TEST_CASE("C API: every shown instance holding a state key, with its view and box", "[capi]")
+{
+    OoDocument* doc = oo_document_new(R"J({ "components": {
+      "knob": { "widget": { "size": [10, 10], "state": { "parameter": "" }, "layers": [] } },
+      "panel": { "widget": { "size": [40, 20], "children": [
+        { "use": "knob", "x": 0, "y": 0, "props": { "parameter": "gain" } },
+        { "use": "knob", "x": 20, "y": 5, "props": { "parameter": "tone" } } ] } } } })J");
+    REQUIRE(doc);
+    OoWidget* w = oo_widget_new(doc, "panel");
+    REQUIRE(w);
+    CHECK(std::string(oo_widget_find_all(w, "parameter")) == "[]");
+    oo_widget_frame(w, 40, 20, 1, 1, 0);
+    const json found = json::parse(oo_widget_find_all(w, "parameter"));
+    REQUIRE(found.size() == 2);
+    CHECK(found[1]["view"]["parameter"] == "tone");
+    CHECK(found[1]["box"] == json::array({ 20, 5, 10, 10 }));
+    CHECK(std::string(oo_widget_find_all(w, "nothing")) == "[]");
+    CHECK(std::string(oo_widget_find_all(w, nullptr)) == "[]");
+    CHECK(std::string(oo_widget_find_all(nullptr, "parameter")) == "[]");
+    oo_widget_free(w);
+    oo_document_free(doc);
+}
+
 TEST_CASE("C API: key-up and focus loss release held keyboard input", "[capi]")
 {
     const char* doc = R"J({"components":{"key":{"widget":{"size":[40,40],"focusable":true,"state":{"held":false},"interaction":"({key(){return {held:true}},keyUp(){return {held:false}}})"}}}})J";

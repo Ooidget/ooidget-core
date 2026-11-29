@@ -146,6 +146,7 @@ const char* give(std::string s)
     return result.c_str();
 }
 Instance* of(int h) { return reinterpret_cast<Instance*>(h); }
+std::string textOf(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
 }
 
 #define OO_API extern "C" EMSCRIPTEN_KEEPALIVE
@@ -280,51 +281,64 @@ OO_API const char* oo_hit(int h, float x, float y)
     std::string p;
     return give(of(h)->hit(x, y, p) ? p : std::string());
 }
-OO_API const char* oo_find_all(int h, const char* key)
+OO_API const char* oo_find_all(int h, const char* key) { return give(textOf(of(h)->found(key ? key : ""))); }
+OO_API void oo_draws_menus(int h, int on) { of(h)->drawsMenus = !!on; }
+OO_API int oo_select(int h, const char* selection)
+{   // (as selection() gives it, or null: 1; one that can't be read: 0, said in the error)
+    try {
+        of(h)->select(json::parse(selection));
+        return 1;
+    } catch (const std::exception& e) {
+        of(h)->error = e.what();
+        return 0;
+    }
+}
+namespace {
+// oo_get's longer answers
+std::string focusRequestAnswer(Instance& i)
 {
-    json found = json::array();
-    for (const auto& [view, box] : of(h)->findAll(key ? key : "")) found.push_back({ { "view", view }, { "box", { box.x, box.y, box.w, box.h } } });
-    return give(found.dump(-1, ' ', false, json::error_handler_t::replace));
+    std::string p;
+    return i.takeFocusRequest(p) ? textOf(json(p)) : std::string();
+}
+std::string workAnswer(Instance& i)
+{
+    json w = i.work();
+    const auto& s = i.diff.work;
+    w["svgMade"] = s.made;
+    w["svgRemoved"] = s.removed;
+    w["svgRecords"] = s.records;
+    w["svgLive"] = s.live;
+    w["interruptsPeak"] = ooidget_ui::Script::peakInterrupts();
+    return textOf(w);
+}
+std::string tooltipAnswer(Instance& i)
+{
+    std::string t;
+    Rect r;
+    float beside = -1;
+    const bool live = i.tooltipLive(t, r);
+    if (!live && !i.tooltip(t, r, &beside)) return {};
+    return textOf({ { "text", t }, { "live", live }, { "beside", beside }, { "rect", { r.x, r.y, r.w, r.h } }, { "px", std::clamp(i.pointerX(), r.x, r.x + r.w) } });
+}
 }
 OO_API const char* oo_get(int h, int what)
-{
+{   // (what: include/ooidget.h's OoGet, with the page's own 6 - the work counted - and 10 - the profile)
     auto* i = of(h);
-    const auto text = [](const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); };
     switch (what) {
-    case 0: return give(text(i->state));
-    case 1: {
-        const auto c = i->takeCommands();
-        return give(text(json(c)));
-    }
-    case 2: return give(text(i->accessibility()));
-    case 3: return give(text(i->boxes()));
+    case 0: return give(textOf(i->state));
+    case 1: return give(textOf(json(i->takeCommands())));
+    case 2: return give(textOf(i->accessibility()));
+    case 3: return give(textOf(i->boxes()));
     case 4: return give(i->error);
-    case 5: {
-        std::string p;
-        return give(i->takeFocusRequest(p) ? text(json(p)) : std::string());
-    }
-    case 6: {
-        json w = i->work();
-        const auto& s = i->diff.work;
-        w["svgMade"] = s.made;
-        w["svgRemoved"] = s.removed;
-        w["svgRecords"] = s.records;
-        w["svgLive"] = s.live;
-        w["interruptsPeak"] = ooidget_ui::Script::peakInterrupts();
-        return give(text(w));
-    }
-    case 7: {
-        std::string t;
-        Rect r;
-        float beside = -1;
-        const bool live = i->tooltipLive(t, r);
-        if (!live && !i->tooltip(t, r, &beside)) return give("");
-        return give(text({ { "text", t }, { "live", live }, { "beside", beside }, { "rect", { r.x, r.y, r.w, r.h } }, { "px", std::clamp(i->pointerX(), r.x, r.x + r.w) } }));
-    }
+    case 5: return give(focusRequestAnswer(*i));
+    case 6: return give(workAnswer(*i));
+    case 7: return give(tooltipAnswer(*i));
     case 8: return give(i->cursor());
-    case 9: return give(text(i->tokens));
-    case 10: return give(text(i->takeProfile()));
-    case 11: return give(text(i->slots()));
+    case 9: return give(textOf(i->tokens));
+    case 10: return give(textOf(i->takeProfile()));
+    case 11: return give(textOf(i->slots()));
+    case 13: return give(textOf(i->selection()));
+    case 14: return give(i->selectionText());
     default: return give("");
     }
 }
