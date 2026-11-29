@@ -151,6 +151,9 @@ public:
     void treeDrop(const std::string& who);
     bool fillArea = false;   // (an app, "layout" or "fit" at its root, fitted to the area by layout::fitOf; off: its design size, fitted)
     bool fitArea = false;   // (any root fitted to the area by layout::fitOf, with no margin: a page's element it fills - @ooidget/web's fit)
+    // (a part's "$menu" drawn by the core as the text menu is - at the pointer, its pick the part's menu(s, id) - for a host
+    // with no menu of its own, native's; off: a "$menu" command, the host's to show and answer by menuChosen - the web's)
+    bool drawsMenus = false;
     unsigned caretBlinkMs = 0;   // (the caret's blink, on and off; 0: blinkDefaultMs, the platform's, which the host sets)
     unsigned blinkDefaultMs = 530;
     bool ctrlHeld = false, altHeld = false;
@@ -350,7 +353,10 @@ protected:
         size_t layer = 0;
     };
     InputHit inputAt(float x, float y) const;
-    InputHit inputOf(const Node& n) const;
+    InputHit inputOf(const Node& n) const;   // (its input a press or a key on it begins - not one with "activate": "key")
+    InputHit editableInputOf(const Node& n) const;   // (any input of it: what "$edit" and F2 on the selected option begin)
+    InputHit inputWhere(const Node& n, bool (*takes)(const json& layer)) const;
+    void editRequested(const Node& n, const json& target);   // (a result's "$edit": true - its input's edit begun)
     const Node* pressTarget(const Node* n) const;   // (what takes a press on n: the first up from it that has a use for one)
     bool ownsInput(const Node& n) const;   // diagnostic distinction: pressTarget's decorative fallback is not a control
     void beginEdit(const Node& n, size_t layer);
@@ -1002,6 +1008,7 @@ protected:
     std::unordered_set<std::string> selectedPaths_, highlighted_, highlightedBefore_;
     menu::Menu menu_;
     bool menuPressed_ = false;
+    bool menuAnswers_ = false;   // (the open menu is a part's $menu: a pick is its menu(s, id), not a command)
     Rect area_;   // (the window the last frame was laid out in: the menu kept inside it)
     bool drawnLive(const Node& n) const { return editing(n) || selectedPaths_.count(n.path) || highlightedBefore_.count(n.path); }
     const Node* above(const Node& n) const;   // (its parent; the root's: none)
@@ -1037,6 +1044,11 @@ protected:
     // the context menu: opened over the text, the pointer and keys routed to it, an item chosen, drawn over everything
     bool textMenuAt(float x, float y);
     bool openTextMenu(float x, float y, const std::string& path);
+    void openPartMenu(const json& items, const Node& n);   // (a part's $menu, drawn: drawsMenus)
+    void openMenu(std::vector<menu::Item> items, float x, float y, const std::string& path, bool answers);
+    // a listbox's keys for its selected option (ARIA's active descendant): the menu key and F2
+    bool selectedOptionKey(const KeyEvent& e, bool ctrl);
+    const Node* selectedOption(const Node& n, const std::function<bool(const Node&)>& takes) const;
     bool menuPointerDown(float x, float y);
     bool menuPointerUp(float x, float y);
     bool menuKey(const KeyEvent& e);

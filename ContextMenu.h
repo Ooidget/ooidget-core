@@ -18,8 +18,8 @@ struct Item {
     bool enabled = true, separator = false;
 };
 // (a component's contextItems: each { label, shortcut?, command, enabled?, separator? } - a separator needs nothing else,
-// an item a label and a command; anything else is left out)
-std::vector<Item> itemsOf(const nlohmann::json& list);
+// an item a label and a command; anything else is left out. A part's $menu names its command "id": commandKey)
+std::vector<Item> itemsOf(const nlohmann::json& list, const char* commandKey = "command");
 // (a shortcut's label for a key with Ctrl or Command, on env.platform's system: "⌘C" on macOS and iOS, "Ctrl+C" elsewhere)
 std::string shortcutLabel(char key, const std::string& platform);
 

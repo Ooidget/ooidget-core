@@ -26,7 +26,7 @@ json fill(const std::string& colour) { return { { "type", "fill" }, { "color", c
 json edge(const std::string& colour) { return { { "type", "stroke" }, { "color", colour }, { "width", 1 } }; }
 }
 
-std::vector<Item> itemsOf(const json& list)
+std::vector<Item> itemsOf(const json& list, const char* commandKey)
 {
     std::vector<Item> items;
     if (!list.is_array()) return items;
@@ -36,7 +36,7 @@ std::vector<Item> itemsOf(const json& list)
             items.push_back({ {}, {}, {}, false, true });
             continue;
         }
-        const std::string label = i.value("label", std::string()), command = i.value("command", std::string());
+        const std::string label = i.value("label", std::string()), command = i.value(commandKey, std::string());
         if (label.empty() || command.empty()) continue;
         items.push_back({ label, i.value("shortcut", std::string()), command, i.value("enabled", true), false });
     }

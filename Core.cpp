@@ -2827,10 +2827,13 @@ bool Core::applyResult(const Node& n, json j)
     }
     const bool dismissed = j.value("$dismiss", false);
     j.erase("$dismiss");
-    if (const auto c = j.find("$menu"); c != j.end()) {   // (a menu, the host's to show: its answer through menuChosen)
-        emitCommand({ { "method", "$menu" }, { "params", { { "items", *c }, { "x", (pointerX_ - root_.r.x) / root_.z }, { "y", (pointerY_ - root_.r.y) / root_.z } } }, { "from", n.path } });
+    if (const auto c = j.find("$menu"); c != j.end()) {   // (a menu: drawn here, or the host's to show - its answer through menuChosen)
+        if (drawsMenus) openPartMenu(*c, n);
+        else emitCommand({ { "method", "$menu" }, { "params", { { "items", *c }, { "x", (pointerX_ - root_.r.x) / root_.z }, { "y", (pointerY_ - root_.r.y) / root_.z } } }, { "from", n.path } });
         j.erase(c);
     }
+    const json edit = j.value("$edit", json());   // (begun once the rest is written: its value read as the result left it)
+    j.erase("$edit");
     if (const auto c = j.find("$cmd"); c != j.end()) {   // (a command: the host's - with its arguments and where it came from)
         json cmd = { { "method", *c }, { "params", j.value("$args", json::object()) }, { "from", n.path } };
         j.erase("$cmd");
@@ -2838,8 +2841,20 @@ bool Core::applyResult(const Node& n, json j)
         emitCommand(std::move(cmd));
     }
     if (!j.empty()) write(n, j);
+    if (!edit.is_null()) editRequested(n, edit);
     if (dismissed) dismiss(n);
     return true;
+}
+
+// ("$edit": true - the node's input edited, as a click on a field begins it: a rename from a menu or a key. The node has
+// to have one; an edit under way elsewhere is committed first, as a press elsewhere commits it)
+void Core::editRequested(const Node& n, const json& target)
+{
+    if (target != true) return;
+    const InputHit hit = editableInputOf(n);
+    if (!hit.n) return;
+    if (edit_.active) endEdit(true);
+    beginEdit(*hit.n, hit.layer);
 }
 
 void Core::dismiss(const Node& n)
@@ -3924,6 +3939,15 @@ std::string wrapKey(const std::string& path, size_t layer) { return path + '#' +
 
 // --- inputs: a text layer's "input" - { mask: "___.___" (_ a digit's place, anything else a literal), value: JS (s) ->
 // its text, commit: JS (s, v) -> the state an edited text sets } - edited in place: caret, selection, the keyboard -------
+
+// (an input with "activate": "key" is begun only by its part's "$edit" or by F2 on the listbox it is the selected option
+// of - a rename -: a press on it is its part's, it is no field to Tab to)
+static bool keyActivated(const json& layer)
+{
+    const auto i = layer.find("input");
+    return i != layer.end() && i->is_object() && i->value("activate", std::string()) == "key";
+}
+
 Core::InputHit Core::inputAt(float x, float y) const
 {
     const Node* n = at(x, y);
@@ -3932,7 +3956,7 @@ Core::InputHit Core::inputAt(float x, float y) const
     const auto layers = n->def->value("layers", json::array());
     for (size_t i = 0; i < layers.size(); ++i) {
         const json& l = layers[i];
-        if (!l.contains("input")) continue;
+        if (!l.contains("input") || keyActivated(l)) continue;
         json b = l.value("box", json::array({ 0, 0, 0, 0 }));
         if (l.contains("frame")) {   // (anchored: its box from the node's size, as drawn)
             const json u = { { "w", n->r.w / n->z }, { "h", n->r.h / n->z } };
@@ -4668,7 +4692,7 @@ bool Core::key(const KeyEvent& e, double nowMs)
     if (menu_.isOpen() && menuKey(e)) return true;   // (the context menu's while it is open - one it does not use closes it, and goes on)
     if (edit_.active && e.vk == 0x09 && !ctrl && !e.alt) endEdit(true);   // (Tab: the edit done, and on, as out of a form's field)
     if (edit_.active) return editKey(e, ctrl, nowMs);
-    return keyToParts(e, ctrl) || selectionKey(e, ctrl);   // (a key no part took: the selection's)
+    return keyToParts(e, ctrl) || selectionKey(e, ctrl) || selectedOptionKey(e, ctrl);   // (a key no part took: the selection's, the selected option's)
 }
 
 void Core::snapshot()
@@ -4803,9 +4827,20 @@ bool Core::editCommand(const std::string& what, double nowMs)
 Core::InputHit Core::inputOf(const Node& n) const
 {
     if (flag(n.view(), "disabled")) return {};   // (a disabled field: not edited)
+    return inputWhere(n, [](const json& l) { return !keyActivated(l); });
+}
+
+Core::InputHit Core::editableInputOf(const Node& n) const
+{
+    return inputWhere(n, [](const json&) { return true; });
+}
+
+// (its first input layer `takes` accepts)
+Core::InputHit Core::inputWhere(const Node& n, bool (*takes)(const json& layer)) const
+{
     const auto ls = n.def->find("layers");   // (read where it is: no copy of a page's layers each time a press is placed)
     for (size_t i = 0; ls != n.def->end() && ls->is_array() && i < ls->size(); ++i)
-        if ((*ls)[i].contains("input")) return { &n, i };
+        if ((*ls)[i].contains("input") && takes((*ls)[i])) return { &n, i };
     return {};
 }
 
@@ -7517,6 +7552,38 @@ bool Core::selectionKey(const KeyEvent& e, bool ctrl)
     return at && openTextMenu(at->first, at->second, select_.focus.path);
 }
 
+// (a key no part took, as a listbox gives it to its active option - ARIA's aria-activedescendant: on the focused part, the
+// menu key or Shift+F10 opens the context menu of the shown descendant whose aria "selected" holds and that has one, at
+// its centre; F2 edits the input of the selected one that has one - a rename, as F2 is in Finder's and Explorer's lists)
+bool Core::selectedOptionKey(const KeyEvent& e, bool ctrl)
+{
+    const bool opensMenu = keyIs(e, 0x5D, "ContextMenu") || (e.shift && keyIs(e, 0x79, "F10"));
+    const bool renames = !e.shift && keyIs(e, 0x71, "F2");
+    if (ctrl || e.alt || !(opensMenu || renames) || !focusSet_) return false;
+    const Node* focused = nodeAt(focus_);
+    if (!focused) return false;
+    if (opensMenu) {
+        const Node* o = selectedOption(*focused, [&](const Node& k) { return script_->has(k.scriptKey, "context"); });
+        return o && contextMenu(o->r.x + o->r.w / 2, o->r.y + o->r.h / 2, now_);
+    }
+    const Node* o = selectedOption(*focused, [&](const Node& k) { return editableInputOf(k).n != nullptr; });
+    if (!o) return false;
+    editRequested(*o, true);
+    return true;
+}
+
+// (the first shown descendant, in drawing order, whose aria "selected" holds and that `takes` accepts)
+const Core::Node* Core::selectedOption(const Node& n, const std::function<bool(const Node&)>& takes) const
+{
+    for (const Node& k : n.kids) {
+        if (k.hidden) continue;
+        const auto aria = k.def->find("aria");
+        if (aria != k.def->end() && aria->is_object() && textOf(k, aria->value("selected", json())) == "true" && takes(k)) return &k;
+        if (const Node* deeper = selectedOption(k, takes)) return deeper;
+    }
+    return nullptr;
+}
+
 bool Core::selectAllText()
 {
     const auto& list = selectables();
@@ -7557,6 +7624,22 @@ bool Core::openTextMenu(float x, float y, const std::string& path)
         items.push_back(separator);
         items.insert(items.end(), more.begin(), more.end());
     }
+    openMenu(std::move(items), x, y, path, false);
+    return true;
+}
+
+// (a part's $menu - [{ id, label, shortcut?, enabled?, separator? }] - drawn as the text menu is: at the pointer while it
+// is in the window, else at the part's centre - a key's menu)
+void Core::openPartMenu(const json& items, const Node& n)
+{
+    const bool atPointer = area_.contains(pointerX_, pointerY_);
+    openMenu(menu::itemsOf(items, "id"), atPointer ? pointerX_ : n.r.x + n.r.w / 2, atPointer ? pointerY_ : n.r.y + n.r.h / 2, n.path, true);
+}
+
+// (the menu opened at (x, y) in the window, in the theme's look, its rows sized by the core's measure; answers: its pick
+// goes to path's menu(s, id), else it is a command)
+void Core::openMenu(std::vector<menu::Item> items, float x, float y, const std::string& path, bool answers)
+{
     FallbackMeasure fallback;
     OutlineMeasure M(measure ? *measure : fallback, outlines.get());
     M.style(nullptr);
@@ -7567,7 +7650,7 @@ bool Core::openTextMenu(float x, float y, const std::string& path)
     };
     menu_.open(std::move(items), x, y, area_, root_.z, menu::lookOf(tokens, flag(hostEnv, "dark")), width, path);
     menuPressed_ = false;
-    return true;
+    menuAnswers_ = answers;
 }
 
 // (a press while the menu is open: on it, its row's - chosen when released there -; elsewhere, the menu closed and nothing
@@ -7614,7 +7697,8 @@ void Core::chooseMenuItem()
 {
     const menu::Item item = *menu_.active();
     menu_.close();
-    if (item.command == "copy") copySelectionText();
+    if (menuAnswers_) menuChosen(menu_.from(), item.command, now_);   // (a part's $menu: its menu(s, id))
+    else if (item.command == "copy") copySelectionText();
     else if (item.command == "selectAll") selectAllText();
     else emitCommand({ { "method", item.command }, { "params", { { "text", selectionText() } } }, { "from", menu_.from() } });
 }

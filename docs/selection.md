@@ -63,6 +63,14 @@ and where:
   the keys are its (`menuPointerDown`, `menuPointerUp`, `menuKey`); a chosen item copies, selects all, or emits its
   command with the selected text. Its look: `menu.*` tokens over light or dark defaults (`env.dark`), shortcut labels by
   `env.platform`.
+- **A part's menu** (`openPartMenu`): with `drawsMenus` (native's host), a part's `$menu` - `[{ id, label, … }]`, a
+  secondary click's `context` result - opens this same menu (`openMenu`, which the text menu uses too) at the pointer, or
+  at the part's centre when the pointer is outside the window (a key's); a pick is the part's `menu(s, id)`
+  (`menuAnswers_`), not a command. Without it, `$menu` is a command for the host (the web's).
+- **The selected option's keys** (`selectedOptionKey`): after the parts and the selection, the menu key (Shift+F10) on a
+  focused part opens the context of its first shown descendant whose `aria.selected` holds and that has a `context`, at
+  its centre; F2 begins the input of the first such one with an input (`editableInputOf`: `"activate": "key"` inputs
+  too, which `inputOf` - presses, Tab, Enter - leaves out).
 
 ## Cost
 

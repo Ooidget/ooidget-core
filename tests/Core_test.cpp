@@ -1193,6 +1193,110 @@ TEST_CASE("a menu asked for goes to the host, its answer to the part's menu(s, i
     CHECK(t.core.state["picked"] == "a");
 }
 
+namespace {
+// (a list of two options, "a" and "b", the root focusable: each option with a $menu - Rename, Drop - and a title input only
+// a key or "$edit" begins; its picks and renames written to the root)
+json optionDef()
+{
+    return { { "size", { 50, 20 } },
+             { "state", { { "id", "" }, { "title", "T" }, { "sel", "" }, { "picked", "" }, { "renamed", "" } } },
+             { "aria", { { "selected", "s.sel === s.id" } } },
+             { "layers", json::array({ kBoxLayer[0],
+                                       { { "runs", json::array({ { { "text", "s.title" } } }) },
+                                         { "box", { 0, 0, 50, 20 } },
+                                         { "input", { { "text", true }, { "activate", "key" }, { "value", "s.title" }, { "commit", "({ renamed: v })" } } } } }) },
+             { "interaction", "({ context () { return { $menu: [{ id: 'rename', label: 'Rename' }, { separator: true }, { id: 'drop', label: 'Drop' }] } },"
+                              " menu (s, id) { return id === 'rename' ? { $edit: true } : { picked: s.id + ':' + id } } })" } };
+}
+json optionListDef()
+{
+    const json bind = { { "sel", "sel" }, { "picked", "picked" }, { "renamed", "renamed" } };
+    const json def = { { "size", { 400, 300 } },   // (room for the menu at the pointer)
+                       { "focusable", true },
+                       { "state", { { "sel", "b" }, { "picked", "" }, { "renamed", "" } } },
+                       { "layers", kBoxLayer },
+                       { "children", json::array({ { { "use", "option" }, { "frame", { { "l", 0 }, { "t", 0 }, { "w", 50 }, { "h", 20 } } }, { "props", { { "id", "a" } } }, { "bind", bind } },
+                                                   { { "use", "option" }, { "frame", { { "l", 50 }, { "t", 0 }, { "w", 50 }, { "h", 20 } } }, { "props", { { "id", "b" } } }, { "bind", bind } } }) } };
+    return def;
+}
+struct OptionList : Headless {
+    OptionList() : Headless(optionListDef(), 400, 300)
+    {
+        kids["option"] = optionDef();
+        core.drawsMenus = true;
+        frame();
+    }
+};
+}
+
+TEST_CASE("a part's $menu drawn by the core when it draws menus: keys and the pointer pick, the part's menu(s, id) answers", "[core][menu]")
+{
+    OptionList t;
+    t.core.pointerMove(20, 10, t.now);
+    REQUIRE(t.core.contextMenu(20, 10, t.now));
+    t.frame();
+    CHECK(t.core.takeCommands().empty());   // (no "$menu" for the host: drawn here)
+    json m = t.core.contextMenuShown();
+    REQUIRE(m.is_object());
+    CHECK(m["items"][0]["label"] == "Rename");
+    CHECK(m["items"][1]["separator"] == true);
+    CHECK(m["items"][2]["command"] == "drop");
+    CHECK(m["box"][0] == 20);   // (at the pointer)
+    CHECK(t.core.key(0x28, false, false, false, t.now += 1));   // (Down: Rename; Down again: past the separator, Drop)
+    CHECK(t.core.key(0x28, false, false, false, t.now += 1));
+    CHECK(t.core.contextMenuShown()["active"] == 2);
+    CHECK(t.core.key(0x0D, false, false, false, t.now += 1));
+    CHECK(t.core.contextMenuShown().is_null());
+    CHECK(t.core.state["picked"] == "a:drop");
+
+    t.core.contextMenu(20, 10, t.now += 1);   // (Escape closes it, nothing picked)
+    CHECK(t.core.key(0x1B, false, false, false, t.now += 1));
+    CHECK(t.core.contextMenuShown().is_null());
+
+    t.core.state["picked"] = "";
+    t.core.contextMenu(70, 10, t.now += 1);   // (Rename by the pointer: its "$edit" begins the input of the part)
+    m = t.core.contextMenuShown();
+    const float rowY = m["box"][1].get<float>() + 5 + 13;   // (the first row's middle: the panel's inset and half a row)
+    t.core.pointerMove(m["box"][0].get<float>() + 20, rowY, t.now += 1);
+    t.core.pointerDown(m["box"][0].get<float>() + 20, rowY, t.now += 1);
+    t.core.pointerUp(m["box"][0].get<float>() + 20, rowY, t.now += 1);
+    CHECK(t.core.contextMenuShown().is_null());
+    REQUIRE(t.core.editing());
+    t.frame();
+    t.core.character(L'Z', t.now += 1);   // (its text all selected: replaced)
+    t.core.key(0x0D, false, false, false, t.now += 1);
+    CHECK(!t.core.editing());
+    CHECK(t.core.state["renamed"] == "Z");
+    CHECK(t.core.state["picked"] == "");
+}
+
+TEST_CASE("an input activated by key: no press begins it; F2 and the menu key go to the focused list's selected option", "[core][menu][input]")
+{
+    OptionList t;
+    t.core.pointerDown(20, 10, t.now += 1);
+    t.core.pointerUp(20, 10, t.now += 1);
+    CHECK(!t.core.editing());   // (a press on it is its part's)
+    t.core.focusIn(false);   // (the root focused, if the press did not: the options' inputs are no field to Tab to)
+    CHECK(t.core.focusState().set);
+    CHECK(t.core.focusState().focus.empty());
+    REQUIRE(t.core.key(0x71, false, false, false, t.now += 1));   // (F2: the selected option's input, b's)
+    REQUIRE(t.core.editing());
+    t.frame();
+    t.core.key(0x1B, false, false, false, t.now += 1);   // (Escape gives it up)
+    CHECK(!t.core.editing());
+    CHECK(t.core.state["renamed"] == "");
+    REQUIRE(t.core.key(0x5D, false, false, false, t.now += 1));   // (the menu key: b's menu, at its centre)
+    const json m = t.core.contextMenuShown();
+    REQUIRE(m.is_object());
+    CHECK(m["box"][0] == 75);
+    CHECK(m["box"][1] == 10);
+    t.core.key(0x0D, false, false, false, t.now += 1);   // (nothing highlighted: Enter does nothing, the menu stays)
+    CHECK(t.core.contextMenuShown().is_object());
+    t.core.key(0x28, false, false, false, t.now += 1);
+    t.core.key(0x0D, false, false, false, t.now += 1);
+    CHECK(t.core.editing());   // (Rename: b's input)
+}
+
 TEST_CASE("positional context supplies fresh receiver coordinates without hover", "[core][input]")
 {
     json child = { { "frame", { { "l", 20 }, { "t", 5 }, { "w", 40 }, { "h", 20 } } },
