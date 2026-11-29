@@ -340,7 +340,7 @@ const Paragraph& Decorations::decorated(std::string_view line, Pass& pass)
             return ask(variants, line, pass);
         }
         pending_ = true;
-    }
+    } else pending_ = true;   // (a call before it ran out of its budget: another update goes on, one such call an update)
     if (!last) return plain(line.size(), pass.state);
     last->used = update_;
     return last->paragraph;
@@ -378,7 +378,6 @@ const std::vector<const Paragraph*>& Decorations::update(std::string_view text, 
         if (nl == std::string_view::npos) break;
         from = nl + 1;
     }
-    if (pass.stopped) pending_ = false;   // (not gone on with by itself: it would run out again at every frame)
     prune();
     return paragraphs_;
 }

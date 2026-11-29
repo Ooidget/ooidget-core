@@ -6960,7 +6960,7 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     Wrapped& w = wrapped_[wrapKey(p.n.path, p.layer)];
     wrapStyle(w, p);
     wrapDecorations(w, p);
-    if (w.decorations && w.decorations->pending()) w.stale = true;   // (a state change carried on, a frame at a time)
+    carryDecorations(w, p);
     std::string joined;   // (not edited: its runs' texts as one, in its first run's style - as an edit has them)
     if (!p.editing)
         for (const auto& t : texts)
@@ -6985,14 +6985,27 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     return std::move(p.op);
 }
 
-// (while a decorated input's state change is still being carried down: another frame asked for, its node drawn live so
-// that it is evaluated at it)
+// A decorated input with a state change still to carry goes on with it at this frame - not while the button is held on
+// it: what is pointed at stays where it is seen. Edited, its caret's line in sight, the view follows the caret as the
+// lines above it change
+void Core::carryDecorations(Wrapped& w, const RunsPass& p)
+{
+    if (!w.decorations || !w.decorations->pending()) return;
+    if ((p.editing && edit_.selecting) || (downSet_ && down_ == p.n.path)) return;
+    w.stale = true;
+    if (!p.editing || w.layout.lines().empty()) return;
+    const wrap::Line& l = w.layout.lines()[w.layout.lineOf(caretOf())];
+    const float top = l.top - scrollOf(w, p.n.view());
+    if (top < w.in.h && top + l.height > 0) edit_.reveal = true;
+}
+
+// (while it is still being carried: another frame asked for, its node drawn live so that it is evaluated at it)
 void Core::keepDecorating(const Wrapped& w)
 {
     if (w.decorations && w.decorations->pending()) {
-        decorating_.insert(w.path);
+        decorating_.insert({ w.path, w.layer });
         animating_ = true;
-    } else decorating_.erase(w.path);
+    } else decorating_.erase({ w.path, w.layer });
 }
 
 // (the multi-line inputs' and paragraphs' layouts of nodes no longer in the tree, or whose layer is no longer one, dropped)
@@ -7005,7 +7018,7 @@ void Core::pruneWrapped()
     };
     std::erase_if(wrapped_, [&](const auto& kv) {
         if (!gone(kv.second.path, kv.second.layer, wrapsInput)) return false;
-        decorating_.erase(kv.second.path);
+        decorating_.erase({ kv.second.path, kv.second.layer });
         return true;
     });
     std::erase_if(paragraphs_, [&](const auto& kv) { return gone(kv.second.path, kv.second.layer, paragraphLayer); });
@@ -7175,6 +7188,13 @@ Core::Wrapped* Core::editWrap()
     return it->second.layout.lines().empty() ? nullptr : &it->second;
 }
 
+float Core::scrollOf(const Wrapped& w, const json& view)
+{
+    if (w.scrollKey.empty()) return w.scroll;
+    const auto it = view.find(w.scrollKey);
+    return it != view.end() && it->is_number() ? it->get<float>() * w.zoom : 0.f;
+}
+
 // (its view's scroll: the state's, when it names a key for it, else its own; while edited, moved just enough to show the
 // caret's line when the caret moved; within its text. Its scroll and content height, in design units, written to the keys
 // it names when they changed - after the frame)
@@ -7185,7 +7205,7 @@ void Core::wrapScroll(Wrapped& w, const RunsPass& p)
         const auto it = key.empty() ? view.end() : view.find(key);
         return it != view.end() && it->is_number() ? it->get<float>() : 0.f;
     };
-    if (!w.scrollKey.empty()) w.scroll = stateOf(w.scrollKey) * p.n.z;
+    w.scroll = scrollOf(w, view);
     if (p.editing && edit_.reveal) {
         const wrap::Line& l = w.layout.lines()[w.layout.lineOf(caretOf())];
         w.scroll = std::min(std::max(w.scroll, l.top + l.height - w.in.h), l.top);

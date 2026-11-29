@@ -74,10 +74,10 @@ public:
     Decorations() { clear(); }
     // text's paragraphs (split at its line feeds) decorated, the caret a byte in it (none: nowhere). A paragraph the last
     // update had with the same text, caret and incoming state - or had under it before its last state - is not asked for
-    // again. Past kStateAsks paragraphs whose incoming state alone changed, the rest keep their decoration for now
-    // (pending()); once a call has run out of its budget, no more are made: the rest as they were, a new one plain
+    // again. Past kStateAsks paragraphs whose incoming state alone changed, the rest keep their decoration for now; once
+    // a call has run out of its budget, no more are made: the rest as they were, a new one plain. Either way pending()
     const std::vector<const Paragraph*>& update(std::string_view text, std::optional<size_t> caret, const Decorate& ask);
-    bool pending() const { return pending_; }   // (a state change not yet carried to the end: another update goes on)
+    bool pending() const { return pending_; }   // (paragraphs not yet asked that should be: another update goes on)
     const std::vector<const Paragraph*>& paragraphs() const { return paragraphs_; }
     const std::vector<Look>& looks() const { return looks_; }   // (the first: the input's own, nothing laid over it)
     const std::vector<Panel>& panels() const { return panels_; }

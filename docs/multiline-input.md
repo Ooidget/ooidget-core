@@ -106,8 +106,13 @@ out of its budget. A state change over n paragraphs is done in n / 64 frames; it
 frame, which measures again every paragraph that changed.
 
 **A call out of its budget** (some 50 ms) ends the asking for that update: its paragraph is kept plain until its text,
-caret or state changes, the others keep what they had, a new one is plain for now, and no frames are asked for by this.
-The next change asks again. So a function that never returns costs one budget an update, not one a paragraph.
+caret or state changes, the others keep what they had, a new one is plain for now. While any is left to ask, frames are
+asked for, and each goes on - up to the next call out of its budget, kept in its turn. So a function that never returns
+costs one budget a frame until every paragraph has had its call, edited or not, then nothing.
+
+**While the button is held** on the input, a change being carried waits - what is pointed at does not move - and goes on
+once it is let go. Edited, with the caret's line in sight, the view follows the caret through the frames that carry a
+change, as lines above it change height.
 
 **Lines.** A line is as tall as the tallest visible run on it: its size times the layer's `lineHeight`; runs share one
 baseline, their tallest ascent and descent centred in the line. A line with nothing visible is as tall as its hidden

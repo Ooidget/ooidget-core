@@ -70,6 +70,23 @@ struct Area {
         }
         return result;
     }
+    // the runs op of the node's n-th runs layer
+    ooidget::RunsOp runsAt(size_t n)
+    {
+        std::vector<ooidget::RunsOp> all;
+        const ooidget::Frame f = frame();
+        const auto scan = [&](const ooidget::DrawSegments& ss) {
+            for (const auto& segment : ss)
+                if (segment.ops)
+                    for (const auto& op : *segment.ops)
+                        if (const auto* r = std::get_if<ooidget::RunsOp>(&op.as)) all.push_back(*r);
+        };
+        for (const auto& node : f.roots) {
+            if (node.body) scan(*node.body);
+            scan(node.text);
+        }
+        return n < all.size() ? all[n] : ooidget::RunsOp{};
+    }
     // the lines drawn, as their text, top to bottom
     std::vector<std::string> lines()
     {
@@ -489,21 +506,27 @@ TEST_CASE("decorate: a click in the space above a block, or a panel's pad, goes 
     }
 }
 
-TEST_CASE("decorate: a function out of its budget is asked once an update, the rest left plain", "[core][decorate]")
+TEST_CASE("decorate: a function out of its budget is asked once a frame, frames asked for until every paragraph has had it", "[core][decorate]")
 {
+    constexpr int kLines = 10;
     std::string text = "x";
-    for (int i = 0; i < 100; ++i) text += "\nline " + std::to_string(i);
+    for (int i = 1; i < kLines; ++i) text += "\nline " + std::to_string(i);
     Area a(area(text, "(() => { for (;;) {} })()"));
     CHECK(a.asked() == 1);
-    CHECK(a.lines().front() == "x");
+    CHECK(a.lines().front() == "x");   // (that frame the second's)
+    CHECK(a.asked() == 2);
     CHECK_FALSE(a.c.error.empty());
-    a.frame();
-    a.frame();
-    CHECK(a.asked() == 1);
+    for (int i = 2; i < kLines; ++i) {
+        const int at = a.asked();
+        a.frame();
+        CHECK(a.asked() == at + 1);
+    }
+    CHECK_FALSE(a.frame().animating);
+    CHECK(a.asked() == kLines);
     a.click(200, kPitch / 2);
     const int before = a.asked();
     a.type("y");
-    CHECK(a.asked() <= before + 1);
+    CHECK(a.asked() <= before + 2);   // (the key's frame, and the click's before it)
 }
 
 namespace {
@@ -557,6 +580,90 @@ TEST_CASE("decorate: not edited, frames are asked for until a long state change 
     while (a.frame().animating && ++frames < 20) {}
     CHECK(frames < 10);
     CHECK(a.c.state.value("high", 0.0f) < plain);
+}
+
+namespace {
+// two inputs on one node, the first decorated, the second plain or decorated too, each with its own text and height
+json twoInputs(const std::string& first, bool secondDecorated)
+{
+    json d = area(first);
+    json second = d["layers"][0];
+    second["box"] = { 0, 300, 400, 100 };
+    second["runs"][0]["text"] = "s.u";
+    second["input"]["value"] = "s.u";
+    second["input"]["commit"] = "({ u: v })";
+    second["input"]["contentHeight"] = "other";
+    if (!secondDecorated) second["input"].erase("decorate");
+    d["size"] = { 400, 400 };
+    d["state"]["u"] = "second";
+    d["state"]["other"] = 0;
+    d["layers"].push_back(second);
+    return d;
+}
+}
+
+TEST_CASE("decorate: a state change is carried to the end whatever other inputs its part has, its drawing kept between frames", "[core][decorate]")
+{
+    for (const bool secondDecorated : { true, false }) {
+        INFO("second decorated: " << secondDecorated);
+        constexpr int kLines = 200;
+        Area a(twoInputs(lines(kLines), secondDecorated));
+        a.c.retain = true;
+        a.frame();
+        a.frame();
+        const int before = a.asked();
+        a.c.applyPatch({ { "t", "```" + lines(kLines) } });
+        int frames = 0;
+        while (a.frame().animating && ++frames < 20) {}
+        CHECK(frames < 10);
+        CHECK(a.asked() - before == kLines + 1);
+        const float code = 10 * 1.35f;
+        CHECK(a.c.state.value("high", 0.0f) == Approx((kLines + 1) * code + 12));
+        // (and what is drawn is the end's: every glyph of the first input's in the code's face)
+        a.frame();
+        const auto r = a.runsAt(0);
+        REQUIRE_FALSE(r.glyphs.empty());
+        for (const auto& g : r.glyphs) CHECK(g.size == 10);
+    }
+}
+
+TEST_CASE("decorate: while the button is held down, a state change waits; let go, it goes on", "[core][decorate]")
+{
+    for (const bool editing : { true, false }) {
+        INFO("editing: " << editing);
+        constexpr int kLines = 300;
+        Area a(area(lines(kLines)));
+        if (editing) {
+            a.click(200, kPitch / 2);
+            a.type("```");
+        } else {
+            a.c.applyPatch({ { "t", "```" + lines(kLines) } });
+            a.frame();
+        }
+        a.now += 500;
+        a.c.pointerDown(30, 100, a.now);
+        const int held = a.asked();
+        const float high = a.c.state.value("high", 0.0f);
+        for (int i = 0; i < 4; ++i) a.frame();
+        CHECK(a.asked() <= held + (editing ? 1 : 0));   // (the press itself places the caret: no paragraph further)
+        CHECK(a.c.state.value("high", 0.0f) == high);
+        a.c.pointerUp(30, 100, a.now += 1);
+        for (int i = 0; i < 12; ++i) a.frame();
+        CHECK(a.asked() >= kLines);
+    }
+}
+
+TEST_CASE("decorate: the caret in view stays in view while a state change moves the lines above it", "[core][decorate]")
+{
+    constexpr int kLines = 300;
+    Area a(area(lines(kLines), "({ spans: state || text === 'big' ? [{ from: 0, to: text.length, style: { size: 30 } }] : [], state: state || text === 'big' })"));
+    a.click(200, kPitch / 2);
+    a.type("big");
+    a.key(kEnd, false, true);
+    for (int i = 0; i < 12; ++i) a.frame();
+    CHECK(a.lines().back() == "line 299");
+    for (const auto& g : a.runs().glyphs)
+        if (g.ch == L'9') CHECK(g.baseline <= 300);
 }
 
 TEST_CASE("decorate: a paragraph's spans are capped, and where too many lie on one another the last count", "[core][decorate]")

@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -985,12 +986,14 @@ protected:
     RunsOp evalWrapped(RunsPass& p, const json& texts);
     void wrapStyle(Wrapped& w, const RunsPass& p);
     void wrapDecorations(Wrapped& w, const RunsPass& p);
+    void carryDecorations(Wrapped& w, const RunsPass& p);
     void keepDecorating(const Wrapped& w);
     void placePendingClick(Wrapped& w);
     void decoratedStyles(RunsPass& p, const Wrapped& w);
     void wrappedPanels(RunsPass& p, const Wrapped& w);
     void wrappedBackgrounds(RunsPass& p, const Wrapped& w);
     void wrapScroll(Wrapped& w, const RunsPass& p);
+    static float scrollOf(const Wrapped& w, const json& view);   // (its scroll as the view has it now, else its own)
     void wrappedGlyphs(RunsPass& p, const Wrapped& w);
     static std::vector<uint32_t> lookInks(const RunsPass& p, const Wrapped& w);
     void wrappedFills(RunsPass& p, const Wrapped& w);
@@ -1048,8 +1051,13 @@ protected:
     bool menuPressed_ = false;
     bool menuAnswers_ = false;   // (the open menu is a part's $menu: a pick is its menu(s, id), not a command)
     Rect area_;   // (the window the last frame was laid out in: the menu kept inside it)
-    std::unordered_set<std::string> decorating_;   // (the nodes whose decorated input has a state change still to carry)
-    bool drawnLive(const Node& n) const { return editing(n) || selectedPaths_.count(n.path) || highlightedBefore_.count(n.path) || decorating_.count(n.path); }
+    std::set<std::pair<std::string, size_t>> decorating_;   // (the decorated inputs - node's path, layer - with a state change still to carry)
+    bool decorating(const std::string& path) const
+    {
+        const auto it = decorating_.lower_bound({ path, 0 });
+        return it != decorating_.end() && it->first == path;
+    }
+    bool drawnLive(const Node& n) const { return editing(n) || selectedPaths_.count(n.path) || highlightedBefore_.count(n.path) || decorating(n.path); }
     const Node* above(const Node& n) const;   // (its parent; the root's: none)
     const Node* nodeAt(const std::string& path) const { return path.empty() ? &root_ : find(path); }
     const std::vector<Selectable>& selectables();
