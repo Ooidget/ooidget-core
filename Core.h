@@ -406,6 +406,7 @@ protected:
         // the same order; empty while none of them has a zIndex, and once it is built again, until it is drawn: made anew)
         std::vector<uint32_t> stack;
         uint64_t buildKey = 0;   // (what its subtree was built from: the same, the subtree kept)
+        bool movingLayout = false;   // (it or a part of it placed by motions: built again each time, never kept)
         uint64_t referencesFrame = 0;   // (last successful retained-subtree validation)
         uint64_t defKey = 0;   // (its definition and its script: what is compiled of it and known of its layers, by this -
         //  never by its script alone, which two definitions with nothing computed share)
@@ -548,7 +549,7 @@ protected:
     json viewFrom(const Node& n, const json& parentView) const;
     json viewKey(const Node& n, const json& parentView, const std::string& key) const;   // (one key of it)
     double num(const json& v, const json& s, const json& u, double fallback, const json* m = nullptr);   // (m: its motions, as a layer's frame reads them)
-    bool condition(const json& v, const json& s, const json& u);
+    bool condition(const json& v, const json& s, const json& u, const json* m = nullptr);
     json arrangeEvaluated(const json& L, const json& s, const json& u);   // (layout.arrange's expressions as numbers; L itself when it has none)
     std::vector<Drawn> drawn_;
     std::unordered_map<std::string, const Node*> index_;
@@ -741,6 +742,7 @@ protected:
     bool layoutHolds(BuildPass& b);
     void holdLayout(BuildPass& b, float heldW, float heldH, const Grid& heldGrid);
     void layOut(BuildPass& b);
+    static bool movesChildren(const json& def);
     void placeChild(BuildPass& b, size_t i, double x, double y, double w, double h, double scale = 1);
     Node& hideChild(BuildPass& b, size_t i, bool inLayout = false);
     std::array<double, 4> childFrame(BuildPass& b, size_t i, const json& u, double w, double h);

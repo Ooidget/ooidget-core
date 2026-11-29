@@ -1025,13 +1025,13 @@ double Core::num(const json& v, const json& s, const json& u, double fallback, c
     return a.is_number() ? a.get<double>() : fallback;
 }
 
-bool Core::condition(const json& v, const json& s, const json& u)
+bool Core::condition(const json& v, const json& s, const json& u, const json* m)
 {
     json result = v;
     if (v.is_string()) {
         const auto src = v.get<std::string>();
-        if (const auto f = wexpr::cached(src)) return (*f)(wexpr::Scope{ &s, &u, nullptr }).truthy();
-        const auto r = js(root_.scriptKey, "__condition", layoutScriptArguments(src, s, u, nullptr).dump(), { "s, ui, m", src });
+        if (const auto f = wexpr::cached(src)) return (*f)(wexpr::Scope{ &s, &u, m }).truthy();
+        const auto r = js(root_.scriptKey, "__condition", layoutScriptArguments(src, s, u, m).dump(), { "s, ui, m", src });
         result = json::parse(r.empty() ? "null" : r, nullptr, false);
     }
     return !result.is_discarded() && !result.is_null() && !(result.is_boolean() && !result.get<bool>()) && !(result.is_number() && result.get<double>() == 0) &&
@@ -1814,6 +1814,8 @@ struct Core::BuildPass {
     std::vector<ViewOut> vouts;
     std::vector<bool> hidden;
     json sc;
+    json m = json::object();   // (its motions as this layout steps them: its children's "when" and frames read them)
+    bool moving = false;   // (one of them still on its way)
     double sx = 0, sy = 0;
     bool virt = false;   // (a long list: only the children it shows are built)
     BuildPass(Node& node, const json& d, const std::string& p, Rect box, float zoom)
@@ -2007,7 +2009,7 @@ void Core::build(Node& n, const json& sourceDef, const std::string& path, const 
     const uint64_t lk = layoutKeyOf(def, path, r, z);
     const uint64_t bk = hashMix(lk, vo.hash);
     const bool referencesKept = referencesUnchanged(n);
-    if (n.buildKey == bk && n.def == &def && n.path == path && (referencesKept || referencesCurrent(n))) {
+    if (n.buildKey == bk && !n.movingLayout && n.def == &def && n.path == path && (referencesKept || referencesCurrent(n))) {
         moveBuilt(n, r.x - n.r.x, r.y - n.r.y);   // (the same but moved whole pixels: scrolled)
         keepBuilt(n, entry, item, vo);
         return;
@@ -2046,12 +2048,23 @@ void Core::build(Node& n, const json& sourceDef, const std::string& path, const 
     n.rootRefs = vo.rootRefs;
     BuildPass b(n, def, path, r, z);
     listChildren(b);
-    if (layoutHeld && layoutHolds(b)) {
+    // (motions may place its children: its layout is not held over a change they follow)
+    if (!movesChildren(def) && layoutHeld && layoutHolds(b)) {
         renumber.all = false;
         holdLayout(b, heldW, heldH, heldGrid);
-        return;
+    } else {
+        layOut(b);
     }
-    layOut(b);
+    // (placed by a motion still on its way - or a part of it is -: built again next frame, never kept)
+    n.movingLayout = b.moving || std::any_of(n.kids.begin(), n.kids.end(), [](const Node& k) { return !k.hidden && k.movingLayout; });
+}
+
+// (whether a definition has motions and children placed: their frames may read them)
+bool Core::movesChildren(const json& def)
+{
+    if (!def.contains("motions") && !def.contains("motion")) return false;
+    const auto children = def.find("children");
+    return children != def.end() && std::any_of(children->begin(), children->end(), [](const json& e) { return e.contains("frame") || e.contains("frameItem") || e.contains("when"); });
 }
 
 // (the children listed for a node still its children: listed under its definition, each repeated entry's array as long)
@@ -2132,11 +2145,17 @@ void Core::layOut(BuildPass& b)
     b.n.kids.resize(b.kids.size());
     b.vouts.resize(b.kids.size());
     b.hidden.assign(b.kids.size(), false);
+    if (movesChildren(b.def)) {
+        const bool before = std::exchange(animating_, false);
+        b.m = stepMotions(b.n, *b.n.viewP);
+        b.moving = animating_;
+        animating_ |= before;
+    }
     const ViewOut self{ b.n.viewP, b.n.viewHash, b.n.keyHash, {}, defHashOf(b.def) };
     for (size_t i = 0; i < b.kids.size(); ++i) {
         const auto& kid = b.kids[i];
         b.vouts[i] = makeView(*kid.def, kid.path, *kid.entry, kid.item, &self);
-        if (kid.entry->contains("when")) b.hidden[i] = !condition((*kid.entry)["when"], kid.item >= 0 ? *b.vouts[i].view : b.s, b.u);
+        if (kid.entry->contains("when")) b.hidden[i] = !condition((*kid.entry)["when"], kid.item >= 0 ? *b.vouts[i].view : b.s, b.u, &b.m);
     }
     b.sc = b.def.value("scroll", json::object());
     b.sx = b.sc.contains("x") ? num(b.sc["x"], b.s, b.u, 0) : 0;
@@ -2204,8 +2223,8 @@ std::array<double, 4> Core::childFrame(BuildPass& b, size_t i, const json& u, do
     const json& e = *b.kids[i].entry;
     const json size = b.kids[i].def->value("size", json::array({ 32, 32 }));
     std::array<double, 4> f{ num(e.value("x", json(0)), b.s, u, 0), num(e.value("y", json(0)), b.s, u, 0), size[0].get<double>(), size[1].get<double>() };
-    if (e.contains("frame")) f = frameBox(e["frame"], w, h, [&](const json& v) { return num(v, b.s, u, 0); });
-    if (e.contains("frameItem") && b.kids[i].item >= 0) f = frameBox(e["frameItem"], w, h, [&](const json& v) { return num(v, b.views(i), u, 0); });
+    if (e.contains("frame")) f = frameBox(e["frame"], w, h, [&](const json& v) { return num(v, b.s, u, 0, &b.m); });
+    if (e.contains("frameItem") && b.kids[i].item >= 0) f = frameBox(e["frameItem"], w, h, [&](const json& v) { return num(v, b.views(i), u, 0, &b.m); });
     return f;
 }
 
