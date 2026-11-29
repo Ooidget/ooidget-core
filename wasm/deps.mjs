@@ -8,9 +8,12 @@ export function parseDepfile (text) {
   return (rule.slice(colon + 1).match(/(?:\\.|[^\s\\])+/g) || []).map(p => p.replace(/\\([ #])/g, '$1').replaceAll('$$', '$'))
 }
 
-// Stale: no object, no rule for it, or anything it was made from missing or newer.
+// Stale: no object, no rule for it, or anything it was made from missing or changed since. The object's time is when its
+// compile started (build.mjs), so an edit during the compile counts; a file's change time too, so one put back with its old
+// modification time counts.
 export function staleObject (object, depfile) {
   if (!fs.existsSync(object) || !fs.existsSync(depfile)) return true
   const made = fs.statSync(object).mtimeMs
-  return parseDepfile(fs.readFileSync(depfile, 'utf8')).some(p => !fs.existsSync(p) || fs.statSync(p).mtimeMs > made)
+  const changed = p => { const { mtimeMs, ctimeMs } = fs.statSync(p); return Math.max(mtimeMs, ctimeMs) }
+  return parseDepfile(fs.readFileSync(depfile, 'utf8')).some(p => !fs.existsSync(p) || changed(p) > made)
 }

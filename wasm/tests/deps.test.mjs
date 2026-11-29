@@ -18,18 +18,22 @@ assert.deepEqual(parseDepfile('o.o:\n'), [])
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ooidget-deps-'))
 try {
   const file = (name, text, seconds) => { const p = path.join(dir, name); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); fs.utimesSync(p, seconds, seconds); return p }
-  const src = file('Conformance.cpp', '#include "tests/ConformanceCases.h"', 100), header = file('tests/ConformanceCases.h', '', 100)
-  const obj = file('obj/Conformance.o', '', 200), dep = `${obj}.d`
+  // (times ahead of the clock, so that each file's change time, which is now, never counts)
+  const at = seconds => Math.floor(Date.now() / 1000) + 1000 + seconds
+  const src = file('Conformance.cpp', '#include "tests/ConformanceCases.h"', at(100)), header = file('tests/ConformanceCases.h', '', at(100))
+  const obj = file('obj/Conformance.o', '', at(200)), dep = `${obj}.d`
   const rule = deps => `${obj.replaceAll('\\', '/')}: ${deps.map(d => d.replaceAll('\\', '/').replaceAll(' ', '\\ ')).join(' \\\n  ')}\n`
 
   assert.equal(staleObject(obj, dep), true, 'no dependency file: stale (made before the compiler wrote one)')
-  fs.writeFileSync(dep, rule([src, header])); fs.utimesSync(dep, 200, 200)
+  fs.writeFileSync(dep, rule([src, header])); fs.utimesSync(dep, at(200), at(200))
   assert.equal(staleObject(obj, dep), false, 'everything it read older: current')
-  fs.utimesSync(header, 300, 300)
+  fs.utimesSync(header, at(300), at(300))
   assert.equal(staleObject(obj, dep), true, 'a header in another folder changed: stale')
-  fs.utimesSync(header, 100, 100); fs.utimesSync(src, 300, 300)
+  fs.utimesSync(header, at(100), at(100)); fs.utimesSync(src, at(300), at(300))
   assert.equal(staleObject(obj, dep), true, 'the source changed: stale')
-  fs.utimesSync(src, 100, 100); fs.rmSync(header)
+  fs.utimesSync(obj, 200, 200); fs.utimesSync(src, 100, 100)
+  assert.equal(staleObject(obj, dep), true, 'changed since the object, its modification time put back: stale')
+  fs.utimesSync(obj, at(200), at(200)); fs.utimesSync(src, at(100), at(100)); fs.rmSync(header)
   assert.equal(staleObject(obj, dep), true, 'a header it read is gone: stale')
   fs.rmSync(obj)
   assert.equal(staleObject(obj, dep), true, 'no object: stale')
