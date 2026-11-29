@@ -267,11 +267,13 @@ struct Scene {
     const json& root;
     const ooidget::Rect area;
     const Core::Resolve& resolve;
+    std::string copied;   // (what the host's clipboard was given: the copy hook's last text, since the step before)
 
     // a step's input at now: pointer, wheel and key events, then a patch
     void input(const json& s, double now)
     {
         const auto P = [&](const char* k) { return std::pair{ s[k][0].get<float>(), s[k][1].get<float>() }; };
+        if (s.contains("modifiers")) core.setModifiers(s["modifiers"].value("shift", false), s["modifiers"].value("ctrl", false), s["modifiers"].value("alt", false));   // (held from now on)
         if (s.contains("down")) {
             auto [x, y] = P("down");
             core.pointerDown(x, y, now);
@@ -283,6 +285,10 @@ struct Scene {
         if (s.contains("up")) {
             auto [x, y] = P("up");
             core.pointerUp(x, y, now);
+        }
+        if (s.contains("context")) {   // (a secondary press: a right-click, a long press)
+            auto [x, y] = P("context");
+            core.contextMenu(x, y, now);
         }
         if (s.contains("wheel")) core.wheel(s["wheel"][0].get<float>(), s["wheel"][1].get<float>(), s["wheel"][2].get<float>(), now);
         if (s.contains("key")) core.key(sceneKey(s["key"]), now);
@@ -322,6 +328,10 @@ struct Scene {
             json got = core.takeCommands();
             if (!matches(s["commands"], got)) return at + "commands " + got.dump();
         }
+        if (s.contains("selection") && !matches(s["selection"], core.selection())) return at + "selection " + core.selection().dump();
+        if (s.contains("copied") && s["copied"] != copied) return at + "copied " + json(copied).dump();
+        if (s.contains("menu") && !matches(s["menu"], core.contextMenuShown())) return at + "menu " + core.contextMenuShown().dump();
+        copied.clear();
         if (s.contains("ops")) {
             const json got = ooidget::toJson(core.frame(root, area, resolve, 1, 1, now))["ops"];
             if (!matches(s["ops"], got)) return at + "ops " + got.dump().substr(0, 400);
@@ -357,6 +367,7 @@ struct CaseComponents {
         core.fillArea = true;
         core.styles = c.value("styles", json::object());
         core.tokens = resolvedTokens(c);
+        core.hostEnv = c.value("env", json::object());
         core.behaviourOf = [this](const std::string& n) { return comps.contains(n) ? Core::sharedInteraction(comps[n]) : std::string(); };
     }
 };
@@ -371,6 +382,7 @@ inline std::string runScene(const json& c)
     Core core;
     cc.setUp(core, c);
     Scene scene{ core, *root, area, resolve };
+    core.clipboardSet = [&scene](const std::string& text) { scene.copied = text; };
     double now = 0;
     int step = 0;
     for (const auto& s : c["steps"]) {

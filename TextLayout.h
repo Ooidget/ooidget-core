@@ -6,11 +6,13 @@
 // measures again only the paragraphs it changed. The lines are a function of the measured widths, so two runtimes that
 // measure alike break alike. Geometry only, in the units measured in: the measure and the drawing are the caller's
 // (Core.cpp's paragraphs and multi-line inputs, EditWrap.h's editing).
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ooidget::typeset {
@@ -18,6 +20,9 @@ namespace ooidget::typeset {
 struct Ink { float left = 0, right = 0, advance = 0; };
 
 inline constexpr wchar_t softHyphen = 0xAD;   // (U+00AD: a break opportunity, shown as a hyphen-minus only when broken at)
+// (a unit no line draws unless it breaks there - a soft hyphen, then a hyphen-minus -, and which has no advance: the rule a
+// paragraph's lines, a multi-line input's and a line of runs all follow)
+inline constexpr bool unbrokenHidden(wchar_t ch) { return ch == softHyphen; }
 
 // A run's style as its units are placed: key - everything that places its units, hashed by the caller: its face, size,
 // weight and italic, and its spacing, gap and optical too (a prepare keeps a paragraph by its runs' keys: another key is
@@ -112,6 +117,33 @@ struct Line {
 // the lines of a paragraph at width, set as options say; its units counted from its own start
 std::vector<Line> breakParagraph(const Paragraph& p, float width, const Options& options);
 
+// A laid-out line's caret stops (layers.md's Multi-line input, and Text selection's places): before each unit on it that
+// begins a character - a surrogate pair's second does not -, up to before the last of the spaces it breaks at, else past
+// its last unit. A stop's x is from the line's start: its unit's origin, plus the line's delta for each of its spaces
+// before it, and a line's last after the hyphen it ends at. Units counted from its paragraph's start
+struct LineStops {
+    const Paragraph& p;
+    uint32_t first = 0, end = 0, next = 0;   // (its first unit, the end of its last drawn, the next line's first)
+    bool hangs = false;   // (it breaks at spaces, which hang past it)
+    float hyphen = 0, delta = 0;   // (the advance of the hyphen it ends at - 0: none -, and what each of its spaces grows by)
+    uint32_t last() const { return hangs ? next - 1 : next; }
+    float x(uint32_t unit) const;
+    uint32_t nearest(float x) const;   // (the stop nearest x)
+};
+// (the stops of a line of p, as Prepared lays it out: its units from the whole text's start, p's first at unit)
+LineStops stopsOf(const Paragraph& p, const Line& l, uint32_t unit);
+
+// The word around a place, as a double click selects it: from the place after the white space before it to the white
+// space after it (white space: ASCII's - the editor's text is UTF-8 and a paragraph's UTF-16, so the caller says what is
+// at a place and how a place steps by a character)
+template <class Space, class Back, class On> std::pair<int, int> wordAround(int at, int size, const Space& space, const Back& back, const On& on)
+{
+    int a = std::clamp(at, 0, size), b = a;
+    while (a > 0 && !space(back(a))) a = back(a);
+    while (b < size && !space(b)) b = on(b);
+    return { a, b };
+}
+
 class Prepared {
 public:
     // the runs' text in paragraphs, each unit measured with measure. The paragraphs the last prepare had - the same text in
@@ -126,6 +158,12 @@ public:
     const Paragraph& paragraph(size_t i) const { return *paras_[i].p; }
     uint32_t unitOf(size_t i) const { return paras_[i].unit; }   // (its first unit in the text)
     uint32_t byteOf(size_t i) const { return paras_[i].byte; }   // (and its first byte)
+    uint32_t units() const;   // (the text's units: its paragraphs' and the line feeds between them)
+    size_t paragraphAt(uint32_t unit) const;   // (the paragraph a unit of the text is in - a line feed: the one it ends)
+    // the text of its units [from, to), as UTF-8: its paragraphs' texts, a line feed between two, its soft hyphens left out
+    // (one it breaks at is no part of the word, which is whole in the text)
+    std::string text(uint32_t from, uint32_t to) const;
+    std::pair<uint32_t, uint32_t> wordAt(uint32_t unit) const;   // (the word around a unit, as wordAround finds it, in its paragraph)
 
 private:
     struct Entry {

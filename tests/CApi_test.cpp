@@ -33,6 +33,27 @@ TEST_CASE("C API: a document read, a widget shown, its frame a draw list", "[cap
     oo_document_free(doc);
 }
 
+TEST_CASE("C API: selected text copied - by a key or the host's Edit menu - is the host's to take for its clipboard", "[capi]")
+{
+    OoDocument* doc = oo_document_new(R"J({ "components": { "page": { "widget": { "size": [120, 20],
+      "layers": [ { "text": "'hello world'", "box": [0, 0, 120, 20], "selectable": true } ] } } } })J");
+    REQUIRE(doc);
+    OoWidget* w = oo_widget_new(doc, "page");
+    REQUIRE(w);
+    oo_widget_frame(w, 120, 20, 1, 1, 0);
+    CHECK(std::string(oo_widget_get(w, OO_GET_CURSOR)).empty());
+    oo_widget_pointer(w, OO_POINTER_MOVE, 4, 8, 1);
+    CHECK(std::string(oo_widget_get(w, OO_GET_CURSOR)) == "text");   // (an I-beam over selectable text)
+    CHECK(oo_widget_key(w, 'A', "a", "KeyA", 0, 1, 0, 0, 2));
+    CHECK(oo_widget_key(w, 'C', "c", "KeyC", 0, 1, 0, 0, 3));
+    CHECK(std::string(oo_widget_get(w, OO_GET_COPIED)) == "hello world");
+    CHECK(std::string(oo_widget_get(w, OO_GET_COPIED)).empty());   // (taken)
+    CHECK(oo_widget_edit(w, "copy", 4));
+    CHECK(std::string(oo_widget_get(w, OO_GET_COPIED)) == "hello world");
+    oo_widget_free(w);
+    oo_document_free(doc);
+}
+
 TEST_CASE("C API: a document that can't be read is NULL, its reason said", "[capi]")
 {
     CHECK(oo_document_new("{ not json") == nullptr);

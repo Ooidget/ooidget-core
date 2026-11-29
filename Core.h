@@ -3,6 +3,7 @@
 // the accessibility tree, animating, commands and focus requests come out. No Canvas and no operating system: what it
 // needs from outside comes through the named ports below. OoidgetHost.h is this core with a Canvas renderer on top, and
 // describes the format.
+#include "ContextMenu.h"
 #include "DrawList.h"
 #include "EditWrap.h"
 #include "GlyphInk.h"
@@ -288,6 +289,18 @@ public:
     float pointerX() const { return pointerX_; }
     std::string cursor() const;   // the "cursor" of the part pressed, else under the pointer, or of the nearest above it with one; empty: the host's own
     bool editingFree() const { return edit_.active && edit_.free; }   // (free text, as against a mask's digits)
+
+    // --- Text selection (layers.md's "Text selection"): the root's one selection over its selectable layers ---------
+    // A place in a selectable layer's text: its instance's path, the layer's index, and UTF-16 units into its text
+    struct TextPoint {
+        std::string path;
+        size_t layer = 0;
+        uint32_t offset = 0;
+        bool operator==(const TextPoint&) const = default;
+    };
+    json selection() const;   // { anchor, focus }, each { path, layer, offset }; null while nothing is selected
+    std::string selectionText();   // what a copy gives: each layer's selected text, two line feeds between layers
+    json contextMenuShown() const { return menu_.toJson(); }   // (the context menu open over the text: its items, active row, box; null)
 
     // --- Diagnostics ------------------------------------------------------------------------------------------------
     bool compiled = true;   // (layer views from the compiled expressions; off: every one from the script)
@@ -942,17 +955,93 @@ protected:
 
     // A paragraph's runs (layers.md's "Paragraph layout") as last prepared, kept by its node's path and layer as a
     // multi-line input's lines are: a text unchanged is not measured again, another width only laid out again
+    // A selectable one's lines as last drawn, for the pointer: its box, its lines' top and pitch, each line's x, and where
+    // its node was then - its node moved since (scrolled), each where it moved to
     struct PreparedText {
         typeset::Prepared prepared;
         std::string path;
         size_t layer = 0;
+        bool selectable = false;
+        Rect box;
+        float nodeX = 0, nodeY = 0, top = 0, pitch = 0;
+        std::vector<float> lineX;
     };
     std::unordered_map<std::string, PreparedText> paragraphs_;
-    // evalRuns' paragraph stages (Core.cpp): its runs prepared and laid out in lines, each line placed in the box
+    // evalRuns' paragraph stages (Core.cpp): its runs prepared and laid out in lines, each line placed in the box; a
+    // selectable one's placement kept, and the part of the selection it has drawn under its glyphs
     RunsOp evalParagraph(RunsPass& p, const json& texts);
     void prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& prepared);
     void paragraphLines(RunsPass& p, const typeset::Prepared& prepared);
     void paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const typeset::Line& l, float x, float base, uint32_t unit);
+    static float paragraphTop(const RunsPass& p, size_t lines, float pitch);
+    float lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, const typeset::Line& l);
+    void keepPlacement(RunsPass& p, PreparedText& t);
+    void selectionFills(RunsPass& p, const PreparedText& t);
+
+    // Text selection's state (Core.cpp's "text selection"): the anchor and the focus - nothing selected while they meet -,
+    // a press on text held back from the parts until it is known not to be a plain click, the clicks counted (a word, a
+    // layer); the selectable layers in drawing order, made again after each frame; the instances the selection covers
+    // and those drawn with part of it, so they are drawn again as it changes; the context menu over it
+    struct Selection {
+        bool on = false;
+        TextPoint anchor, focus;
+        bool dragging = false, moved = false, held = false;
+        float pressX = 0, pressY = 0;
+        int clicks = 0;
+        double clickAt = -1e18;
+        float clickX = -1e9f, clickY = -1e9f;
+    } select_;
+    struct Selectable {
+        std::string path;
+        size_t layer = 0;
+        const PreparedText* text = nullptr;
+    };
+    std::vector<Selectable> order_;
+    std::unordered_map<std::string, size_t> orderOf_;   // (by wrapKey)
+    bool ordered_ = false;   // (order_ is the tree's as it is: made again by each frame, before and after it draws)
+    std::unordered_set<std::string> selectedPaths_, highlighted_, highlightedBefore_;
+    menu::Menu menu_;
+    bool menuPressed_ = false;
+    Rect area_;   // (the window the last frame was laid out in: the menu kept inside it)
+    bool drawnLive(const Node& n) const { return editing(n) || selectedPaths_.count(n.path) || highlightedBefore_.count(n.path); }
+    const Node* above(const Node& n) const;   // (its parent; the root's: none)
+    const Node* nodeAt(const std::string& path) const { return path.empty() ? &root_ : find(path); }
+    const std::vector<Selectable>& selectables();
+    void listSelectables();
+    void unlistSelectables();
+    void relistSelectables();
+    void settleSelection();   // (a frame's, before it draws: the selection and its menu as the tree is now)
+    size_t orderOf(const TextPoint& t) const;   // (its layer's place in drawing order; npos: not selectable now)
+    bool before(const TextPoint& a, const TextPoint& b) const;
+    const PreparedText* selectableText(const Node& n, size_t layer) const;
+    std::optional<TextPoint> textUnder(float x, float y) const;   // (the selectable text a press there starts a selection in)
+    std::optional<TextPoint> textIn(const Node& n, float x, float y) const;
+    uint32_t offsetAt(const PreparedText& t, const Node& n, float x, float y) const;
+    TextPoint textNear(float x, float y);   // (a drag's: the text under the pointer, else the nearest before it in drawing order)
+    std::optional<std::pair<float, float>> placeOf(const TextPoint& t) const;   // (a place's x, and its line's bottom)
+    std::pair<TextPoint, TextPoint> selectionSpan() const;   // (its start and its end, in drawing order)
+    std::optional<std::pair<uint32_t, uint32_t>> selectedIn(const std::string& path, size_t layer, uint32_t units) const;
+    uint64_t selectionKey(const std::string& path, size_t layer) const;   // (a layer's part of it, hashed: 0 none)
+    void setSelection(TextPoint anchor, TextPoint focus);
+    void dropSelection();
+    bool selectionPress(float x, float y);
+    void selectionClicks(float x, float y, const TextPoint& at);
+    bool selectionDrag(float x, float y);
+    std::optional<bool> selectionRelease();   // (nullopt: a plain click, the press it held back to be delivered now)
+    bool selectionKey(const KeyEvent& e, bool ctrl);
+    bool selectAllText();
+    bool copySelectionText();
+    void autoScroll(float x, float y);
+    bool scrollOn(const Node& p, const json& ws, bool vertical, double by);   // (a scroller moved on an axis, within its content)
+    bool pressAt(float x, float y);   // (a press given to the part under it: pointerDown's, and a plain click's held back)
+    // the context menu: opened over the text, the pointer and keys routed to it, an item chosen, drawn over everything
+    bool textMenuAt(float x, float y);
+    bool openTextMenu(float x, float y, const std::string& path);
+    bool menuPointerDown(float x, float y);
+    bool menuPointerUp(float x, float y);
+    bool menuKey(const KeyEvent& e);
+    void chooseMenuItem();
+    DrawNode menuNode();
 };
 
 }

@@ -301,12 +301,13 @@ bool Core::tooltipLive(std::string& text, Rect& under) const
 
 std::string Core::cursor() const
 {
+    if (menu_.isOpen() && menu_.box().contains(pointerX_, pointerY_)) return "default";
+    if (select_.dragging) return "text";
     const std::string& at = downSet_ ? down_ : hover_;
-    if (!downSet_ && !hoverSet_) return {};
-    for (const Node* n = find(at); n; n = n->path.empty() ? nullptr : find(parentOf(n->path)) ? find(parentOf(n->path)) : &root_)
+    for (const Node* n = downSet_ || hoverSet_ ? find(at) : nullptr; n; n = n->path.empty() ? nullptr : find(parentOf(n->path)) ? find(parentOf(n->path)) : &root_)
         if (const auto c = n->def->find("cursor"); c != n->def->end())
             if (std::string v = textOf(*n, *c); !v.empty()) return v;
-    return {};
+    return textUnder(pointerX_, pointerY_) ? "text" : std::string();
 }
 
 json Core::boxes() const
@@ -2954,6 +2955,10 @@ void Core::forget()
     heldKeys_.clear();
     overlaysShown_.clear();
     edit_ = Edit{};
+    select_ = Selection{};
+    selectedPaths_.clear();
+    menu_.close();
+    unlistSelectables();
     defHash_ = 0;
     listed_.clear();
 }
@@ -3444,6 +3449,7 @@ void Core::layoutAt(const json& widget, Rect area, const Resolve& resolve, float
     // (not walked for the defaults while a reporting host's state holds them all: nothing erased since they were merged)
     else if (state.is_object() && !(defaultsHeld_ && reportsChanges && !walkWhole_)) mergeDefaults();
     defaultsHeld_ = state.is_object();
+    area_ = area;
     const RootFit f = rootFit(area, zoom);
     stepGlide(f, nowMs);
     frameEnv(area, f.z, pixelScale);
@@ -3577,6 +3583,8 @@ bool Core::pointerMove(float x, float y, double nowMs)
     now_ = nowMs;
     pointerX_ = x;
     pointerY_ = y;
+    if (menu_.isOpen()) return menu_.hover(x, y);   // (the menu's row under the pointer highlighted; nothing else hovered)
+    if (select_.dragging) return selectionDrag(x, y);
     if (edit_.selecting) {
         placeCaret(x, y);
         return true;
@@ -3667,9 +3675,9 @@ void Core::selectWord()
         const auto ch = (unsigned char)t[(size_t)i];
         return ch < 128 && std::isspace(ch) != 0;
     };
-    int a = std::clamp(edit_.caret, 0, (int)t.size()), b = a;
-    while (a > 0 && !space(utf8input::previous(t, a))) a = utf8input::previous(t, a);
-    while (b < (int)t.size() && !space(b)) b = utf8input::next(t, b);
+    const auto back = [&](int i) { return utf8input::previous(t, i); };
+    const auto on = [&](int i) { return utf8input::next(t, i); };
+    const auto [a, b] = typeset::wordAround(edit_.caret, (int)t.size(), space, back, on);
     edit_.anchor = a;
     edit_.caret = b;
     edit_.upstream = false;
@@ -3679,12 +3687,19 @@ bool Core::pointerDown(float x, float y, double nowMs)
 {
     utf8input::reset(this);
     now_ = nowMs;
+    if (menu_.isOpen()) return menuPointerDown(x, y);
     if (pressOutsideModal(x, y)) return true;
     if (edit_.active && pressWhileEditing(x, y)) return true;
     pointerX_ = x;
     pointerY_ = y;
     for (const Node* o : std::vector<const Node*>(overlays_))
         if (!pointerExcluded(*o) && !o->r.contains(x, y)) dismiss(*o);   // (a press outside an overlay: as its entry says - a menu closes)
+    if (selectionPress(x, y)) return true;   // (on selectable text: a selection begun, the press held back from the parts)
+    return pressAt(x, y);
+}
+
+bool Core::pressAt(float x, float y)
+{
     focusVisible_ = false;
     const Node* n = pressTarget(at(x, y));
     if (!n) return false;
@@ -3761,6 +3776,8 @@ bool Core::contextMenu(float x, float y, double nowMs)
     now_ = nowMs;
     pointerX_ = x;
     pointerY_ = y;
+    menu_.close();
+    if (textMenuAt(x, y)) return true;
     // (on a text field: its menu, the app's to show - "input.menu" with what it can do now; the pick back via editCommand)
     if (const Node* f = at(x, y); f && (edit_.active ? f->path == edit_.path :
                                                        (f->def->value("focusable", false) && inputOf(*f).n != nullptr &&
@@ -3799,6 +3816,7 @@ bool Core::pointerCancel(double nowMs)
 {
     now_ = nowMs;
     edit_.selecting = false;
+    select_.dragging = false;
     if (!downSet_) return false;
     const std::string path = down_;
     downSet_ = false;
@@ -3847,10 +3865,13 @@ bool Core::pointerUp(float x, float y, double nowMs)
     now_ = nowMs;
     pointerX_ = x;
     pointerY_ = y;   // release and click observe this event, even without a preceding move
+    if (menu_.isOpen()) return menuPointerUp(x, y);
     if (edit_.selecting) {
         edit_.selecting = false;
         return true;
     }
+    if (select_.dragging)
+        if (const auto done = selectionRelease()) return *done;   // (else a plain click: its press given to the parts now, and released)
     if (!downSet_) return false;
     if (const Node* n = find(down_); n && !dragged_ && inputBoxOf(*n).contains(x, y)) releaseOn(*n, x, y);
     if (const Node* n = find(down_)) call(*n, "release", json::array({ viewOf(*n), ui(*n) }));   // Every completed press releases, including an ordinary click with no movement.
@@ -3868,12 +3889,22 @@ bool wrapsInput(const json& l)
     const auto in = l.find("input");
     return in != l.end() && in->is_object() && flag(*in, "text") && flag(*in, "multiline");
 }
+// (a text or runs layer whose text can be selected - layers.md's "Text selection": "selectable", and no input, whose
+// edit has a selection of its own)
+bool selectableLayer(const json& l) { return !l.contains("input") && flag(l, "selectable"); }
 // (a text or runs layer laid out in lines by the core - layers.md's "Paragraph layout": one that gives breaking, or is
-// justified; an input's lines are its own)
+// justified, or is selectable; an input's lines are its own)
 bool paragraphLayer(const json& l)
 {
     const auto align = l.find("align");
-    return !l.contains("input") && (l.contains("breaking") || (align != l.end() && *align == "justify"));
+    return !l.contains("input") && (l.contains("breaking") || (align != l.end() && *align == "justify") || flag(l, "selectable"));
+}
+// (a paragraph broken at its box's width: one that wraps, gives breaking or is justified - a selectable one that does
+// none of them only at its line feeds, as the text it is would be drawn)
+bool breaksLines(const json& l)
+{
+    const auto align = l.find("align");
+    return flag(l, "wrap") || l.contains("breaking") || (align != l.end() && *align == "justify");
 }
 // a wrapped text's line pitch, in ems, when its layer gives none: the page's wrapped text's (SvgWrite's CSS line-height)
 constexpr float kLinePitch = 1.35f;
@@ -3883,6 +3914,10 @@ float lineHeightOf(const json& l)
     return it != l.end() && it->is_number() && it->get<float>() > 0 ? it->get<float>() : kLinePitch;
 }
 constexpr float kNewlineMark = .3f;   // (a selected line break, in ems: shown past its line's end)
+// (a selection's colour where nothing gives one - an input's "selection", the "selection" token - and its opacity)
+constexpr const char* kSelectionColour = "#3d7bd9";
+constexpr uint32_t kSelectionRgb = 0x3d7bd9;
+constexpr float kSelectionAlpha = .35f;
 constexpr float kWheelLines = 3;   // (a wheel notch over an edit with no scroll of its own: lines scrolled)
 std::string wrapKey(const std::string& path, size_t layer) { return path + '#' + std::to_string(layer); }
 }
@@ -4630,8 +4665,10 @@ bool Core::key(const KeyEvent& e, double nowMs)
     utf8input::reset(this);
     now_ = nowMs;
     const bool ctrl = e.ctrl || e.meta;   // (a shortcut's modifier: Ctrl, or Command)
+    if (menu_.isOpen() && menuKey(e)) return true;   // (the context menu's while it is open - one it does not use closes it, and goes on)
     if (edit_.active && e.vk == 0x09 && !ctrl && !e.alt) endEdit(true);   // (Tab: the edit done, and on, as out of a form's field)
-    return edit_.active ? editKey(e, ctrl, nowMs) : keyToParts(e, ctrl);
+    if (edit_.active) return editKey(e, ctrl, nowMs);
+    return keyToParts(e, ctrl) || selectionKey(e, ctrl);   // (a key no part took: the selection's)
 }
 
 void Core::snapshot()
@@ -4746,7 +4783,7 @@ bool Core::editCommand(const std::string& what, double nowMs)
 {
     utf8input::reset(this);
     now_ = nowMs;
-    if (!edit_.active) return false;
+    if (!edit_.active) return what == "copy" ? copySelectionText() : what == "selectAll" && selectAllText();   // (the selection's, nothing edited)
     edit_.since = now_;
     edit_.goalX = -1;
     edit_.reveal = true;
@@ -4766,9 +4803,9 @@ bool Core::editCommand(const std::string& what, double nowMs)
 Core::InputHit Core::inputOf(const Node& n) const
 {
     if (flag(n.view(), "disabled")) return {};   // (a disabled field: not edited)
-    const auto ls = n.def->value("layers", json::array());
-    for (size_t i = 0; i < ls.size(); ++i)
-        if (ls[i].contains("input")) return { &n, i };
+    const auto ls = n.def->find("layers");   // (read where it is: no copy of a page's layers each time a press is placed)
+    for (size_t i = 0; ls != n.def->end() && ls->is_array() && i < ls->size(); ++i)
+        if ((*ls)[i].contains("input")) return { &n, i };
     return {};
 }
 
@@ -4824,6 +4861,7 @@ bool Core::wheelEdit(float x, float y, float notches)
 bool Core::wheel(float x, float y, float notches, double nowMs)
 {
     now_ = nowMs;
+    menu_.close();   // (the text under the context menu may move: it closes)
     if (wheelEdit(x, y, notches)) return true;
     const Node* n = at(x, y);
     if (!n) return false;
@@ -4854,17 +4892,21 @@ bool Core::wheelToScroll(const Node* n, float notches)
     for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
         const json ws = p->def->value("wheelScroll", json());
         if (!ws.is_object()) continue;
-        const bool vert = ws.contains("y");
-        const std::string key = ws.value(vert ? "y" : "x", std::string());
-        const json v = viewOf(*p);
-        const double cur = v.value(key, 0.0);
-        const double room = vert ? p->contentH - p->r.h / p->z : p->contentW - p->r.w / p->z;
-        const double to = std::clamp(cur - notches * ws.value("step", 48.0), 0.0, std::max(0.0, room));
-        if (to == cur) continue;   // An inner viewport at its boundary yields to an enclosing scroll viewport.
-        write(*p, { { key, to } });
-        return true;
+        if (scrollOn(*p, ws, ws.contains("y"), -notches * ws.value("step", 48.0))) return true;   // (else at its boundary: an enclosing one's)
     }
     return false;
+}
+
+bool Core::scrollOn(const Node& p, const json& ws, bool vertical, double by)
+{
+    const std::string key = ws.value(vertical ? "y" : "x", std::string());
+    if (key.empty()) return false;
+    const double cur = viewOf(p).value(key, 0.0);
+    const double room = vertical ? p.contentH - p.r.h / p.z : p.contentW - p.r.w / p.z;
+    const double to = std::clamp(cur + by, 0.0, std::max(0.0, room));
+    if (to == cur) return false;
+    write(p, { { key, to } });
+    return true;
 }
 
 Frame Core::evaluate()
@@ -4873,6 +4915,8 @@ Frame Core::evaluate()
     animating_ = false;   // (set again by any motion still on its way: the app draws another frame)
     light_ = 270;   // (lit from the top, unless the widget says otherwise)
     overlays_.clear();
+    highlightedBefore_ = std::exchange(highlighted_, {});   // (drawn with part of the selection: drawn again, with what it has of it now)
+    settleSelection();
     frameHash_ = hashJson(styles, hashMix(kHashSeed, (uint64_t)clearText | (uint64_t)joinContours << 1 | (uint64_t)retainLayers << 2));
     // (what every node's evaluation reads of the frame, the same for all: a node's last evaluation reused only under the same.
     // None while a part glides, a layer is viewed alone, nothing is retained or a state is forced - evaluated as they come)
@@ -4897,12 +4941,14 @@ Frame Core::evaluate()
         evalNode(o, f.roots);
         o.overlay = true;
     }   // (over everything, in order)
+    if (menu_.isOpen()) f.roots.push_back(menuNode());   // (the context menu over the text: over them all)
     for (auto& [path, patch] : std::exchange(viewWrites_, {}))   // (multi-line inputs' scroll and content height: drawn by the next frame)
         if (const Node* n = path.empty() ? &root_ : find(path)) {
             write(*n, patch);
             animating_ = true;
         }
     pruneWrapped();
+    relistSelectables();   // (its paragraphs pruned: no listing left pointing at one)
     f.animating = animating_;
     return f;
 }
@@ -5434,7 +5480,7 @@ void Core::evalNodeBody(const Node& n, std::vector<DrawNode>& out)
 bool Core::reuseEvaluated(const Node& n, std::vector<DrawNode>& out)
 {
     const Node::Evaluated& E = n.evaluated;
-    if (!evalFrame_ || !n.built || E.built != n.built || E.frame != evalFrame_ || E.lightIn != light_ || E.ui != uiStamp(n, E.uiReads) || editing(n)) return false;
+    if (!evalFrame_ || !n.built || E.built != n.built || E.frame != evalFrame_ || E.lightIn != light_ || E.ui != uiStamp(n, E.uiReads) || drawnLive(n)) return false;
     ++nodesReused;
     light_ = E.lightOut;
     drawn_.insert(drawn_.end(), E.drawn.begin(), E.drawn.end());
@@ -5555,7 +5601,7 @@ void Core::evalLayered(NodeEval& e, std::vector<DrawNode>& out)
     e.scanTexts();
     // (what it reads, as one key - for a node drawn live too: its view and its body as they were while the key holds, nothing
     // evaluated; its ops are the same, the renderer still draws a live node's every frame - its slots the host's)
-    const bool tracked = retain && onlyLayer < 0 && !editing(n);
+    const bool tracked = retain && onlyLayer < 0 && !drawnLive(n);
     const bool keepable = tracked && keepableNode(e, passThrough);
     const uint64_t hk = tracked ? retentionKey(e, keepable) : 0;
     Retained* R = tracked ? &retained_[n.path] : nullptr;
@@ -5942,6 +5988,7 @@ void Core::layerKeys(const NodeEval& e, LayerRuns& LS)
         h2 = hashMix(h2, reinterpret_cast<uintptr_t>(n.def));
         h2 = hashMix(h2, i);   // (its definition too: drawn components with no script of their own share a key, another one in a use layer's place is not the last one's picture)
         if (!va[0] || i >= va[0]->size() || shownValue((*va[0])[i])) h2 = shownLayerKey(e, i, va, h2);
+        if (selectableLayer(e.layers[i])) h2 = hashMix(h2, selectionKey(n.path, i));   // (its highlight: drawn again as it changes)
         if (LS.hash[i] == h2) ++LS.same[i];
         else {
             LS.hash[i] = h2;
@@ -6484,6 +6531,8 @@ void Core::evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, Draw
     json runs = l;
     runs.erase("text");
     runs["runs"] = json::array({ json::object() });
+    if (selectableLayer(l) && !runs.contains("align")) runs["align"] = "left";   // (a text's default, which a runs layer's is not)
+    if (selectableLayer(l) && !runs.contains("alignBy")) runs["alignBy"] = "advance";   // (a text is placed by its advances, a line of runs by its ink)
     const json texts = json::array({ i < p.text.size() && p.text[i].is_string() ? p.text[i] : json("") });
     head.rect = box;
     head.as = evalRuns(p.e.n, i, runs, box, texts);
@@ -6576,14 +6625,22 @@ void Core::measureRuns(RunsPass& p, const json& texts)
         const RunStyle& r = p.runs[k];
         M.style(&p.op.styles[k]);
         const std::wstring t = k < texts.size() ? wide(texts[k].get<std::string>()) : std::wstring();
-        for (wchar_t ch : t) p.glyphs.push_back({ ch, k, M.ink(std::wstring_view(&ch, 1), r.size, r.bold) });
+        for (wchar_t ch : t) p.glyphs.push_back({ ch, k, typeset::unbrokenHidden(ch) ? TextMeasure::Ink{} : M.ink(std::wstring_view(&ch, 1), r.size, r.bold) });
         M.style(nullptr);
     }
+    // (each glyph placed after the last one drawn before it - a soft hyphen, drawn nowhere, at the end of that one's advance,
+    // moving nothing: as TextLayout.h places a paragraph's units)
+    size_t last = 0;
     for (size_t g = 1; g < p.glyphs.size(); ++g) {
-        const RunGlyph& a = p.glyphs[g - 1];
+        const RunGlyph& a = p.glyphs[last];
         RunGlyph& q = p.glyphs[g];
         const RunStyle& r = p.runs[q.run];
+        if (typeset::unbrokenHidden(q.ch)) {
+            q.x = a.x + a.ink.advance;
+            continue;
+        }
         q.x = r.optical ? a.x + a.ink.right + r.gap - q.ink.left : a.x + a.ink.advance + p.runs[a.run].spacing;
+        last = g;
     }
 }
 
@@ -6622,22 +6679,21 @@ void Core::emptyFieldCaret(RunsPass& p)
 // (how far the glyphs move to sit in the padded box as aligned: their ink - or, "alignBy": "advance" - a text box's - their
 // origins and advances, its first glyph's side bearing showing, as a text box draws it; an edited clipped field's text
 // too wide for it from its scroll)
+// (how far a line moves to sit in the padded box as aligned: its ink, from x0 to x1 - or, by advance, its origins and
+// advances, from a0 to a1 -, left, right or centred)
+static float alignedShift(const Rect& in, std::string_view align, bool byAdvance, float x0, float x1, float a0, float a1)
+{
+    const float from = byAdvance ? a0 : x0, width = byAdvance ? a1 - a0 : x1 - x0;
+    return (align == "left" ? in.x : align == "right" ? in.x + in.w - width : in.x + (in.w - width) / 2) - from;
+}
+
 float Core::lineShift(const RunsPass& p)
 {
     const auto& glyphs = p.glyphs;
     const Rect& in = p.in;
     const float x0 = glyphs.front().x + glyphs.front().ink.left, x1 = glyphs.back().x + glyphs.back().ink.right;
-    const std::string align = p.l.value("align", std::string("center"));
-    const bool byAdvance = p.l.value("alignBy", std::string()) == "advance";
     const float a0 = glyphs.front().x, a1 = glyphs.back().x + glyphs.back().ink.advance;
-    float shift = byAdvance ? (align == "left"  ? in.x :
-                               align == "right" ? in.x + in.w - (a1 - a0) :
-                                                  in.x + (in.w - (a1 - a0)) / 2) -
-                                  a0 :
-                              (align == "left"  ? in.x :
-                               align == "right" ? in.x + in.w - (x1 - x0) :
-                                                  in.x + (in.w - (x1 - x0)) / 2) -
-                                  x0;
+    float shift = alignedShift(in, p.l.value("align", std::string("center")), p.l.value("alignBy", std::string()) == "advance", x0, x1, a0, a1);
     if (p.editing && p.op.clip) {
         const float extent = a1 - a0;
         if (extent > std::max(0.f, in.w - 2)) {
@@ -6699,16 +6755,18 @@ void Core::editFills(RunsPass& p)
     const int a = std::min(edit_.caret, edit_.anchor), b2 = std::max(edit_.caret, edit_.anchor);
     if (a != b2) {
         p.op.fills.push_back({ { caretXAt(p, a, line), top, caretXAt(p, b2, line) - caretXAt(p, a, line), bottom - top },
-                               colourOf(in2.value("selection", json("#3d7bd9")), 0x3d7bd9),
-                               in2.value("selectionAlpha", .35f),
+                               colourOf(in2.value("selection", json(kSelectionColour)), kSelectionRgb),
+                               in2.value("selectionAlpha", kSelectionAlpha),
                                0 });   // (a text box's: the accent, solid - its text then selectionText)
         return;
     }
     const int act = activePlace();
     const auto& G = edit_.glyphs;
     if (act >= 0 && act < (int)G.size())
-        p.op.fills.push_back(
-            { { G[act].first - .6f * p.n.z, top, G[act].second - G[act].first + 1.2f * p.n.z, bottom - top }, colourOf(in2.value("selection", json("#3d7bd9")), 0x3d7bd9), .3f, 1 * p.n.z });
+        p.op.fills.push_back({ { G[act].first - .6f * p.n.z, top, G[act].second - G[act].first + 1.2f * p.n.z, bottom - top },
+                               colourOf(in2.value("selection", json(kSelectionColour)), kSelectionRgb),
+                               .3f,
+                               1 * p.n.z });
     if (caretShown()) p.op.fills.push_back({ { caretXAt(p, edit_.caret, line) - .5f * p.n.z, top, 1.f * p.n.z, bottom - top }, p.caretInk, 1, 0 });   // (1 wide, as the web draws it)
 }
 
@@ -6737,6 +6795,7 @@ void Core::glyphOps(RunsPass& p)
               sb = editing ? (edit_.free ? utf8input::byteToGlyph(edit_.text, std::max(edit_.caret, edit_.anchor)) : std::max(edit_.caret, edit_.anchor)) : 0;
     for (size_t gi = 0; gi < p.glyphs.size(); ++gi) {
         const auto& g = p.glyphs[gi];
+        if (typeset::unbrokenHidden(g.ch)) continue;   // (a line of runs breaks nowhere)
         const RunStyle& r = p.runs[g.run];
         const json& st = p.op.styles[g.run];
         const bool empty = editing && !edit_.free && gi < edit_.text.size() && edit_.text[gi] == ' ';
@@ -6918,7 +6977,7 @@ void Core::wrappedGlyphs(RunsPass& p, const Wrapped& w)
         const float base = w.lineTop(li) + (w.pitch - w.metrics.height) / 2 + w.metrics.baseline, x = w.lineLeft(l) - para.origin(l.g0);
         for (uint32_t g = l.g0; g < l.g1; ++g) {
             const typeset::Glyph& q = para.glyphs[g];
-            const bool hyphen = q.ch == typeset::softHyphen;   // (shown only where its line breaks, as a hyphen-minus)
+            const bool hyphen = typeset::unbrokenHidden(q.ch);   // (shown only where its line breaks, as a hyphen-minus)
             if (hyphen && !(g + 1 == l.g1 && l.hyphen > 0)) continue;
             const uint32_t at = w.layout.byteOf(l, g);
             const float advance = hyphen ? l.hyphen : q.advance;
@@ -6934,8 +6993,8 @@ void Core::wrappedFills(RunsPass& p, const Wrapped& w)
     if (edit_.caret == edit_.anchor) return;
     const auto& lines = w.layout.lines();
     const json& in = p.l["input"];
-    const uint32_t colour = colourOf(in.value("selection", json("#3d7bd9")), 0x3d7bd9);
-    const float alpha = in.value("selectionAlpha", .35f);
+    const uint32_t colour = colourOf(in.value("selection", json(kSelectionColour)), kSelectionRgb);
+    const float alpha = in.value("selectionAlpha", kSelectionAlpha);
     const uint32_t a = (uint32_t)std::min(edit_.caret, edit_.anchor), b = (uint32_t)std::max(edit_.caret, edit_.anchor);
     const auto [first, last] = linesInSight(p.op.clipBox, w.lineTop(0), w.pitch, lines.size());
     for (size_t li = first; li < last; ++li) {
@@ -6976,9 +7035,52 @@ RunsOp Core::evalParagraph(RunsPass& p, const json& texts)
     typeset::Options o;
     o.breaking = stringAt(p.l, "breaking") == "optimal" ? typeset::Breaking::Optimal : typeset::Breaking::Greedy;   // (any other: greedy, as an unknown align reads as its default)
     o.justify = stringAt(p.l, "align") == "justify";
-    kept.prepared.layout(p.in.w, o);
+    kept.prepared.layout(breaksLines(p.l) ? p.in.w : std::numeric_limits<float>::infinity(), o);
     paragraphLines(p, kept.prepared);
+    kept.selectable = selectableLayer(p.l);
+    if (kept.selectable) {
+        keepPlacement(p, kept);
+        selectionFills(p, kept);
+    }
     return std::move(p.op);
+}
+
+// (a selectable paragraph's placement as drawn, for the pointer: its box, its lines' top, pitch and x, its node's corner)
+void Core::keepPlacement(RunsPass& p, PreparedText& t)
+{
+    t.box = p.box;
+    t.nodeX = p.n.r.x;
+    t.nodeY = p.n.r.y;
+    t.pitch = p.runs.front().size * lineHeightOf(p.l);
+    t.top = paragraphTop(p, p.op.lines.size(), t.pitch);
+    t.lineX.clear();
+    for (const RunsOp::Line& l : p.op.lines) t.lineX.push_back(l.x);
+}
+
+// (the selection's part of a selectable paragraph, under its glyphs: on each line it covers, from its start - or the
+// line's - to its end - or the line's, a selected line feed shown past it -, the line's pitch high, in the `selection`
+// token's colour - its own alpha, else the editor's selection's)
+void Core::selectionFills(RunsPass& p, const PreparedText& t)
+{
+    const typeset::Prepared& prepared = t.prepared;
+    const auto part = selectedIn(t.path, t.layer, prepared.units());
+    if (!part) return;
+    const auto [a, b] = *part;
+    const auto tok = tokens.find("selection");
+    const json colour = tok != tokens.end() && tok->is_string() ? *tok : json(kSelectionColour);
+    const auto ink = colourAndAlphaOf(colour, kSelectionRgb);
+    const float alpha = ink.alpha < 1 ? ink.alpha : kSelectionAlpha;
+    const auto& lines = prepared.lines();
+    for (size_t li = 0; li < lines.size(); ++li) {
+        const typeset::Line& l = lines[li];
+        const uint32_t next = li + 1 < lines.size() ? lines[li + 1].start : prepared.units() + 1, unit = prepared.unitOf(l.para);
+        if (a >= next || b <= l.start) continue;
+        const typeset::LineStops s = typeset::stopsOf(prepared.paragraph(l.para), l, unit);
+        const float mark = l.ending == typeset::End::Paragraph && l.para + 1 < prepared.size() ? p.runs.front().size * kNewlineMark : 0;
+        const float x0 = s.x(std::max(a, l.start) - unit), x1 = b >= next ? s.x(s.next) + mark : s.x(b - unit);
+        p.op.fills.push_back({ { t.lineX[li] + x0, t.top + (float)li * t.pitch, x1 - x0, t.pitch }, ink.rgb, alpha, 0 });
+    }
+    highlighted_.insert(t.path);
 }
 
 // (its runs as TextLayout.h takes them: each its text and style - hashed with its size, as an input's is -, measured in it)
@@ -7007,7 +7109,31 @@ void Core::prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& p
 static std::string_view paragraphValign(const json& l)
 {
     const std::string_view v = stringAt(l, "valign");
-    return v == "bottom" ? "bottom" : v == "middle" || v == "center" ? "middle" : "top";
+    if (v == "bottom" || v == "top") return v;
+    return v == "middle" || v == "center" || !breaksLines(l) ? "middle" : "top";   // (by default a paragraph's from the top; a line's, selectable, in the middle)
+}
+
+// (its lines across its box: "left", "center", "right" - "justify" set to the width -; by default a paragraph's at the left,
+// a selectable runs layer's line - neither wrapped, broken nor justified - centred, as Text has it; a text's is resolved to
+// the left before: evalWrappedText)
+static std::string_view paragraphAlign(const json& l)
+{
+    const std::string_view a = stringAt(l, "align");
+    return !a.empty() ? a : breaksLines(l) ? "left" : "center";
+}
+
+// (where a paragraph's lines, pitch apart, start in its padded box: placed as one block by valign. A selectable layer's one
+// line it does not break - the line it is without selectable - has its baseline where a line of runs has it (baselineIn):
+// selectable moves nothing it draws)
+float Core::paragraphTop(const RunsPass& p, size_t lines, float pitch)
+{
+    if (lines == 1 && !breaksLines(p.l)) {
+        const RunStyle& first = p.runs.front();
+        return baselineIn(p.in, p.cap, p.l.value("valign", std::string("center"))) - first.m.baseline - (pitch - first.m.height) / 2;
+    }
+    const std::string_view valign = paragraphValign(p.l);
+    const float height = (float)lines * pitch;
+    return valign == "bottom" ? p.in.y + p.in.h - height : valign == "middle" ? p.in.y + (p.in.h - height) / 2 : p.in.y;
 }
 
 // (its lines lineHeight x the first run's size apart, placed in the box as one block by valign, each line box centred in
@@ -7016,17 +7142,37 @@ void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
 {
     const auto& lines = prepared.lines();
     const RunStyle& first = p.runs.front();
-    const float pitch = first.size * lineHeightOf(p.l), height = (float)lines.size() * pitch;
-    const std::string_view valign = paragraphValign(p.l), align = stringAt(p.l, "align");
-    const float top = valign == "bottom" ? p.in.y + p.in.h - height : valign == "middle" ? p.in.y + (p.in.h - height) / 2 : p.in.y;
+    const float pitch = first.size * lineHeightOf(p.l);
+    const std::string_view align = paragraphAlign(p.l);
+    const float top = paragraphTop(p, lines.size(), pitch);
+    const bool aLine = lines.size() == 1 && !breaksLines(p.l);   // (selectable, the one line it is without: placed as one)
     for (size_t li = 0; li < lines.size(); ++li) {
         const typeset::Line& l = lines[li];
         const float room = p.in.w - (l.width + l.delta * (float)l.spaces);
-        const float x = p.in.x + (align == "center" ? room / 2 : align == "right" ? room : 0);
+        const float x = aLine && l.next > l.start ? lineOfRunsX(p, prepared, l) : p.in.x + (align == "center" ? room / 2 : align == "right" ? room : 0);
         const float base = top + (float)li * pitch + (pitch - first.m.height) / 2 + first.m.baseline;
         paragraphGlyphs(p, prepared.paragraph(l.para), l, x, base, prepared.unitOf(l.para));
         p.op.lines.push_back({ l.start, l.end, x, base, l.delta, l.ending == typeset::End::Hyphen });
     }
+}
+
+// (where a selectable layer's one line - all its units, the spaces at its end too - starts across its box: as a line of runs
+// is placed (alignedShift), by its first glyph's ink and its last's, measured again here, or by their advances)
+float Core::lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, const typeset::Line& l)
+{
+    const typeset::Paragraph& para = prepared.paragraph(l.para);
+    const uint32_t unit = prepared.unitOf(l.para), first = l.start - unit, last = l.next - unit - 1;
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    const auto inkOf = [&](uint32_t g) {
+        const typeset::Glyph& q = para.glyphs[g];
+        M.style(&p.op.styles[q.run]);
+        const TextMeasure::Ink i = M.ink(std::wstring_view(&q.ch, 1), p.runs[q.run].size, p.runs[q.run].bold);
+        M.style(nullptr);
+        return i;
+    };
+    const float o = para.origin(first), x0 = inkOf(first).left, x1 = para.glyphs[last].x - o + inkOf(last).right, a1 = para.right(last + 1) - o;
+    return alignedShift(p.in, paragraphAlign(p.l), stringAt(p.l, "alignBy") == "advance", x0, x1, 0, a1);
 }
 
 // (a line's glyphs from x on its baseline, each in its run's style and colour: each space before it adding the line's delta,
@@ -7044,7 +7190,7 @@ void Core::paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const ty
     };
     for (uint32_t g = g0; g < g1; ++g) {
         const typeset::Glyph& q = para.glyphs[g];
-        if (q.ch == typeset::softHyphen) continue;
+        if (typeset::unbrokenHidden(q.ch)) continue;
         glyph(q.ch, q.run, x0 + q.x + shift, q.advance);
         if (q.ch == L' ' || q.ch == L'\t') shift += l.delta;
     }
@@ -7052,6 +7198,463 @@ void Core::paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const ty
         const float end = para.right(g1) - para.origin(g0);
         glyph(L'-', para.glyphs[g1 - 1].run, x + end + shift, l.width - end);
     }
+}
+
+// --- text selection (layers.md's "Text selection"): the root's one selection over its selectable layers, in their drawing
+// order - an anchor and a focus, each a place in a layer's text -, made by the pointer and the keys, drawn under the
+// glyphs (selectionFills), copied through the host's clipboard; and the context menu the core draws over it
+namespace {
+constexpr double kClickMs = 400;   // (a second press this soon after the first, this near it, is a double click: as Windows counts one)
+constexpr float kClickNear = 4;
+constexpr float kDragSlop = 2;   // (a press moved farther than this, in device units, is a drag)
+// (a key, by its virtual key or its DOM name)
+bool keyIs(const KeyEvent& e, int vk, std::string_view name)
+{ return e.vk == vk || (e.vk == 0 && (e.key == name || (name.size() == 1 && e.key.size() == 1 && std::toupper((unsigned char)e.key[0]) == name[0]))); }
+}
+
+const Core::Node* Core::above(const Node& n) const { return n.path.empty() ? nullptr : nodeAt(parentOf(n.path)); }
+
+json Core::selection() const
+{
+    if (!select_.on) return nullptr;
+    const auto point = [](const TextPoint& t) { return json{ { "path", t.path }, { "layer", t.layer }, { "offset", t.offset } }; };
+    return { { "anchor", point(select_.anchor) }, { "focus", point(select_.focus) } };
+}
+
+// (a selectable layer of an instance that is no control - one that takes a press itself: its text is the control's -, laid
+// out and drawn - its "when" true -: its text as last laid out; else null)
+const Core::PreparedText* Core::selectableText(const Node& n, size_t layer) const
+{
+    const auto layers = n.def->find("layers");
+    if (layers == n.def->end() || !layers->is_array() || layer >= layers->size() || !selectableLayer((*layers)[layer]) || ownsInput(n)) return nullptr;
+    const json& l = (*layers)[layer];
+    if (const auto when = l.find("when"); when != l.end() && when->is_string() && !shownValue(valueOf(n, when->get<std::string>()))) return nullptr;
+    const auto it = paragraphs_.find(wrapKey(n.path, layer));
+    return it != paragraphs_.end() && it->second.selectable ? &it->second : nullptr;
+}
+
+// (the root's selectable layers in drawing order - each instance's in layer order, then its children's as they are
+// stacked -, listed by each frame (while something is selected) or when next asked; a selection whose ends are no longer
+// among them dropped, one whose text shrank kept to it)
+const std::vector<Core::Selectable>& Core::selectables()
+{
+    if (!ordered_) listSelectables();
+    return order_;
+}
+
+void Core::relistSelectables()
+{
+    unlistSelectables();
+    if (select_.on) listSelectables();   // (at once while something is selected: its ends checked; else when next asked)
+}
+
+void Core::unlistSelectables()
+{
+    ordered_ = false;
+    order_.clear();
+    orderOf_.clear();
+}
+
+// (the selection and its menu as the tree is now, before a frame draws them: a selection ending in a layer no longer
+// drawn dropped, its menu with it; a menu whose instance left the tree closed)
+void Core::settleSelection()
+{
+    if (select_.on) listSelectables();
+    const Node* from = menu_.isOpen() ? nodeAt(menu_.from()) : nullptr;
+    if (menu_.isOpen() && (!from || from->hidden)) menu_.close();
+}
+
+void Core::listSelectables()
+{
+    unlistSelectables();
+    ordered_ = true;
+    const std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden) return;
+        const auto layers = n.def->find("layers");
+        for (size_t i = 0; layers != n.def->end() && layers->is_array() && i < layers->size(); ++i)
+            if (const PreparedText* t = selectableText(n, i)) {
+                orderOf_[wrapKey(n.path, i)] = order_.size();
+                order_.push_back({ n.path, i, t });
+            }
+        for (size_t j = 0; j < n.kids.size(); ++j) walk(stackedKid(n, n.stack, j));
+    };
+    walk(root_);
+    if (!select_.on) return;
+    const size_t a = orderOf(select_.anchor), f = orderOf(select_.focus);
+    if (a == std::string::npos || f == std::string::npos) {
+        dropSelection();
+        menu_.close();   // (its Copy was this selection's)
+        return;
+    }
+    select_.anchor.offset = std::min(select_.anchor.offset, order_[a].text->prepared.units());
+    select_.focus.offset = std::min(select_.focus.offset, order_[f].text->prepared.units());
+}
+
+size_t Core::orderOf(const TextPoint& t) const
+{
+    const auto it = orderOf_.find(wrapKey(t.path, t.layer));
+    return it == orderOf_.end() ? std::string::npos : it->second;
+}
+
+bool Core::before(const TextPoint& a, const TextPoint& b) const
+{
+    const size_t ia = orderOf(a), ib = orderOf(b);
+    return ia != ib ? ia < ib : a.offset < b.offset;
+}
+
+std::pair<Core::TextPoint, Core::TextPoint> Core::selectionSpan() const
+{ return before(select_.focus, select_.anchor) ? std::pair{ select_.focus, select_.anchor } : std::pair{ select_.anchor, select_.focus }; }
+
+// (the units of a layer's text the selection covers: [a, b), none empty)
+std::optional<std::pair<uint32_t, uint32_t>> Core::selectedIn(const std::string& path, size_t layer, uint32_t units) const
+{
+    if (!select_.on) return std::nullopt;
+    const auto [start, end] = selectionSpan();
+    const auto it = orderOf_.find(wrapKey(path, layer));
+    const size_t si = orderOf(start), ei = orderOf(end);
+    if (it == orderOf_.end() || si == std::string::npos || ei == std::string::npos || it->second < si || it->second > ei) return std::nullopt;
+    const uint32_t a = it->second == si ? std::min(start.offset, units) : 0, b = it->second == ei ? std::min(end.offset, units) : units;
+    if (a >= b) return std::nullopt;
+    return std::pair{ a, b };
+}
+
+uint64_t Core::selectionKey(const std::string& path, size_t layer) const
+{
+    const auto it = paragraphs_.find(wrapKey(path, layer));
+    const auto part = it == paragraphs_.end() ? std::nullopt : selectedIn(path, layer, it->second.prepared.units());
+    return part ? hashMix(hashMix(kHashSeed, part->first), part->second) : 0;
+}
+
+// (the caret stop nearest a point in a selectable layer's text: on the line under it - the first above the lines, the last
+// below them -, by TextLayout.h's stops, as the multi-line editor places its caret; the layer moved with its node since drawn)
+uint32_t Core::offsetAt(const PreparedText& t, const Node& n, float x, float y) const
+{
+    const auto& lines = t.prepared.lines();
+    if (lines.empty() || t.pitch <= 0) return 0;
+    const float dx = n.r.x - t.nodeX, dy = n.r.y - t.nodeY;
+    const size_t li = (size_t)std::clamp(std::floor((y - dy - t.top) / t.pitch), 0.f, (float)lines.size() - 1);
+    const typeset::Line& l = lines[li];
+    const uint32_t unit = t.prepared.unitOf(l.para);
+    return unit + typeset::stopsOf(t.prepared.paragraph(l.para), l, unit).nearest(x - dx - t.lineX[li]);
+}
+
+// (a selectable layer of an instance whose box holds a point - the topmost -, and the place there)
+std::optional<Core::TextPoint> Core::textIn(const Node& n, float x, float y) const
+{
+    const auto layers = n.def->find("layers");
+    if (layers == n.def->end() || !layers->is_array()) return std::nullopt;
+    for (size_t i = layers->size(); i-- > 0;)
+        if (const PreparedText* t = selectableText(n, i)) {
+            const Rect box{ t->box.x + n.r.x - t->nodeX, t->box.y + n.r.y - t->nodeY, t->box.w, t->box.h };
+            if (box.contains(x, y)) return TextPoint{ n.path, i, offsetAt(*t, n, x, y) };
+        }
+    return std::nullopt;
+}
+
+// (the instance under a point and those above it, up to the first that takes a press itself - a control, whose text is
+// its own -: the first selectable layer there)
+std::optional<Core::TextPoint> Core::textUnder(float x, float y) const
+{
+    for (const Node* n = at(x, y); n; n = above(*n)) {
+        if (ownsInput(*n)) return std::nullopt;
+        if (const auto t = textIn(*n, x, y)) return t;
+    }
+    return std::nullopt;
+}
+
+// (a drag's place: in the selectable layer under the pointer; elsewhere in the last one in drawing order whose box starts
+// above it - at its end when the pointer is below that box -, or the first one's start)
+Core::TextPoint Core::textNear(float x, float y)
+{
+    if (const auto t = textUnder(x, y)) return *t;
+    const Selectable* last = nullptr;
+    const Node* lastNode = nullptr;
+    for (const Selectable& s : selectables())
+        if (const Node* n = nodeAt(s.path); n && s.text->box.y + n->r.y - s.text->nodeY <= y) {
+            last = &s;
+            lastNode = n;
+        }
+    if (!last) return order_.empty() ? select_.focus : TextPoint{ order_.front().path, order_.front().layer, 0 };
+    const PreparedText& t = *last->text;
+    if (y >= t.box.y + lastNode->r.y - t.nodeY + t.box.h) return { last->path, last->layer, t.prepared.units() };
+    return { last->path, last->layer, offsetAt(t, *lastNode, x, y) };
+}
+
+// (where a place is drawn: its x on its line, and the line's bottom - the keyboard's menu opens there)
+std::optional<std::pair<float, float>> Core::placeOf(const TextPoint& p) const
+{
+    const Node* n = nodeAt(p.path);
+    const PreparedText* t = n ? selectableText(*n, p.layer) : nullptr;
+    if (!t || t->prepared.lines().empty()) return std::nullopt;
+    const auto& lines = t->prepared.lines();
+    const auto it = std::upper_bound(lines.begin(), lines.end(), p.offset, [](uint32_t u, const typeset::Line& l) { return u < l.start; });
+    const size_t li = it == lines.begin() ? 0 : (size_t)(it - lines.begin()) - 1;
+    const uint32_t unit = t->prepared.unitOf(lines[li].para);
+    const float x = t->lineX[li] + n->r.x - t->nodeX + typeset::stopsOf(t->prepared.paragraph(lines[li].para), lines[li], unit).x(std::max(p.offset, unit) - unit);
+    return std::pair{ x, t->top + n->r.y - t->nodeY + (float)(li + 1) * t->pitch };
+}
+
+// (the selection from anchor to focus - none while they meet -, and the instances it covers, drawn again with it)
+void Core::setSelection(TextPoint anchor, TextPoint focus)
+{
+    select_.on = !(anchor == focus);
+    select_.anchor = std::move(anchor);
+    select_.focus = std::move(focus);
+    selectedPaths_.clear();
+    if (!select_.on) return;
+    const auto& list = selectables();
+    const auto [start, end] = selectionSpan();
+    for (size_t i = orderOf(start), last = orderOf(end); i <= last && i < list.size(); ++i) selectedPaths_.insert(list[i].path);
+}
+
+void Core::dropSelection()
+{
+    select_.on = false;
+    select_.anchor = select_.focus = {};
+    selectedPaths_.clear();
+}
+
+std::string Core::selectionText()
+{
+    const auto& list = selectables();
+    if (!select_.on) return {};
+    const auto [start, end] = selectionSpan();
+    std::string out;
+    for (size_t i = orderOf(start), last = orderOf(end); i <= last && i < list.size(); ++i) {
+        const auto part = selectedIn(list[i].path, list[i].layer, list[i].text->prepared.units());
+        if (!part) continue;
+        if (!out.empty()) out += "\n\n";   // (between two layers' parts: a blank line, as between paragraphs)
+        out += list[i].text->prepared.text(part->first, part->second);
+    }
+    return out;
+}
+
+// (a press on selectable text: the selection begun there - with Shift, the one there is extended to it -, a word for a
+// double click, the layer for a triple; a plain press held back from the parts. Elsewhere, the selection cleared)
+bool Core::selectionPress(float x, float y)
+{
+    const auto at = textUnder(x, y);
+    if (!at) {
+        if (select_.on) dropSelection();
+        return false;
+    }
+    select_.dragging = true;
+    select_.moved = false;
+    select_.pressX = x;
+    select_.pressY = y;
+    if (shiftHeld && select_.on) {
+        select_.held = false;
+        setSelection(select_.anchor, *at);
+        return true;
+    }
+    selectionClicks(x, y, *at);
+    return true;
+}
+
+void Core::selectionClicks(float x, float y, const TextPoint& at)
+{
+    const bool soon = now_ - select_.clickAt < kClickMs && std::abs(x - select_.clickX) <= kClickNear && std::abs(y - select_.clickY) <= kClickNear;
+    select_.clicks = soon ? select_.clicks % 3 + 1 : 1;
+    select_.clickAt = now_;
+    select_.clickX = x;
+    select_.clickY = y;
+    select_.held = select_.clicks == 1;
+    const Node* n = nodeAt(at.path);
+    const PreparedText* t = n ? selectableText(*n, at.layer) : nullptr;
+    if (select_.clicks == 1 || !t) return setSelection(at, at);
+    const auto [a, b] = select_.clicks == 2 ? t->prepared.wordAt(at.offset) : std::pair{ 0u, t->prepared.units() };
+    setSelection({ at.path, at.layer, a }, { at.path, at.layer, b });
+}
+
+// (a drag from a press on text: the focus where the pointer is, in drawing order - a scroller scrolled toward it first)
+bool Core::selectionDrag(float x, float y)
+{
+    if (!select_.moved && std::abs(x - select_.pressX) + std::abs(y - select_.pressY) <= kDragSlop) return false;
+    select_.moved = true;
+    select_.held = false;
+    autoScroll(x, y);
+    const TextPoint was = select_.focus;
+    setSelection(select_.anchor, textNear(x, y));
+    return !(select_.focus == was);
+}
+
+std::optional<bool> Core::selectionRelease()
+{
+    select_.dragging = false;
+    if (!std::exchange(select_.held, false)) return true;
+    dropSelection();   // (a plain click: nothing selected, and the press it held back the parts' now)
+    if (pressAt(select_.pressX, select_.pressY)) return std::nullopt;
+    return true;
+}
+
+// (a drag past the edge of a scroller the anchor's text is in: it scrolled by as far past, the innermost that can)
+void Core::autoScroll(float x, float y)
+{
+    for (const Node* p = nodeAt(select_.anchor.path); p; p = above(*p)) {
+        const json ws = p->def->value("wheelScroll", json());
+        if (!ws.is_object() || p->z <= 0) continue;
+        const float down = y < p->r.y ? y - p->r.y : y > p->r.y + p->r.h ? y - p->r.y - p->r.h : 0;
+        const float across = x < p->r.x ? x - p->r.x : x > p->r.x + p->r.w ? x - p->r.x - p->r.w : 0;
+        bool moved = down != 0 && scrollOn(*p, ws, true, down / p->z);
+        moved = (across != 0 && scrollOn(*p, ws, false, across / p->z)) || moved;
+        if (moved) return;
+    }
+}
+
+// (a key no part took: Ctrl or Command with A selects all the root's selectable text, with C copies; Escape clears; the
+// menu key or Shift+F10 opens the menu at the selection's focus)
+bool Core::selectionKey(const KeyEvent& e, bool ctrl)
+{
+    if (ctrl && !e.alt && keyIs(e, 'A', "A")) return selectAllText();
+    if (ctrl && !e.alt && keyIs(e, 'C', "C")) return copySelectionText();
+    if (!select_.on || ctrl || e.alt) return false;
+    if (keyIs(e, 0x1B, "Escape")) {
+        dropSelection();
+        return true;
+    }
+    if (!keyIs(e, 0x5D, "ContextMenu") && !(e.shift && keyIs(e, 0x79, "F10"))) return false;
+    const auto at = placeOf(select_.focus);
+    return at && openTextMenu(at->first, at->second, select_.focus.path);
+}
+
+bool Core::selectAllText()
+{
+    const auto& list = selectables();
+    if (list.empty()) return false;
+    setSelection({ list.front().path, list.front().layer, 0 }, { list.back().path, list.back().layer, list.back().text->prepared.units() });
+    return true;
+}
+
+bool Core::copySelectionText()
+{
+    if (!select_.on) return false;
+    if (clipboardSet) clipboardSet(selectionText());   // (the host's copy: interface.md's clipboard)
+    return true;
+}
+
+// (a secondary press on selectable text: the runtime's menu over it - Copy enabled on the selection; elsewhere on the text
+// the selection cleared first, Copy disabled. Elsewhere, nothing: the press is the parts', as before)
+bool Core::textMenuAt(float x, float y)
+{
+    const auto t = edit_.active ? std::nullopt : textUnder(x, y);
+    if (!t) return false;
+    if (const auto [start, end] = selectionSpan(); select_.on && (before(*t, start) || !before(*t, end))) dropSelection();
+    return openTextMenu(x, y, t->path);
+}
+
+// (the menu over text: Copy - while something is selected -, Select All, then the items the instance's components and
+// those above them add, each group after a separator; at the pointer, in the window, in the theme's look)
+bool Core::openTextMenu(float x, float y, const std::string& path)
+{
+    const std::string platform(stringAt(hostEnv, "platform"));
+    const menu::Item separator{ {}, {}, {}, false, true };
+    std::vector<menu::Item> items{ { "Copy", menu::shortcutLabel('C', platform), "copy", select_.on, false },
+                                   separator,
+                                   { "Select All", menu::shortcutLabel('A', platform), "selectAll", true, false } };
+    for (const Node* n = nodeAt(path); n; n = above(*n)) {
+        const std::vector<menu::Item> more = menu::itemsOf(n->def->value("contextItems", json()));
+        if (more.empty()) continue;
+        items.push_back(separator);
+        items.insert(items.end(), more.begin(), more.end());
+    }
+    FallbackMeasure fallback;
+    OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    M.style(nullptr);
+    const auto width = [&](const std::string& s, float size) {
+        float w = 0;
+        for (const wchar_t ch : wide(s)) w += M.ink(std::wstring_view(&ch, 1), size, false).advance;
+        return w;
+    };
+    menu_.open(std::move(items), x, y, area_, root_.z, menu::lookOf(tokens, flag(hostEnv, "dark")), width, path);
+    menuPressed_ = false;
+    return true;
+}
+
+// (a press while the menu is open: on it, its row's - chosen when released there -; elsewhere, the menu closed and nothing
+// else pressed)
+bool Core::menuPointerDown(float x, float y)
+{
+    if (!menu_.box().contains(x, y)) {
+        menu_.close();
+        return true;
+    }
+    menuPressed_ = true;
+    menu_.hover(x, y);
+    return true;
+}
+
+bool Core::menuPointerUp(float x, float y)
+{
+    if (!std::exchange(menuPressed_, false)) return false;
+    menu_.hover(x, y);
+    if (menu_.rowAt(x, y) >= 0) chooseMenuItem();
+    return true;
+}
+
+// (a key while the menu is open: Up and Down move through the items that can be chosen, Enter or Space chooses one, Escape
+// or Tab closes it; another key closes it and goes on - false)
+bool Core::menuKey(const KeyEvent& e)
+{
+    if (modifierKey(e.vk)) return true;
+    if (keyIs(e, 0x28, "ArrowDown") || keyIs(e, 0x26, "ArrowUp")) {
+        menu_.step(keyIs(e, 0x28, "ArrowDown") ? 1 : -1);
+        return true;
+    }
+    if (keyIs(e, 0x0D, "Enter") || keyIs(e, 0x20, " ")) {
+        if (menu_.active()) chooseMenuItem();
+        return true;
+    }
+    menu_.close();
+    return keyIs(e, 0x1B, "Escape") || keyIs(e, 0x09, "Tab");
+}
+
+// (the active item done, the menu closed: copy and select all the runtime's, any other a command to the host with the
+// selected text - a component's item)
+void Core::chooseMenuItem()
+{
+    const menu::Item item = *menu_.active();
+    menu_.close();
+    if (item.command == "copy") copySelectionText();
+    else if (item.command == "selectAll") selectAllText();
+    else emitCommand({ { "method", item.command }, { "params", { { "text", selectionText() } } }, { "from", menu_.from() } });
+}
+
+// (the menu's drawing: its layers - shapes as any shape layer is drawn, texts as text ops - in its box, over everything)
+DrawNode Core::menuNode()
+{
+    DrawNode d;
+    d.path = "#menu";
+    d.rect = menu_.box();
+    d.zoom = menu_.zoom();
+    auto ops = std::make_shared<DrawOps>();
+    const float z = d.zoom;
+    size_t index = 0;
+    for (const auto& [l, text] : menu_.layers()) {
+        const json& b = l["box"];
+        const Rect box{ d.rect.x + b[0].get<float>() * z, d.rect.y + b[1].get<float>() * z, b[2].get<float>() * z, b[3].get<float>() * z };
+        DrawOp head;
+        head.rect = box;
+        head.layerIndex = index++;
+        head.layer = l;
+        if (text.empty()) {
+            evalShape({}, d.path, z, head.layerIndex, l, box, json::object(), ShapeOp{}, std::move(head), *ops);
+            continue;
+        }
+        TextOp t;
+        t.box = box;
+        t.text = wide(text);
+        t.size = l.value("size", 13.f) * z;
+        t.ink = colourOf(l.value("color", json()), defaultTextInk);
+        t.align = stringAt(l, "align") == "right" ? TextOp::Align::Right : TextOp::Align::Left;
+        t.opacity = l.value("opacity", 1.f);
+        head.as = std::move(t);
+        ops->push_back(std::move(head));
+    }
+    DrawSegment seg;
+    seg.count = ops->size();
+    seg.ops = std::move(ops);
+    d.body = std::make_shared<const DrawSegments>(DrawSegments{ std::move(seg) });
+    return d;
 }
 
 // --- the draw list as the spec's JSON ------------------------------------------------------------------------------
@@ -7138,13 +7741,25 @@ json runsJson(const RunsOp& r)
     }
     return runs;
 }
+// (a runs op's fills, drawn before its glyphs: a selection's lines, an edit's selection and caret)
+json fillsJson(const RunsOp& r, const DrawNode& n)
+{
+    json fills = json::array();
+    for (const RunsOp::Fill& f : r.fills) {
+        char colour[8];
+        std::snprintf(colour, sizeof colour, "#%06x", (unsigned)(f.rgb & 0xffffff));
+        fills.push_back({ { "rect", rectIn(f.r, n) }, { "color", colour }, { "alpha", f.alpha }, { "radius", f.radius / n.zoom } });
+    }
+    return fills;
+}
 // (runs are centred in their box when the layer gives no alignment, as evalRuns places them; a multi-line input's and a
 // paragraph's lines at the left, layers.md's Text - a paragraph's from the top, with its lines)
 json runsOpJson(const DrawOp& op, const RunsOp& r, const DrawNode& n)
 {
     const bool paragraph = !r.lines.empty();
-    const char* align = wrapsInput(op.layer) || paragraph ? "left" : "center";
-    json o = textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, align);
+    const std::string align(paragraph ? paragraphAlign(op.layer) : wrapsInput(op.layer) ? "left" : "center");
+    json o = textCommon({ { "op", "runs" }, { "rect", rectIn(op.rect, n) }, { "runs", runsJson(r) }, { "size", op.layer.value("size", json(12)) } }, op.layer, align.c_str());
+    if (!r.fills.empty()) o["fills"] = fillsJson(r, n);
     if (!paragraph) return o;
     o["valign"] = paragraphValign(op.layer);   // (as drawn: from the top by default)
     json lines = json::array();

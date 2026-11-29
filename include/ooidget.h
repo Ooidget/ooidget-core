@@ -40,7 +40,8 @@ enum OoGet {
     OO_GET_TOOLTIP = 7,
     OO_GET_CURSOR = 8,
     OO_GET_TOKENS = 9,
-    OO_GET_SLOTS = 11
+    OO_GET_SLOTS = 11,
+    OO_GET_COPIED = 12 /* the text a copy gave since last asked - an edit's or a selection's, by a key, the menu or oo_widget_edit -, for the host's clipboard; "" none */
 };
 
 OO_API const char* oo_version(void);
@@ -69,7 +70,7 @@ OO_API int oo_widget_wheel(OoWidget* w, float x, float y, float notches, double 
 OO_API int oo_widget_key(OoWidget* w, int vk, const char* key, const char* code, int shift, int ctrl, int alt, int meta, double now_ms);
 OO_API int oo_widget_key_up(OoWidget* w, int vk, const char* key, const char* code, int shift, int ctrl, int alt, int meta, double now_ms);
 OO_API int oo_widget_char(OoWidget* w, unsigned int ch, double now_ms);
-OO_API int oo_widget_edit(OoWidget* w, const char* command, double now_ms); /* copy, cut, paste, selectAll, undo, redo */
+OO_API int oo_widget_edit(OoWidget* w, const char* command, double now_ms); /* copy, cut, paste, selectAll, undo, redo: an edit's; copy and selectAll a selection's too */
 OO_API int oo_widget_paste(OoWidget* w, const char* text, double now_ms);
 OO_API void oo_widget_modifiers(OoWidget* w, int shift, int ctrl, int alt);
 OO_API int oo_widget_focus_in(OoWidget* w, int backward);

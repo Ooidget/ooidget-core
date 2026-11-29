@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/reporters/catch_reporter_event_listener.hpp>
 #include <catch2/reporters/catch_reporter_registrars.hpp>
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -505,6 +506,56 @@ TEST_CASE("perf: one-letter words in a box 100 000 wide, optimal", "[perf][parag
         timing("paragraph.wideBox." + std::to_string(words / 1000) + "kWords", ms);
         counter("paragraph.wideBox." + std::to_string(words / 1000) + "kWords.lines", (double)p.lines().size());
     }
+}
+
+// The chapter on one page, a selectable paragraph a block as a reader shows it, and a selection dragged across the whole of
+// it: each move - hit-testing through the laid-out lines, the selection set - timed on its own (layers.md's Text
+// selection: under a millisecond), and with the frame after it, which draws again the blocks whose highlight changed
+TEST_CASE("perf: a 50 KB chapter page, a selection dragged across it", "[perf][selection]")
+{
+    json paras = json::array();
+    const std::string chapter = chapterText();
+    for (size_t at = 0; at < chapter.size();) {
+        const size_t nl = std::min(chapter.find('\n', at), chapter.size());
+        paras.push_back({ { "text", chapter.substr(at, nl - at) } });
+        at = nl + 1;
+    }
+    const float blockH = 200, pageH = blockH * (float)paras.size();
+    const json block = { { "size", { 720, blockH } },
+                         { "layers", json::array({ { { "text", "s.text" }, { "box", { 0, 0, 720, blockH } }, { "size", 17 }, { "wrap", true }, { "selectable", true } } }) } };
+    const json root = { { "size", { 720, pageH } },
+                        { "state", { { "paras", paras } } },
+                        { "layout", { { "dir", "column" } } },
+                        { "children", json::array({ { { "use", "block" }, { "each", "paras" }, { "bindItem", { { "text", "text" } } }, { "basis", blockH } } }) },
+                        { "layers", json::array() } };
+    Core core;
+    core.fillArea = true;
+    const Core::Resolve resolve = [&](const std::string& n) -> const json* { return n == "block" ? &block : nullptr; };
+    double now = 0;
+    const auto frame = [&] { return core.frame(root, { 0, 0, 720, pageH }, resolve, 1, 1, now += 16); };
+    const auto t0 = bench::Clock::now();
+    frame();
+    timing("selection.page.first.frame", bench::ms(t0, bench::Clock::now()));
+    frame();
+    core.pointerDown(30, 10, now += 1);
+    std::vector<double> moveMs, withFrameMs;
+    constexpr int kMoves = 200;
+    for (int i = 1; i <= kMoves; ++i) {
+        const float x = 40 + (float)(i * 37 % 640), y = 10 + (pageH - 20) * (float)i / kMoves;
+        const auto m0 = bench::Clock::now();
+        core.pointerMove(x, y, now += 1);
+        const auto m1 = bench::Clock::now();
+        frame();
+        moveMs.push_back(bench::ms(m0, m1));
+        withFrameMs.push_back(bench::ms(m0, bench::Clock::now()));
+    }
+    core.pointerUp(700, pageH - 10, now += 1);
+    timing("selection.drag.move", bench::median(moveMs));
+    timing("selection.drag.move.max", *std::max_element(moveMs.begin(), moveMs.end()));
+    timing("selection.drag.moveAndFrame", bench::median(withFrameMs));
+    const std::string copied = core.selectionText();
+    CHECK(copied.size() > 45000);   // (nearly the whole chapter, from the first line to the last)
+    CHECK(bench::median(moveMs) < 1);
 }
 
 // The chapter as a text layer the core breaks optimally and justifies: its first frame measures every unit once, a frame

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -29,7 +30,7 @@ struct Placer {
     void place(wchar_t ch, uint32_t run, uint32_t byte)
     {
         p.bytes.push_back(byte);
-        if (ch == softHyphen) {
+        if (unbrokenHidden(ch)) {
             p.glyphs.push_back({ ch, run, last ? last->x + last->advance : 0, 0 });
             return;
         }
@@ -325,7 +326,95 @@ std::vector<Line> breakParagraph(const Paragraph& p, float width, const Options&
     return std::move(*lines);
 }
 
+// --- a line's caret stops ------------------------------------------------------------------------------------------------
+
+LineStops stopsOf(const Paragraph& p, const Line& l, uint32_t unit)
+{
+    const uint32_t first = l.start - unit, end = l.end - unit;
+    const float hyphen = l.ending == End::Hyphen ? l.width - (p.right(end) - p.origin(first)) : 0;
+    return { p, first, end, l.next - unit, l.ending == End::Space, hyphen, l.delta };
+}
+
+// (a stop at unit's x, given the spaces on the line before it: at a line's end after the hyphen it shows there)
+static float stopAt(const LineStops& s, uint32_t unit, uint32_t spaces)
+{
+    const float at = unit == s.next && s.hyphen > 0 ? s.p.glyphs[unit - 1].x + s.hyphen : s.p.origin(unit);
+    return at - s.p.origin(s.first) + s.delta * (float)spaces;
+}
+
+float LineStops::x(uint32_t unit) const
+{
+    uint32_t spaces = 0;
+    if (delta != 0)
+        for (uint32_t k = first; k < std::min(unit, end); ++k) spaces += isSpace(p.glyphs[k].ch);
+    return stopAt(*this, unit, spaces);
+}
+
+uint32_t LineStops::nearest(float x) const
+{
+    uint32_t best = first, spaces = 0;
+    float bestD = INFINITY;
+    for (uint32_t k = first, stop = last(); k <= stop; ++k) {
+        if (k > first && k - 1 < end && isSpace(p.glyphs[k - 1].ch)) ++spaces;   // (the spaces before k, as x counts them)
+        if (!p.stop(k)) continue;
+        if (const float d = std::abs(stopAt(*this, k, spaces) - x); d < bestD) {
+            bestD = d;
+            best = k;
+        }
+    }
+    return best;
+}
+
 // --- Prepared: the paragraphs kept between prepares, and their lines between layouts -------------------------------------
+
+uint32_t Prepared::units() const { return paras_.empty() ? 0 : paras_.back().unit + (uint32_t)paras_.back().p->glyphs.size(); }
+
+size_t Prepared::paragraphAt(uint32_t unit) const
+{
+    const auto it = std::upper_bound(paras_.begin(), paras_.end(), unit, [](uint32_t u, const Entry& e) { return u < e.unit; });
+    return it == paras_.begin() ? 0 : (size_t)(it - paras_.begin()) - 1;
+}
+
+std::string Prepared::text(uint32_t from, uint32_t to) const
+{
+    static constexpr std::string_view kSoftHyphen = "\xC2\xAD";   // (U+00AD in UTF-8)
+    std::string out;
+    for (size_t i = paras_.empty() ? 0 : paragraphAt(from); i < paras_.size() && paras_[i].unit <= to; ++i) {
+        const Paragraph& p = *paras_[i].p;
+        const uint32_t u0 = paras_[i].unit, n = (uint32_t)p.glyphs.size();
+        const uint32_t a = std::clamp(from, u0, u0 + n) - u0, b = std::clamp(to, u0, u0 + n) - u0;
+        const std::string_view piece = std::string_view(p.text).substr(p.bytes[a], p.bytes[b] - p.bytes[a]);
+        for (size_t at = 0; at < piece.size();) {
+            const size_t hy = piece.find(kSoftHyphen, at);
+            out.append(piece.substr(at, hy == std::string_view::npos ? std::string_view::npos : hy - at));
+            at = hy == std::string_view::npos ? piece.size() : hy + kSoftHyphen.size();
+        }
+        if (to > u0 + n && i + 1 < paras_.size()) out += '\n';   // (its line feed, selected)
+    }
+    return out;
+}
+
+std::pair<uint32_t, uint32_t> Prepared::wordAt(uint32_t unit) const
+{
+    if (paras_.empty()) return { 0, 0 };
+    const size_t i = paragraphAt(unit);
+    const Paragraph& p = *paras_[i].p;
+    const uint32_t u0 = paras_[i].unit;
+    const int n = (int)p.glyphs.size();
+    const auto space = [&](int k) { return p.glyphs[(size_t)k].ch < 128 && std::isspace((int)p.glyphs[(size_t)k].ch) != 0; };
+    const auto back = [&](int k) {
+        do --k;
+        while (k > 0 && !p.stop((uint32_t)k));
+        return k;
+    };
+    const auto on = [&](int k) {
+        do ++k;
+        while (k < n && !p.stop((uint32_t)k));
+        return k;
+    };
+    const auto [a, b] = wordAround((int)(unit - std::min(unit, u0)), n, space, back, on);
+    return { u0 + (uint32_t)a, u0 + (uint32_t)b };
+}
 
 // (the runs' text split at its line feeds into paragraphs, each its non-empty pieces of the runs: views, not yet copied)
 void Prepared::split(const std::vector<Run>& runs)

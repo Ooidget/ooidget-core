@@ -28,7 +28,7 @@ const levels = { 'os-lto': ['-Oz', '-flto'], os: ['-Oz'], 'o2-lto': ['-O2', '-fl
 if (!levels[variant]) throw new Error(`no variant ${variant}`)
 const level = [...levels[variant], ...(arg('extra', '') ? arg('extra', '').split(' ') : [])]
 const sources = {
-  cxx: ['Core.cpp', 'EditWrap.cpp', 'TextLayout.cpp', 'Extensions.cpp', 'Layout.cpp', 'Arrange.cpp', 'OoidgetExpr.cpp', 'Motion.cpp', 'SvgWrite.cpp', 'WidgetScript.cpp', 'GlyphInk.cpp', 'plugin/Plugins.cpp'].map(f => path.join(core, f)),
+  cxx: ['Core.cpp', 'ContextMenu.cpp', 'EditWrap.cpp', 'TextLayout.cpp', 'Extensions.cpp', 'Layout.cpp', 'Arrange.cpp', 'OoidgetExpr.cpp', 'Motion.cpp', 'SvgWrite.cpp', 'WidgetScript.cpp', 'GlyphInk.cpp', 'plugin/Plugins.cpp'].map(f => path.join(core, f)),
   hb: [path.join(harfbuzz, 'src', 'harfbuzz.cc')],   // (HarfBuzz, as CMakeLists.txt builds it: a glyph's ink from its outlines)
   qjs: [...['dtoa.c', 'libregexp.c', 'libunicode.c'].map(f => path.join(quickjs, f)), patchedQuickjs]
 }

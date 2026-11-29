@@ -8,6 +8,7 @@ into a **draw list** that any renderer draws. The same code runs natively and on
 | Part | What |
 |---|---|
 | `Core.h` | the core: a widget's frames, input, state, focus, accessibility (`ooidget_core`) |
+| `TextLayout.h`, `EditWrap.h`, `ContextMenu.h` | text in lines (paragraphs, multi-line inputs) and their caret stops; the context menu the core draws over selected text ([docs/selection.md](docs/selection.md)) |
 | `include/ooidget.h` | the C API, for any language that calls C (`ooidget_c`, a shared library); see [examples/embed](examples/embed) |
 | `plugin/ooidget_plugin.h` | extensions' plugins and their loader (`ooidget_plugins`) |
 | `RenderValues.h`, `SvgTexts.h`, `Outline.h` | what a renderer of the draw list shares with the core (`ooidget::render`): values read as JS reads them, an SVG fragment's texts, an outline's geometry. `CoreDetail.h` is the core's own |

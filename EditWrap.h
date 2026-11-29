@@ -46,14 +46,14 @@ public:
     uint32_t glyphOf(const Line& l, uint32_t byte) const;   // (the glyph a byte on the line is at)
     float xOf(const Line& l, uint32_t byte) const;   // (a caret's x from the line's start)
     float extent(const Line& l) const;   // (its glyphs' width, less a space it breaks at)
-    float end(const Line& l) const { return stopX(l, l.g1) - para(l).origin(l.g0); }   // (its width with that space)
+    float end(const Line& l) const;   // (its width with that space)
     Caret nearest(const Line& l, float x) const;   // (the caret stop nearest x from the line's start)
     const typeset::Paragraph& para(const Line& l) const { return prepared_.paragraph(l.para); }
     bool lastParagraph(const Line& l) const { return l.para + 1 == prepared_.size(); }
 
 private:
     void assemble();
-    float stopX(const Line& l, uint32_t glyph) const;
+    typeset::LineStops stops(const Line& l) const;   // (its caret stops: TextLayout.h's, as a selection's are)
     typeset::Prepared prepared_;
     std::vector<Line> lines_;
     float width_ = -1;

@@ -20,10 +20,12 @@ struct Embed : Core {
     json hostTokens;
     std::vector<std::string> activeThemes;
     std::string pasted;   // (a paste's text, while editCommand("paste") reads the clipboard)
+    std::string copied;   // (a copy's text - an edit's, a selection's -, until the host takes it for its clipboard)
 
     Embed()
     {
         clipboardGet = [this] { return pasted; };
+        clipboardSet = [this](const std::string& text) { copied = text; };
     }
 
     void adopt(std::shared_ptr<Bundle> b, std::string rootName)

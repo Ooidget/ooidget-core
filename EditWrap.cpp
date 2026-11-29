@@ -1,7 +1,6 @@
 #include "EditWrap.h"
 #include "Hash.h"
 #include <algorithm>
-#include <cmath>
 
 namespace ooidget::wrap {
 
@@ -35,8 +34,6 @@ size_t Layout::lineOf(Caret c) const
     return i;
 }
 
-uint32_t Layout::lastStop(const Line& l) const { return l.end == End::Space ? l.g1 - 1 : l.g1; }
-
 uint32_t Layout::glyphOf(const Line& l, uint32_t byte) const
 {
     const auto& bytes = para(l).bytes;
@@ -45,31 +42,24 @@ uint32_t Layout::glyphOf(const Line& l, uint32_t byte) const
     return std::clamp((uint32_t)(it - bytes.begin()), l.g0, l.g1);
 }
 
-// (a caret stop's x in its paragraph: its glyph's origin - at a line broken at a soft hyphen, its end after the '-' drawn)
-float Layout::stopX(const Line& l, uint32_t glyph) const
+// (its caret stops, as a paragraph's laid-out line has them: greedy, never justified - no delta)
+typeset::LineStops Layout::stops(const Line& l) const { return { para(l), l.g0, l.g1, l.g1, l.end == End::Space, l.hyphen, 0 }; }
+
+uint32_t Layout::lastStop(const Line& l) const { return stops(l).last(); }
+
+float Layout::xOf(const Line& l, uint32_t byte) const { return stops(l).x(glyphOf(l, byte)); }
+
+float Layout::extent(const Line& l) const
 {
-    const typeset::Paragraph& p = para(l);
-    return glyph == l.g1 && l.hyphen > 0 ? p.glyphs[glyph - 1].x + l.hyphen : p.origin(glyph);
+    const typeset::LineStops s = stops(l);
+    return s.x(s.last());
 }
 
-float Layout::xOf(const Line& l, uint32_t byte) const { return stopX(l, glyphOf(l, byte)) - para(l).origin(l.g0); }
-
-float Layout::extent(const Line& l) const { return stopX(l, lastStop(l)) - para(l).origin(l.g0); }
+float Layout::end(const Line& l) const { return stops(l).x(l.g1); }
 
 Caret Layout::nearest(const Line& l, float x) const
 {
-    const typeset::Paragraph& p = para(l);
-    const float x0 = p.origin(l.g0);
-    uint32_t best = l.g0;
-    float bestD = INFINITY;
-    for (uint32_t k = l.g0, last = lastStop(l); k <= last; ++k) {
-        if (!p.stop(k)) continue;
-        const float d = std::abs(stopX(l, k) - x0 - x);
-        if (d < bestD) {
-            bestD = d;
-            best = k;
-        }
-    }
+    const uint32_t best = stops(l).nearest(x);
     return { byteOf(l, best), best == l.g1 && l.end == End::Word };
 }
 

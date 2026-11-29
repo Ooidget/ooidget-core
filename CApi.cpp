@@ -84,6 +84,7 @@ const char* widgetGet(OoWidget& w, int what)
     case OO_GET_CURSOR: return give(w.cursor());
     case OO_GET_TOKENS: return give(text(w.tokens));
     case OO_GET_SLOTS: return give(text(w.slots()));
+    case OO_GET_COPIED: return give(std::exchange(w.copied, {}));
     default: return give("");
     }
 }
