@@ -645,6 +645,7 @@ struct TextStyle {
     std::string font, css, family;
     int weight;
     std::string color, align, opa;
+    bool italic = false;
 };
 TextStyle textStyleOf(const json& l, const TextOp& t)
 {
@@ -653,6 +654,7 @@ TextStyle textStyleOf(const json& l, const TextOp& t)
     s.font = l.value("font", json()).is_string() ? l["font"].get<std::string>() : std::string();
     const int weightOf = l.contains("weight") && l["weight"].is_number() ? l["weight"].get<int>() : 0;
     s.weight = weightOf ? weightOf : bold ? detail::boldWeight : detail::normalWeight;
+    s.italic = detail::flag(l, "italic");
     s.css = cssFamily(s.font);
     s.family = familyAttr(s.font);
     const std::string hex = detail::hexOf(l.value("color", json()));   // (as the core reads it, whatever colour it is written as)
@@ -693,8 +695,9 @@ std::string runAttributes(const json& st, bool bold)
     const auto w = st.find("weight");
     const int weight = w != st.end() && w->is_number() && w->get<int>() ? w->get<int>() : bold ? detail::boldWeight : detail::normalWeight;
     const std::string axes = axesStyle(st.value("axes", json()));
-    return "\" font-weight=\"" + std::to_string(weight) + "\" font-stretch=\"" + stretchOf(st.value("stretch", json())) + "\"" + (axes.empty() ? std::string() : " style=\"" + axes.substr(1) + "\"") +
-           " fill=\"";
+    const char* slant = detail::flag(st, "italic") ? "\" font-style=\"italic" : "";
+    return std::string(slant) + "\" font-weight=\"" + std::to_string(weight) + "\" font-stretch=\"" + stretchOf(st.value("stretch", json())) + "\"" +
+           (axes.empty() ? std::string() : " style=\"" + axes.substr(1) + "\"") + " fill=\"";
 }
 // a run's glyphs, each a text of its own in its run's style, appended to out - its family and attributes worked out once
 // for each run and weight, not each glyph (a text area's thousands of glyphs)
@@ -752,17 +755,17 @@ std::string SvgWriter::text(const TextOp& t, const json& l, float zoom)
     if (t.wrap)
         return scaled(z, "<foreignObject x=\"" + svgNum(x) + "\" y=\"" + svgNum(y) + "\" width=\"" + svgNum(bw) + "\" height=\"" + svgNum(bh) + "\"" + s.opa +
                              "><div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"height: 100%; display: flex; flex-direction: column; justify-content: " + flexAlign(t.valign) +
-                             "; font: " + std::to_string(s.weight) + " " + svgNum(size) + "px " + s.family + "; color: " + s.color +
+                             "; font: " + (s.italic ? "italic " : "") + std::to_string(s.weight) + " " + svgNum(size) + "px " + s.family + "; color: " + s.color +
                              "; line-height: 1.35; white-space: pre-line; text-align: " + s.align + "\">" + esc(words) + "</div></foreignObject>");
-    const std::string fontCss = std::to_string(s.weight) + " " + svgNum(size) + "px " + s.css;
+    const std::string fontCss = (s.italic ? "italic " : "") + std::to_string(s.weight) + " " + svgNum(size) + "px " + s.css;
     const std::string shown = fittedText(measure, t.text, words, fontCss, bw);
     const double tx = s.align == "center" ? x + bw / 2 : s.align == "right" ? x + bw : x;
     const char* anchor = s.align == "center" ? "middle" : s.align == "right" ? "end" : "start";
     const double cy = lineBaseline(t.valign, y, bh, size, s.weight, s.css);
     const std::string stretch = l.contains("stretch") && !l["stretch"].is_null() ? " font-stretch=\"" + stretchOf(l["stretch"]) + "\"" : std::string();
     const std::string common = std::string("text-anchor=\"") + anchor + "\" dominant-baseline=\"alphabetic\" style=\"font-optical-sizing:none" + axesStyle(l.value("axes", json())) +
-                               "\" font-family=\"" + s.family + "\" font-size=\"" + svgNum(size) + "\" font-weight=\"" + std::to_string(s.weight) + "\"" + stretch + " fill=\"" + s.color + "\"" +
-                               s.opa;
+                               "\" font-family=\"" + s.family + "\" font-size=\"" + svgNum(size) + "\" font-weight=\"" + std::to_string(s.weight) + "\"" + stretch +
+                               (s.italic ? " font-style=\"italic\"" : "") + " fill=\"" + s.color + "\"" + s.opa;
     if (t.clip)
         return scaled(z, "<svg x=\"" + svgNum(x) + "\" y=\"" + svgNum(y) + "\" width=\"" + svgNum(std::max(0., bw)) + "\" height=\"" + svgNum(bh) + "\" overflow=\"hidden\"><text x=\"" +
                              svgNum(tx - x) + "\" y=\"" + svgNum(cy - y) + "\" " + common + ">" + esc(shown) + "</text></svg>");
