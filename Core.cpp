@@ -4826,7 +4826,6 @@ bool Core::editCommand(const std::string& what, double nowMs)
 
 Core::InputHit Core::inputOf(const Node& n) const
 {
-    if (flag(n.view(), "disabled")) return {};   // (a disabled field: not edited)
     return inputWhere(n, [](const json& l) { return !keyActivated(l); });
 }
 
@@ -4835,9 +4834,10 @@ Core::InputHit Core::editableInputOf(const Node& n) const
     return inputWhere(n, [](const json&) { return true; });
 }
 
-// (its first input layer `takes` accepts)
+// (its first input layer `takes` accepts; none while it is disabled: a disabled field is not edited, by any way in)
 Core::InputHit Core::inputWhere(const Node& n, bool (*takes)(const json& layer)) const
 {
+    if (flag(n.view(), "disabled")) return {};
     const auto ls = n.def->find("layers");   // (read where it is: no copy of a page's layers each time a press is placed)
     for (size_t i = 0; ls != n.def->end() && ls->is_array() && i < ls->size(); ++i)
         if ((*ls)[i].contains("input") && takes((*ls)[i])) return { &n, i };

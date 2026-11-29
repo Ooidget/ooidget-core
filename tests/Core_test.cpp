@@ -1297,6 +1297,21 @@ TEST_CASE("an input activated by key: no press begins it; F2 and the menu key go
     CHECK(t.core.editing());   // (Rename: b's input)
 }
 
+TEST_CASE("a disabled option's input: neither F2 on its list nor its own $edit begins it", "[core][menu][input]")
+{
+    OptionList t;
+    t.def["children"][1]["props"]["disabled"] = true;   // (b, the selected one)
+    t.frame();
+    t.core.focusIn(false);
+    CHECK(!t.core.key(0x71, false, false, false, t.now += 1));
+    CHECK(!t.core.editing());
+    REQUIRE(t.core.contextMenu(70, 10, t.now += 1));   // (its menu still opens; Rename does nothing)
+    t.core.key(0x28, false, false, false, t.now += 1);
+    t.core.key(0x0D, false, false, false, t.now += 1);
+    CHECK(t.core.contextMenuShown().is_null());
+    CHECK(!t.core.editing());
+}
+
 TEST_CASE("positional context supplies fresh receiver coordinates without hover", "[core][input]")
 {
     json child = { { "frame", { { "l", 20 }, { "t", 5 }, { "w", 40 }, { "h", 20 } } },
