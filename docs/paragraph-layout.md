@@ -42,6 +42,16 @@ lines by the core, once, for every runtime. What the core does, and where:
   and its `RunsOp::Line` (units, x, baseline, delta, hyphen) for the JSON draw list's `lines`.
 - **Writers**: native (`OoidgetHost::paintRunsOp`) and the page's SVG (`SvgWrite.cpp`'s `runGlyphs`) draw each glyph at
   its own place, so they draw justified lines with no change of their own.
+- **Given breaks** (`Breaking::Given`, `typeset::given`; 29 Nov 2026): a layer's `breaks` - the UTF-16 units of its text
+  its lines start at, ascending - are its lines, whatever the width: an author that paginates by its own measure (a
+  book reader) keeps its lines exactly, while the core draws, hits and copies them. A start after spaces makes them
+  hang past the line before (not drawn, kept in the text); one inside a word breaks it there; one past a paragraph's
+  end, or not after the last, is passed over. Line feeds still end paragraphs. `Prepared::layout` gives each paragraph
+  its own starts (`givenIn`).
+- **Hang** (`Core::paragraphLines`): a layer's `hang` sets every line that continues a paragraph - broken, not begun by
+  a line feed - that far past the paragraph's own indentation (the advance of the spaces and tabs it begins with,
+  `leadingSpace`): a wrapped listing line stays under its own code. Its place is the line's x for the pointer and the
+  highlight too.
 
 ## The breaking's parameters
 

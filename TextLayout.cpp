@@ -303,6 +303,33 @@ std::vector<Line> TotalFit::chain(uint32_t last) const
     return lines;
 }
 
+// Given: a line from each start to the next - the spaces before a start hanging past its line, as at any space break; a
+// start inside a word breaks it there. Starts outside the paragraph, or not after the one before, are passed over
+std::vector<Line> given(const Paragraph& p, const std::vector<uint32_t>& starts)
+{
+    const auto n = (uint32_t)p.glyphs.size();
+    std::vector<Line> lines;
+    const auto add = [&](uint32_t from, uint32_t to, bool last) {
+        uint32_t end = to;
+        while (end > from && isSpace(p.glyphs[end - 1].ch)) --end;
+        Line l{ 0, from, end, to, end > from ? p.right(end) - p.origin(from) : 0, 0, 0, 0, last ? End::Paragraph : end < to ? End::Space : End::Word };
+        for (uint32_t k = from; k < end; ++k)
+            if (isSpace(p.glyphs[k].ch)) {
+                ++l.spaces;
+                l.glue += p.glyphs[k].advance;
+            }
+        lines.push_back(l);
+    };
+    uint32_t from = 0;
+    for (const uint32_t s : starts) {
+        if (s <= from || s >= n) continue;
+        add(from, s, false);
+        from = s;
+    }
+    add(from, n, true);
+    return lines;
+}
+
 // (each line's delta: justified - every line but its paragraph's last - or wider than the width, its spaces share the
 // difference; shrunk no further than their shrink - an overfull line overflows)
 void setLines(std::vector<Line>& lines, float width, const Options& o)
@@ -319,6 +346,7 @@ std::vector<Line> breakParagraph(const Paragraph& p, float width, const Options&
 {
     assert(!p.breaks.empty() && p.breaks.back().kind == Kind::End);
     std::optional<std::vector<Line>> lines;
+    if (options.breaking == Breaking::Given) lines = given(p, options.starts);
     if (options.breaking == Breaking::Optimal) lines = TotalFit(p, width, options, false).lines();
     if (options.breaking == Breaking::Optimal && !lines) lines = TotalFit(p, width, options, true).lines();   // (TeX's final pass)
     if (!lines) lines = greedy(p, width);   // (the default, and optimal's last resort when the final pass finds nothing)
@@ -533,6 +561,18 @@ Prepared::Entry* Prepared::keptAs(std::vector<Entry>& old, const std::vector<siz
     return nullptr;
 }
 
+namespace {
+// (Given's starts in the text, as one paragraph's - the units from `unit` to its end, `units` long -, from its start)
+Options givenIn(const Options& o, uint32_t unit, uint32_t units)
+{
+    Options own = o;
+    own.starts.clear();
+    for (const uint32_t s : o.starts)
+        if (s > unit && s < unit + units) own.starts.push_back(s - unit);
+    return own;
+}
+}
+
 const std::vector<Line>& Prepared::layout(float width, const Options& options)
 {
     const bool again = width != width_ || !(options == options_);
@@ -541,7 +581,7 @@ const std::vector<Line>& Prepared::layout(float width, const Options& options)
     lines_.clear();
     for (uint32_t i = 0; i < paras_.size(); ++i) {
         Entry& e = paras_[i];
-        if (again || !e.laid) e.lines = breakParagraph(*e.p, width, options);
+        if (again || !e.laid) e.lines = breakParagraph(*e.p, width, options.breaking == Breaking::Given ? givenIn(options, e.unit, (uint32_t)e.p->glyphs.size()) : options);
         e.laid = true;
         for (Line l : e.lines) {
             l.para = i;

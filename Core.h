@@ -302,6 +302,9 @@ public:
         bool operator==(const TextPoint&) const = default;
     };
     json selection() const;   // { anchor, focus }, each { path, layer, offset }; null while nothing is selected
+    // the selection set as selection() gives it - checked against the tree by the next frame, as a drag's is -, or null:
+    // nothing selected, its menu closed (a host's page replaced under it). Throws on a malformed one
+    void select(const json& range);
     std::string selectionText();   // what a copy gives: each layer's selected text, two line feeds between layers
     json contextMenuShown() const { return menu_.toJson(); }   // (the context menu open over the text: its items, active row, box; null)
 

@@ -77,6 +77,26 @@ Options justified()
 const std::string kClassic = "a to well the I of a brave o an in old a tender bright fair seven happy lines";
 }
 
+TEST_CASE("text: given breaks are the lines, whatever the width - spaces before a start hang, a start in a word breaks it", "[text]")
+{
+    Options o;
+    o.breaking = Breaking::Given;
+    // (units: "ab cd" 0-4, a line feed at 5, "efgh" 6-9: starts 3 - after a space -, 8 - inside a word -, 2 - not after
+    //  the one before -, 20 - past the text - and 5 - the line feed's own place, its paragraph's end)
+    o.starts = { 3, 8, 2, 20, 5 };
+    Laid l = layOut({ { "ab cd\nefgh", kEven } }, 1000, o);
+    CHECK(starts(l.lines) == std::vector<uint32_t>{ 0, 3, 6, 8 });
+    REQUIRE(l.lines.size() == 4);
+    CHECK(l.lines[0].end == 2);   // (its space hangs)
+    CHECK(l.lines[0].ending == End::Space);
+    CHECK_THAT(l.lines[0].width, WithinAbs(20, 1e-4));
+    CHECK(l.lines[1].ending == End::Paragraph);
+    CHECK(l.lines[2].ending == End::Word);
+    CHECK(l.lines[2].end == 8);
+    o.starts = {};
+    CHECK(starts(layOut({ { "ab cd\nefgh", kEven } }, 10, o).lines) == std::vector<uint32_t>{ 0, 6 });   // (none: line feeds only)
+}
+
 TEST_CASE("text: a Knuth-Plass paragraph breaks where total fit puts its lines, not first fit", "[text]")
 {
     const Laid greedy = layOut({ { kClassic, kNarrow } }, 250, justified());

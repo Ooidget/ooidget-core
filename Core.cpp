@@ -3912,14 +3912,23 @@ bool selectableLayer(const json& l) { return !l.contains("input") && flag(l, "se
 bool paragraphLayer(const json& l)
 {
     const auto align = l.find("align");
-    return !l.contains("input") && (l.contains("breaking") || (align != l.end() && *align == "justify") || flag(l, "selectable"));
+    return !l.contains("input") && (l.contains("breaking") || l.contains("breaks") || (align != l.end() && *align == "justify") || flag(l, "selectable"));
 }
 // (a paragraph broken at its box's width: one that wraps, gives breaking or is justified - a selectable one that does
-// none of them only at its line feeds, as the text it is would be drawn)
+// none of them only at its line feeds, as the text it is would be drawn -, or where its breaks say)
 bool breaksLines(const json& l)
 {
     const auto align = l.find("align");
-    return flag(l, "wrap") || l.contains("breaking") || (align != l.end() && *align == "justify");
+    return flag(l, "wrap") || l.contains("breaking") || l.contains("breaks") || (align != l.end() && *align == "justify");
+}
+// (a layer's breaks: the UTF-16 units of its text its lines start at - its author's, by its own measure -, ascending)
+static std::vector<uint32_t> givenStarts(const json& l)
+{
+    std::vector<uint32_t> starts;
+    for (const auto& b : l.value("breaks", json::array()))
+        if (b.is_number() && b.get<double>() > 0) starts.push_back(b.get<uint32_t>());
+    std::sort(starts.begin(), starts.end());
+    return starts;
 }
 // a wrapped text's line pitch, in ems, when its layer gives none: the page's wrapped text's (SvgWrite's CSS line-height)
 constexpr float kLinePitch = 1.35f;
@@ -6502,12 +6511,24 @@ void Core::evalSvgLayer(LayerPlan& p, const json& l, DrawOp& head, DrawOps& ops)
     ops.push_back(std::move(head));
 }
 
-// (spans on a line, in its box: evalRuns)
+// (computed runs - runsExpr: as many as the expression gives, each its style and its text, a string, as it is; the
+// definition's runs, written as expressions, are compiled with the script and so are fixed in number)
+static json computedRunTexts(const json& l)
+{
+    json texts = json::array();
+    for (const auto& r : l.value("runs", json::array())) {
+        const auto t = r.is_object() ? r.find("text") : r.end();
+        texts.push_back(r.is_object() && t != r.end() && t->is_string() ? *t : json(""));
+    }
+    return texts;
+}
+
+// (spans on a line, in its box - or the one its boxExpr computes, as a text's: evalRuns)
 void Core::evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     const NodeEval& e = p.e;
-    head.rect = e.boxOf(l.value("box", json::array({ 0, 0, e.w, e.h })));
-    json texts = i < p.text.size() && p.text[i].is_array() ? p.text[i] : json::array();
+    head.rect = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
+    json texts = l.contains("runsExpr") ? computedRunTexts(l) : i < p.text.size() && p.text[i].is_array() ? p.text[i] : json::array();
     head.as = evalRuns(e.n, i, l, head.rect, std::move(texts));
     head.layer = l;
     ops.push_back(std::move(head));
@@ -7069,6 +7090,10 @@ RunsOp Core::evalParagraph(RunsPass& p, const json& texts)
     prepareParagraph(p, texts, kept.prepared);
     typeset::Options o;
     o.breaking = stringAt(p.l, "breaking") == "optimal" ? typeset::Breaking::Optimal : typeset::Breaking::Greedy;   // (any other: greedy, as an unknown align reads as its default)
+    if (p.l.contains("breaks")) {
+        o.breaking = typeset::Breaking::Given;
+        o.starts = givenStarts(p.l);
+    }
     o.justify = stringAt(p.l, "align") == "justify";
     kept.prepared.layout(breaksLines(p.l) ? p.in.w : std::numeric_limits<float>::infinity(), o);
     paragraphLines(p, kept.prepared);
@@ -7171,8 +7196,17 @@ float Core::paragraphTop(const RunsPass& p, size_t lines, float pitch)
     return valign == "bottom" ? p.in.y + p.in.h - height : valign == "middle" ? p.in.y + (p.in.h - height) / 2 : p.in.y;
 }
 
+// (a paragraph's own indentation: the advance of the spaces and tabs it begins with - a hung line starts past it, so a
+// listing's continued line stays under its own code)
+static float leadingSpace(const typeset::Paragraph& para)
+{
+    uint32_t k = 0;
+    while (k < para.glyphs.size() && (para.glyphs[k].ch == L' ' || para.glyphs[k].ch == L'\t')) ++k;
+    return para.right(k);
+}
+
 // (its lines lineHeight x the first run's size apart, placed in the box as one block by valign, each line box centred in
-// its pitch; each line across the box by align, at its width as set)
+// its pitch; each line across the box by align, at its width as set - a line that continues its paragraph past the hang)
 void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
 {
     const auto& lines = prepared.lines();
@@ -7181,10 +7215,13 @@ void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
     const std::string_view align = paragraphAlign(p.l);
     const float top = paragraphTop(p, lines.size(), pitch);
     const bool aLine = lines.size() == 1 && !breaksLines(p.l);   // (selectable, the one line it is without: placed as one)
+    const float hang = p.l.value("hang", 0.f) * p.n.z;
     for (size_t li = 0; li < lines.size(); ++li) {
         const typeset::Line& l = lines[li];
-        const float room = p.in.w - (l.width + l.delta * (float)l.spaces);
-        const float x = aLine && l.next > l.start ? lineOfRunsX(p, prepared, l) : p.in.x + (align == "center" ? room / 2 : align == "right" ? room : 0);
+        const bool continues = li > 0 && lines[li - 1].para == l.para;   // (broken, not begun by a line feed: hung)
+        const float indent = continues && hang ? hang + leadingSpace(prepared.paragraph(l.para)) : 0;
+        const float room = p.in.w - indent - (l.width + l.delta * (float)l.spaces);
+        const float x = aLine && l.next > l.start ? lineOfRunsX(p, prepared, l) : p.in.x + indent + (align == "center" ? room / 2 : align == "right" ? room : 0);
         const float base = top + (float)li * pitch + (pitch - first.m.height) / 2 + first.m.baseline;
         paragraphGlyphs(p, prepared.paragraph(l.para), l, x, base, prepared.unitOf(l.para));
         p.op.lines.push_back({ l.start, l.end, x, base, l.delta, l.ending == typeset::End::Hyphen });
@@ -7254,6 +7291,17 @@ json Core::selection() const
     if (!select_.on) return nullptr;
     const auto point = [](const TextPoint& t) { return json{ { "path", t.path }, { "layer", t.layer }, { "offset", t.offset } }; };
     return { { "anchor", point(select_.anchor) }, { "focus", point(select_.focus) } };
+}
+
+void Core::select(const json& range)
+{
+    if (range.is_null()) {
+        dropSelection();
+        menu_.close();
+        return;
+    }
+    const auto point = [](const json& t) { return TextPoint{ t.at("path").get<std::string>(), t.at("layer").get<size_t>(), t.at("offset").get<uint32_t>() }; };
+    setSelection(point(range.at("anchor")), point(range.at("focus")));
 }
 
 // (a selectable layer of an instance that is no control - one that takes a press itself: its text is the control's -, laid

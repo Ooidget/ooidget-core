@@ -86,11 +86,13 @@ struct Paragraph {
     bool stop(uint32_t k) const { return k == 0 || k >= bytes.size() || bytes[k] != bytes[k - 1]; }
 };
 
-enum class Breaking : uint8_t { Greedy, Optimal };
+// Given: at the units the caller names (starts) - a paginator's lines, broken by its own measure, kept exactly
+enum class Breaking : uint8_t { Greedy, Optimal, Given };
 
 // How a paragraph is broken and set: layers.md's parameters, TeX's defaults
 struct Options {
     Breaking breaking = Breaking::Greedy;
+    std::vector<uint32_t> starts;   // (Given's: the units lines start at, ascending - a paragraph's own, from its start)
     bool justify = false;
     double stretch = .5, shrink = 1. / 3;   // (a space's glue: fractions of its advance)
     double tolerance = 200;   // (a feasible line's greatest badness, 100 |r|^3)

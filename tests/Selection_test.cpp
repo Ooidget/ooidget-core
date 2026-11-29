@@ -232,6 +232,68 @@ TEST_CASE("selection: Ctrl or Command with A selects all the root's selectable t
     CHECK(r.clip == "hello world\n\nsecond line here");
 }
 
+TEST_CASE("selection: computed runs (runsExpr) bring their own texts, as many as computed; selected and copied as written", "[core][selection]")
+{
+    // (a page's block: its lines broken by its author, each run its own style - the count the state's, not the definition's)
+    const json runs = { { "runs", json::array() },
+                        { "runsExpr", "s.parts.map((t, i) => ({ text: t, weight: i % 2 ? 700 : 400 }))" },
+                        { "boxExpr", "[10, 0, 190, 60]" },   // (a runs layer's computed box, as a text's)
+                        { "align", "left" },
+                        { "selectable", true } };
+    Page p = page({ { "layers", json::array({ runs }) }, { "state", { { "parts", { "hello ", "bold", " world\nnext", " line" } } } } });
+    Reader r(p);
+    const auto drawn = drawnRuns(r.frame());
+    REQUIRE(drawn.size() == 1);
+    CHECK(drawn[0].texts.size() == 4);
+    CHECK(drawn[0].lines.size() == 2);   // (only its line feed breaks it)
+    CHECK(drawn[0].lines[0].x == Catch::Approx(10));
+    CHECK(r.key(kA, false, true));
+    CHECK(r.key(kC, false, true));
+    CHECK(r.clip == "hello bold world\nnext line");
+}
+
+TEST_CASE("selection: breaks given by the layer are its lines, soft - copied as written -, and hang continues them past the paragraph's indentation", "[core][selection]")
+{
+    // (units: 4 spaces, "ab" 4-5, a space, "cd" 7-8, a space, "ef" 10-11; then a line feed and "xy" - not hung)
+    const json t = text("    ab cd ef\nxy", 0, 0, 200, 80, { { "breaks", { 7, 10 } }, { "hang", 20 } });
+    Reader r(page({ { "layers", json::array({ t }) } }));
+    const auto drawn = drawnRuns(r.frame());
+    REQUIRE(drawn.size() == 1);
+    REQUIRE(drawn[0].lines.size() == 4);
+    CHECK(drawn[0].lines[0].x == Catch::Approx(0));
+    CHECK(drawn[0].lines[1].x == Catch::Approx(20 + 40));   // (the hang past its four spaces)
+    CHECK(drawn[0].lines[1].start == 7);
+    CHECK(drawn[0].lines[2].x == Catch::Approx(60));
+    CHECK(drawn[0].lines[3].x == Catch::Approx(0));   // (after a line feed: a paragraph of its own)
+    CHECK(r.key(kA, false, true));
+    CHECK(r.key(kC, false, true));
+    CHECK(r.clip == "    ab cd ef\nxy");
+    // (hit where drawn: the hung line's first glyph, c, is at 60)
+    r.drag(61, kPitch * 1.5f, 79, kPitch * 1.5f);
+    CHECK(r.c.selectionText() == "cd");
+}
+
+TEST_CASE("selection: set by the host as selection() gives it, checked by the next frame; null clears it and its menu", "[core][selection]")
+{
+    Reader r(page());
+    r.c.select({ { "anchor", r.point(0, 6) }, { "focus", r.point(1, 6) } });
+    r.frame();
+    CHECK(r.c.selection() == json{ { "anchor", r.point(0, 6) }, { "focus", r.point(1, 6) } });
+    CHECK(r.c.selectionText() == "world\n\nsecond");
+    r.c.contextMenu(75, 10, r.now += 1);   // (on "world": the selection's)
+    r.frame();
+    CHECK_FALSE(r.c.contextMenuShown().is_null());
+    CHECK_FALSE(r.c.selection().is_null());
+    r.c.select(nullptr);
+    r.frame();
+    CHECK(r.c.selection().is_null());
+    CHECK(r.c.contextMenuShown().is_null());
+    r.c.select({ { "anchor", r.point(0, 0, "9") }, { "focus", r.point(0, 2, "9") } });   // (no such instance: dropped by the frame)
+    r.frame();
+    CHECK(r.c.selection().is_null());
+    CHECK_THROWS(r.c.select(json{ { "anchor", 1 } }));
+}
+
 TEST_CASE("selection: a press where no selectable text is clears it, and goes to the parts", "[core][selection]")
 {
     Reader r(page());
