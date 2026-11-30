@@ -857,9 +857,14 @@ std::string SvgWriter::assetUrl(const std::string& name) const
     return assetBase + name;
 }
 
-std::string SvgWriter::image(const ImageOp& i, const Rect& r)
+std::string SvgWriter::image(const ImageOp& i, const Rect& r, const std::string& id)
 {
     if (i.name.empty()) return {};
+    if (!i.outline.empty()) {   // (rounded: clipped to its outline, the same points the window fills)
+        ImageOp square = i;
+        square.outline.clear();
+        return "<clipPath id=\"" + id + "i\"><path d=\"" + svgPathD(i.outline) + "\"/></clipPath><g clip-path=\"url(#" + id + "i)\">" + image(square, r, id) + "</g>";
+    }
     const std::string a = i.opacity != 1 ? " opacity=\"" + svgNum(i.opacity) + "\"" : std::string(), href = attr(assetUrl(i.name));
     const std::string place = "x=\"" + svgNum(r.x) + "\" y=\"" + svgNum(r.y) + "\" width=\"" + svgNum(r.w) + "\" height=\"" + svgNum(r.h) + "\" ";
     const std::string fit = i.fit == "contain" ? "xMidYMid meet" : i.fit == "cover" ? "xMidYMid slice" : "none";   // (CSS object-fit, as SVG has it)
@@ -1120,7 +1125,7 @@ std::string SvgWriter::opBody(const DrawOp& op, const DrawNode& n, const std::st
     if (const auto* s = std::get_if<ShapeOp>(&op.as)) return shape(*s, id);
     if (const auto* t = std::get_if<TextOp>(&op.as)) return text(*t, op.layer, n.zoom);
     if (const auto* r = std::get_if<RunsOp>(&op.as)) return runs(*r, n.zoom);
-    if (const auto* i = std::get_if<ImageOp>(&op.as)) return image(*i, op.rect);
+    if (const auto* i = std::get_if<ImageOp>(&op.as)) return image(*i, op.rect, id);
     if (const auto* v = std::get_if<SvgOp>(&op.as)) return svg(*v, op.rect, id);
     if (const auto* g = std::get_if<GroupOp>(&op.as)) return g->node ? nodeMarkup(*g->node, id + "g", hosts) : std::string();
     const auto* h = std::get_if<HostOp>(&op.as);

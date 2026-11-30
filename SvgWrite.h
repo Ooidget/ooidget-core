@@ -107,7 +107,7 @@ private:
     double lineBaseline(TextOp::VAlign valign, double y, double bh, double size, int weight, const std::string& css);
     std::string runs(const RunsOp&, float zoom);
     std::string svg(const SvgOp&, const Rect&, const std::string& id);
-    std::string image(const ImageOp&, const Rect&);
+    std::string image(const ImageOp&, const Rect&, const std::string& id);
 };
 std::string svgPaintCalls(const nlohmann::json& calls, const std::string& id, const SvgWriter& writer);
 

@@ -4567,6 +4567,36 @@ TEST_CASE("scrolled whole pixels, a list's rows are kept as built and moved - dr
     CHECK(parting(placesOf(half), placesOf(t.fresh(10.5))) == "");
 }
 
+// (each image op's outline of a node and its kids, in drawing order)
+static void outlinesOf(const ooidget::DrawNode& n, std::vector<std::vector<float>>& out)
+{
+    if (n.body)
+        for (const auto& s : *n.body)
+            for (const auto& op : *s.ops)
+                if (const auto* i = std::get_if<ooidget::ImageOp>(&op.as)) out.push_back(i->outline);
+    for (const auto& k : n.kids) outlinesOf(k, out);
+}
+
+TEST_CASE("scrolled: a moved row's rounded picture is clipped where it is drawn", "[core][scroll][image]")
+{
+    Scrolled t(R"J([{"image":"a.png","box":[4,2,92,16],"radius":6}])J");
+    Core c;
+    for (int i = 0; i < 3; ++i) t.at(c, 0);
+    const size_t built = c.subtreesBuilt;
+    std::vector<std::vector<float>> moved, fresh;
+    outlinesOf(t.at(c, 10).roots.at(0), moved);
+    CHECK(c.subtreesBuilt - built <= 2);   // (the rows kept as built, and moved)
+    outlinesOf(t.fresh(10).roots.at(0), fresh);
+    REQUIRE(!fresh.empty());
+    REQUIRE(moved.size() == fresh.size());
+    for (size_t k = 0; k < moved.size(); ++k) {
+        CAPTURE(k);
+        REQUIRE(moved[k].size() == fresh[k].size());
+        // (a point moved and one made there differ by a float's rounding)
+        for (size_t i = 0; i < moved[k].size(); ++i) CHECK(moved[k][i] == Catch::Approx(fresh[k][i]).margin(1e-3));
+    }
+}
+
 TEST_CASE("scrolled at any scale - 1, 1.25, 1.5, 2 -, back and forth and past the top: drawn where a fresh layout draws them", "[core][scroll]")
 {
     Scrolled t(kRowLayers);
@@ -4901,6 +4931,62 @@ TEST_CASE("the page's writer: runs at their opacity, an image fitted as its fit 
             op.as = ooidget::ImageOp{ "p.png", 0, frames, 1, fit };
             CHECK(pageMarkup(op).find(std::string("preserveAspectRatio=\"") + aspect + "\"") != std::string::npos);
         }
+    }
+}
+
+// layers.md's image radius: a rect's, rounding the layer's box - a number or each corner's, computed too.
+TEST_CASE("layers: an image's radius rounds its box, in the draw list and in its outline on screen", "[core][layers][image]")
+{
+    const json def = json::parse(R"J({ "size": [100, 100], "state": { "r": 8 }, "layers": [
+        { "image": "a.png", "box": [10, 20, 40, 30], "radius": 6 },
+        { "image": "a.png", "box": [0, 0, 40, 20], "radius": [8, 0, 0, 0] },
+        { "image": "a.png", "box": [0, 0, 40, 20], "radiusExpr": "s.r" },
+        { "image": "a.png", "box": [0, 0, 40, 20] },
+        { "image": "a.png", "box": [0, 0, 40, 20], "radius": 0 } ] })J");
+    Headless t(def, 200, 200);
+    const ooidget::Frame f = t.frame(2);
+    const json ops = ooidget::toJson(f)["ops"];
+    REQUIRE(ops.size() == 5);
+    CHECK(ops[0]["radius"] == 6);
+    CHECK(ops[1]["radius"] == json::array({ 8, 0, 0, 0 }));
+    CHECK(ops[2]["radius"] == 8);
+    CHECK(ops[3]["radius"] == 0);
+    std::vector<const ooidget::ImageOp*> images;
+    for (const auto& s : *f.roots.at(0).body)
+        for (const auto& op : *s.ops) images.push_back(&std::get<ooidget::ImageOp>(op.as));
+    REQUIRE(images.size() == 5);
+    CHECK(images[3]->outline.empty());   // (square: nothing to clip to)
+    CHECK(images[4]->outline.empty());
+    // (on screen, at zoom 2: the box [20, 40, 80, 60], its corner cut by a quarter circle of radius 12)
+    const auto& o = images[0]->outline;
+    REQUIRE(o.size() >= 8);
+    float left = o[0], right = o[0], nearest = 1e9f;
+    for (size_t i = 0; i + 1 < o.size(); i += 2) {
+        left = std::min(left, o[i]);
+        right = std::max(right, o[i]);
+        nearest = std::min(nearest, std::hypot(o[i] - 20, o[i + 1] - 40));
+    }
+    CHECK(left == Catch::Approx(20));
+    CHECK(right == Catch::Approx(100));
+    CHECK(nearest == Catch::Approx(12 * (std::sqrt(2.f) - 1)));
+    CHECK(t.core.error.empty());
+}
+
+TEST_CASE("the page's writer: a rounded image is clipped to its outline, a square one left as it is", "[core][svg][image]")
+{
+    ooidget::DrawOp op;
+    op.rect = { 0, 0, 40, 20 };
+    ooidget::ImageOp image{ "p.png" };
+    op.as = image;
+    CHECK(pageMarkup(op).find("clip") == std::string::npos);
+    image.outline = { 4, 0, 40, 0, 40, 20, 0, 20, 0, 4 };
+    for (const int frames : { 1, 4 }) {
+        CAPTURE(frames);
+        image.frames = frames;
+        op.as = image;
+        const std::string m = pageMarkup(op);
+        CHECK(m.find("<clipPath id=\"xi\"><path d=\"M4 0L40 0L40 20L0 20L0 4Z\"/></clipPath><g clip-path=\"url(#xi)\">") == 0);
+        CHECK(m.rfind("</g>") == m.size() - 4);
     }
 }
 

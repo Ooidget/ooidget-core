@@ -1894,6 +1894,13 @@ void moveRect(Rect& r, float dx, float dy)
     r.x += dx;
     r.y += dy;
 }
+void moveOutline(std::vector<float>& xy, float dx, float dy)
+{
+    for (size_t i = 0; i + 1 < xy.size(); i += 2) {
+        xy[i] += dx;
+        xy[i + 1] += dy;
+    }
+}
 void moveNode(DrawNode& n, float dx, float dy);
 void moveOp(DrawOp& op, float dx, float dy)
 {
@@ -1901,11 +1908,9 @@ void moveOp(DrawOp& op, float dx, float dy)
     if (auto* s = std::get_if<ShapeOp>(&op.as)) {
         moveRect(s->box, dx, dy);
         moveRect(s->clip, dx, dy);
-        for (size_t i = 0; i + 1 < s->outline.size(); i += 2) {
-            s->outline[i] += dx;
-            s->outline[i + 1] += dy;
-        }
-    } else if (auto* t = std::get_if<TextOp>(&op.as)) moveRect(t->box, dx, dy);
+        moveOutline(s->outline, dx, dy);
+    } else if (auto* i = std::get_if<ImageOp>(&op.as)) moveOutline(i->outline, dx, dy);
+    else if (auto* t = std::get_if<TextOp>(&op.as)) moveRect(t->box, dx, dy);
     else if (auto* r = std::get_if<RunsOp>(&op.as)) {
         for (auto& g : r->glyphs) moveRect(g.at, dx, dy);
         for (auto& f : r->fills) moveRect(f.r, dx, dy);
@@ -1918,7 +1923,7 @@ void moveOp(DrawOp& op, float dx, float dy)
         auto moved = std::make_shared<DrawNode>(*g->node);
         moveNode(*moved, dx, dy);
         g->node = std::move(moved);
-    }   // (an SVG's texts, an image, the host's ops: placed by the op's rect)
+    }   // (an SVG's texts, the host's ops: placed by the op's rect)
 }
 DrawSegments movedSegments(const DrawSegments& segs, float dx, float dy)
 {
@@ -6476,6 +6481,21 @@ static std::string stateNamed(const json& nv, std::string name)
     return u.is_string() ? u.get<std::string>() : std::string();
 }
 
+// (a box's corners rounded as a rect's are, on screen - the box of at zoom z, its radii in design units; empty when every
+// corner is square)
+static Pts roundedBox(const Rect& at, float z, const json& radius)
+{
+    namespace corners = ooidget_ui::corners;
+    const auto radii = corners::radiiOf(radius);
+    if (std::all_of(radii.begin(), radii.end(), [](float r) { return r <= 0; })) return {};
+    Pts p = corners::outline(at.w / z, at.h / z, radii, corners::Kind::Round, 0);
+    for (size_t i = 0; i + 1 < p.size(); i += 2) {
+        p[i] = at.x + p[i] * z;
+        p[i + 1] = at.y + p[i + 1] * z;
+    }
+    return p;
+}
+
 // (an asset's picture in its box: a front's plate, a part's frame - its name, or the state's "$key"; a filmstrip's the frame
 // its "frameBy" key's value 0..1 picks, the nearest)
 void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
@@ -6491,7 +6511,8 @@ void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, D
     }
     head.rect = at;
     const std::string_view fit = stringAt(l, "fit");   // (layers.md's three; any other, the default)
-    head.as = ImageOp{ name, frame, frames, layerOpacity(l), std::string(fit == "contain" || fit == "cover" ? fit : "fill") };
+    const json radius = l.value("radius", json(0));
+    head.as = ImageOp{ name, frame, frames, layerOpacity(l), std::string(fit == "contain" || fit == "cover" ? fit : "fill"), radius, roundedBox(at, e.n.z, radius) };
     ops.push_back(std::move(head));
     drawn_.push_back({ e.n.path, (int)i, at, "image " + name });
 }
@@ -8346,7 +8367,14 @@ void opJson(const DrawOp& op, OpsOut& o)
     else if (const auto* t = std::get_if<TextOp>(&op.as)) o.out.push_back(textJson(*t, l, n));
     else if (const auto* r = std::get_if<RunsOp>(&op.as)) o.out.push_back(runsOpJson(op, *r, n));
     else if (const auto* i = std::get_if<ImageOp>(&op.as))
-        o.out.push_back({ { "op", "image" }, { "rect", rectIn(op.rect, n) }, { "name", i->name }, { "frame", i->frame }, { "frames", i->frames }, { "opacity", i->opacity }, { "fit", i->fit } });
+        o.out.push_back({ { "op", "image" },
+                          { "rect", rectIn(op.rect, n) },
+                          { "name", i->name },
+                          { "frame", i->frame },
+                          { "frames", i->frames },
+                          { "opacity", i->opacity },
+                          { "fit", i->fit },
+                          { "radius", i->radius } });
     else if (const auto* v = std::get_if<SvgOp>(&op.as)) o.out.push_back(svgJson(op, *v, o));
     else if (const auto* h = std::get_if<HostOp>(&op.as)) o.out.push_back(hostJson(op, *h, n));
     else if (const auto* g = std::get_if<GroupOp>(&op.as)) o.out.push_back(nodeJson(*g->node, &n.rect, n.zoom, g->component));

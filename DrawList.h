@@ -82,6 +82,8 @@ struct ImageOp {
     int frame = 0, frames = 1;
     float opacity = 1;
     std::string fit = "fill";   // (layers.md's: CSS object-fit, "fill", "contain" or "cover")
+    nlohmann::json radius = 0;   // (its box's corner radii as the layer gives them, in design units: a rect's)
+    std::vector<float> outline;   // (that box rounded, on screen: what the picture is clipped to; empty: square, not clipped)
 };
 // An SVG document drawn in `rect` at (w, h) units, and the text taken out of it for a text renderer to place.
 struct SvgOp {
