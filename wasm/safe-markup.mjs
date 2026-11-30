@@ -22,13 +22,24 @@ export function safeAttribute (name, value, element = '') {
     (on === 'image' && address.startsWith('data:image/svg+xml'))
 }
 
+// A style is set through the element's style object: a page whose policy refuses inline styles refuses the attribute,
+// not that.
 export function setAttribute (element, name, value) {
-  if (safeAttribute(name, value, element.localName)) element.setAttribute(name, value)
+  if (name === 'style') element.style.cssText = value
+  else if (safeAttribute(name, value, element.localName)) element.setAttribute(name, value)
 }
+
+// (markup's style attributes named apart, so the policy sees none as it is read, then set as setAttribute sets one. Their
+// names alone, within tags: the words between tags and every value are as they are)
+const STYLE_APART = 'data-oo-style'
+const TAG = /<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'"<>])*>/g
+const VALUE_OR_STYLE = /(=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))|(?<![^\s/"'])style(?![^\s/=>])/gi
+const stylesApart = markup => markup.replace(TAG, tag => tag.replace(VALUE_OR_STYLE, (found, value) => value ?? STYLE_APART))
 
 // every element under holder checked, the deepest first. Read through the DOM's own accessors: a <form>'s controls can
 // be named "children", "attributes" or "replaceWith" and stand in front of them
 function scrub (holder) {
+  const styled = []
   const own = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get
   const view = holder.ownerDocument.defaultView || globalThis, E = view.Element.prototype
   const nameOf = own(E, 'localName'), childrenOf = own(E, 'children'), attributesOf = own(E, 'attributes')
@@ -39,9 +50,14 @@ function scrub (holder) {
       stand.append(...childrenOf.call(element))
       E.replaceWith.call(element, stand)
     } else {
-      for (const a of [...attributesOf.call(element)]) if (!safeAttribute(a.name, a.value, name)) E.removeAttributeNode.call(element, a)
+      for (const a of [...attributesOf.call(element)]) {
+        if (a.name !== STYLE_APART && safeAttribute(a.name, a.value, name)) continue
+        E.removeAttributeNode.call(element, a)
+        if (a.name === STYLE_APART) styled.push([element, a.value])
+      }
     }
   }
+  return styled
 }
 
 // (a document of its own, with no window: what is read there loads and runs nothing)
@@ -51,7 +67,9 @@ let inert = null
 export function setMarkup (element, markup) {
   inert ||= element.ownerDocument.implementation.createHTMLDocument('')
   const holder = inert.createElementNS(SVG, 'svg')
-  holder.innerHTML = markup
-  scrub(holder)
+  holder.innerHTML = stylesApart(markup)
+  const styled = scrub(holder)
   element.replaceChildren(...holder.childNodes)
+  // (once the page's: a style object of the reading document's is not the page's to set)
+  for (const [made, style] of styled) setAttribute(made, 'style', style)
 }

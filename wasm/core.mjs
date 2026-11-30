@@ -35,10 +35,7 @@ export function browserMeasure () {
     },
     ink (unit, size, bold) {
       const css = fontOf(size, bold), key = css + stretch + '|' + unit; let m = inks.get(key)
-      if (!m) {
-        set(css); const t = ctx.measureText(String.fromCharCode(unit))
-        m = [-t.actualBoundingBoxLeft, t.actualBoundingBoxRight, t.width]; inks.set(key, m)
-      }
+      if (!m) { set(css); m = unitInk(ctx, unit); inks.set(key, m) }
       return m
     },
     textWidth (css, text) { plain.font = css; return plain.measureText(text).width },
@@ -55,6 +52,19 @@ export function browserMeasure () {
     clipboardSet (text) { globalThis.navigator?.clipboard?.writeText(text).catch(() => {}) },
     clear () { inks.clear(); lines.clear(); below.clear(); boxes.clear() }   // (fonts loaded: what was asked of the fallback no longer holds)
   }
+}
+
+// A UTF-16 unit's ink and advance in the context's face. The core measures each unit on its own, and draws a surrogate
+// pair as its one character: half of a pair measured alone is the width of the replacement character, which left a gap
+// after each emoji typed. So each half is half an emoji - the characters past the basic plane that a page's text most has,
+// all of one width in a face; another such character is set at that width too.
+function unitInk (ctx, unit) {
+  if (unit >= 0xD800 && unit <= 0xDFFF) {
+    const half = ctx.measureText('\u{1F642}').width / 2
+    return [0, half, half]
+  }
+  const t = ctx.measureText(String.fromCharCode(unit))
+  return [-t.actualBoundingBoxLeft, t.actualBoundingBoxRight, t.width]
 }
 
 // field(field, w, h, density, landed): a procedural field's picture made by the page (effects.md, Field) - its URL, or '' while it

@@ -51,10 +51,10 @@ struct Embed : Core {
     void setTokens(const json& in)
     {
         if (!in.is_object()) return;
+        tokensChanging();
         if (in.contains("tokens")) hostTokens = in["tokens"];
         if (in.contains("themes")) activeThemes = in["themes"].get<std::vector<std::string>>();
         applyTokenSets();
-        forget();
     }
 
     bool paste(const std::string& text, double t)

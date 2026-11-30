@@ -3368,7 +3368,8 @@ bool Core::definitionsHeld(const json& widget)
     return held;
 }
 
-// (a new definition - or new tokens: the state it starts with, what it had kept where it still has those keys)
+// (a new definition - or new tokens: the state it starts with, what it had kept where it still has those keys; the
+// widget the same, only the tokens new, or never laid out: all of it, a member the host or a handler added too)
 void Core::newDefinition(const json& widget, uint64_t h)
 {
     releaseInputs();
@@ -3377,10 +3378,11 @@ void Core::newDefinition(const json& widget, uint64_t h)
     def_ = plainDef(widget, rootScope) ? widget : preparedDef(widget, rootScope);
     trees_.clear();   // (the others' trees: of the definition gone)
     json s = def_.value("state", json::object());
-    const bool first = !root_.def;   // (never laid out: what the host set before it is all kept)
+    const bool all = !root_.def || versionedHash_ == definedWidgetHash_;
+    definedWidgetHash_ = versionedHash_;
     if (state.is_object())
         for (const auto& [k, v] : state.items())
-            if (first || s.contains(k) || k == "#children") s[k] = v;
+            if (all || s.contains(k) || k == "#children") s[k] = v;
     state = s;
     stateReplaced();
 }
@@ -3401,6 +3403,29 @@ void Core::mergeDefaults()
             stateChanged(d.key());
         }
     }
+}
+
+// (the widget a frame is of: its tokens and definitions taken, the state it starts with in place - whether the
+// definitions are the last frame's, and the time its hashing took)
+bool Core::holdWidget(const json& widget, const Resolve& resolve, double& hashMs)
+{
+    const uint64_t th = refreshTokens();
+    setResolver(resolve);
+    const double begun = clockMs();
+    const bool held = definitionsHeld(widget);
+    const uint64_t h = hashMix(versionedHash_, th);
+    hashMs = clockMs() - begun;
+    if (h != defHash_) newDefinition(widget, h);
+    // (not walked for the defaults while a reporting host's state holds them all: nothing erased since they were merged)
+    else if (state.is_object() && !(defaultsHeld_ && reportsChanges && !walkWhole_)) mergeDefaults();
+    defaultsHeld_ = state.is_object();
+    return held;
+}
+
+void Core::startState(const json& widget, const Resolve& resolve)
+{
+    double hashMs = 0;
+    holdWidget(widget, resolve, hashMs);
 }
 
 // (an app, or anything that says how it adapts: as big as its area, laid out in it)
@@ -3498,16 +3523,8 @@ void Core::layoutAt(const json& widget, Rect area, const Resolve& resolve, float
 {
     OOIDGET_UI_TRACE("core.layoutAt");
     now_ = nowMs;
-    const uint64_t th = refreshTokens();
-    setResolver(resolve);
-    const double th0 = clockMs();
-    const bool held = definitionsHeld(widget);
-    const uint64_t h = hashMix(versionedHash_, th);
-    const double hashMs = clockMs() - th0;
-    if (h != defHash_) newDefinition(widget, h);
-    // (not walked for the defaults while a reporting host's state holds them all: nothing erased since they were merged)
-    else if (state.is_object() && !(defaultsHeld_ && reportsChanges && !walkWhole_)) mergeDefaults();
-    defaultsHeld_ = state.is_object();
+    double hashMs = 0;
+    const bool held = holdWidget(widget, resolve, hashMs);
     area_ = area;
     const RootFit f = rootFit(area, zoom);
     stepGlide(f, nowMs);
@@ -3516,7 +3533,7 @@ void Core::layoutAt(const json& widget, Rect area, const Resolve& resolve, float
     parts_ = {};
     parts_.hash = hashMs;
     drawn_.clear();
-    holdDefinitions(held, h);
+    holdDefinitions(held, defHash_);
     const double tb = clockMs();
     buildTree(box, f.z);
     if (settleFocus()) buildTree(box, f.z);   // (what an overlay did on coming into being: in this frame, not the next)
@@ -3702,8 +3719,8 @@ void Core::noteClick(float x, float y)
     lastClickY_ = y;
 }
 
-// (a press while editing: on the field, the caret there - a second click soon after selects it all - and taken; elsewhere,
-// what was typed set and the press goes on)
+// (a press while editing: on the field, the caret there - a second click soon after selects it all; with Shift, free
+// text's selection extended to it - and taken; elsewhere, what was typed set and the press goes on)
 bool Core::pressWhileEditing(float x, float y)
 {
     const Node* on = at(x, y);
@@ -3711,7 +3728,8 @@ bool Core::pressWhileEditing(float x, float y)
         endEdit(true);
         return false;
     }
-    const bool twice = now_ - lastClick_ < 400 && std::abs(x - lastClickX_) <= 4 && std::abs(y - lastClickY_) <= 4;   // (as Windows counts one: SM_CXDOUBLECLK)
+    const bool extends = shiftHeld && edit_.free;   // (Shift with a press: the selection, from its anchor to there)
+    const bool twice = !extends && now_ - lastClick_ < 400 && std::abs(x - lastClickX_) <= 4 && std::abs(y - lastClickY_) <= 4;   // (as Windows counts one: SM_CXDOUBLECLK)
     noteClick(x, y);
     if (twice && edit_.multiline) selectWord();   // (a text area's: the word clicked, not all its text)
     else if (twice) {
@@ -3719,7 +3737,7 @@ bool Core::pressWhileEditing(float x, float y)
         edit_.caret = (int)edit_.text.size();
     } else {
         placeCaret(x, y);
-        edit_.anchor = edit_.caret;
+        if (!extends) edit_.anchor = edit_.caret;
         edit_.selecting = true;
     }
     edit_.since = now_;

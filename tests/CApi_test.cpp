@@ -112,10 +112,13 @@ TEST_CASE("C API: the text selection read, set and cleared as the host asks", "[
     oo_widget_frame(w, 120, 20, 1, 1, 16);
     CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION)) == "null");
 
-    // (the tree dropped, as new tokens do: asked again before the next frame)
+    // (new tokens keep it: asked before the frame in them, and after)
     REQUIRE(oo_widget_select(w, ello) == 1);
-    oo_widget_tokens(w, R"({ "tokens": {} })");
-    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)).empty());
+    oo_widget_frame(w, 120, 20, 1, 1, 32);
+    oo_widget_tokens(w, R"({ "tokens": { "selection": "#ff0000" } })");
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)) == "ello");
+    oo_widget_frame(w, 120, 20, 1, 1, 48);
+    CHECK(std::string(oo_widget_get(w, OO_GET_SELECTION_TEXT)) == "ello");
 
     CHECK(oo_widget_select(nullptr, ello) == 0);
     CHECK(std::string(oo_widget_get(nullptr, OO_GET_SELECTION)).empty());
@@ -146,6 +149,58 @@ TEST_CASE("C API: a part's $menu is the host's command, or drawn and answered by
     CHECK(json::parse(oo_widget_get(w, OO_GET_STATE))["picked"] == "drop");
     oo_widget_draws_menus(nullptr, 1);
     CHECK(std::string(oo_last_error()) == "no widget");
+    oo_widget_free(w);
+    oo_document_free(doc);
+}
+
+TEST_CASE("C API: a change of themes keeps the edit under way", "[capi]")
+{
+    OoDocument* doc = oo_document_new(R"J({ "tokens": {
+        "light": { "ink": { "$type": "color", "$value": "#111111" } }, "night": { "ink": { "$type": "color", "$value": "#eeeeee" } },
+        "$themes": [{ "name": "light", "selectedTokenSets": { "light": "enabled" } }, { "name": "dark", "selectedTokenSets": { "night": "enabled" } }],
+        "$metadata": { "activeThemes": ["light"] } },
+      "components": { "field": { "widget": { "size": [200, 20], "state": { "name": "" },
+        "layers": [ { "text": "s.name", "box": [0, 0, 200, 20], "color": "{ink}",
+          "input": { "text": true, "value": "s.name", "commit": "({ name: v })" } } ] } } } })J");
+    REQUIRE(doc);
+    OoWidget* w = oo_widget_new(doc, "field");
+    REQUIRE(w);
+    const auto frame = [&](double now) { return std::string(oo_widget_frame(w, 200, 20, 1, 1, now)); };
+    const auto typed = [&](char c, double now) { return oo_widget_char(w, (unsigned)c, now); };
+    CHECK(frame(0).find("#111111") != std::string::npos);
+    oo_widget_pointer(w, OO_POINTER_DOWN, 100, 10, 1);
+    oo_widget_pointer(w, OO_POINTER_UP, 100, 10, 2);
+    frame(3);
+    REQUIRE(typed('a', 4));
+    oo_widget_tokens(w, R"({ "themes": ["dark"] })");
+    CHECK(typed('b', 5));   // (before the frame in the new tokens)
+    CHECK(frame(6).find("#eeeeee") != std::string::npos);
+    CHECK(typed('c', 7));
+    // (left with no frame since the themes: the commit still lands)
+    oo_widget_tokens(w, R"({ "themes": ["light"] })");
+    oo_widget_focus_out(w);
+    CHECK(json::parse(oo_widget_get(w, OO_GET_STATE))["name"] == "abc");
+    oo_widget_free(w);
+    oo_document_free(doc);
+}
+
+TEST_CASE("C API: a change of themes keeps all the root's state, members its definition does not start with too", "[capi]")
+{
+    OoDocument* doc = oo_document_new(R"J({ "tokens": {
+        "light": { "ink": { "$type": "color", "$value": "#111111" } }, "night": { "ink": { "$type": "color", "$value": "#eeeeee" } },
+        "$themes": [{ "name": "light", "selectedTokenSets": { "light": "enabled" } }, { "name": "dark", "selectedTokenSets": { "night": "enabled" } }],
+        "$metadata": { "activeThemes": ["light"] } },
+      "components": { "page": { "widget": { "size": [20, 20], "state": { "n": 1 },
+        "layers": [ { "shape": "rect", "effects": [ { "type": "fill", "color": "{ink}" } ] } ] } } } })J");
+    REQUIRE(doc);
+    OoWidget* w = oo_widget_new(doc, "page");
+    REQUIRE(w);
+    oo_widget_frame(w, 20, 20, 1, 1, 0);
+    oo_widget_patch(w, R"({ "n": 2, "key": "k" })");
+    oo_widget_frame(w, 20, 20, 1, 1, 16);
+    oo_widget_tokens(w, R"({ "themes": ["dark"] })");
+    CHECK(std::string(oo_widget_frame(w, 20, 20, 1, 1, 32)).find("#eeeeee") != std::string::npos);
+    CHECK(json::parse(oo_widget_get(w, OO_GET_STATE)) == json{ { "n", 2 }, { "key", "k" } });
     oo_widget_free(w);
     oo_document_free(doc);
 }

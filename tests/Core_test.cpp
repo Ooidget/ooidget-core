@@ -4,6 +4,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include "Core.h"
+#include "SchemaCheck.h"
 #include "ProjectSources.h"
 #include "SpacingAudit.h"
 #include "CoreDetail.h"
@@ -4974,4 +4975,35 @@ TEST_CASE("layers: a computed box places an image, a slot, a primitive, a used c
         for (int i = 0; i < 4; ++i) CHECK(ops[(size_t)i]["rect"] == json::array({ x, i + 1.f, 20.f, 30.f }));
         for (int i = 4; i < 6; ++i) CHECK(ops[(size_t)i]["svg"].get<std::string>().find("translate(" + std::to_string((int)x) + " " + std::to_string(i + 1) + ")") != std::string::npos);
     }
+}
+
+// interface.md, Props: the keywords a host's set is checked by, each refusing what breaks it and taking what does not
+TEST_CASE("props: a patch is checked by every keyword the interface names, whole", "[core][interface]")
+{
+    const json component = json::parse(R"J({ "interface": { "props": {
+        "n": { "type": "integer", "minimum": 0, "maximum": 10, "exclusiveMinimum": -1, "exclusiveMaximum": 11, "multipleOf": 2 },
+        "t": { "type": ["string", "null"], "minLength": 2, "maxLength": 3 },
+        "e": { "enum": ["a", 2] }, "c": { "const": [1] }, "x": { "type": "number" }, "b": { "type": "boolean" },
+        "l": { "type": "array", "minItems": 1, "maxItems": 2, "items": { "type": "string" } },
+        "o": { "type": "object", "required": ["k"], "properties": { "k": { "type": "boolean" } }, "additionalProperties": { "type": "number" } },
+        "q": { "type": "object", "additionalProperties": false }, "any": { "description": "anything" } } } })J");
+    const auto errors = [&](const char* patch) { return ooidget::schema::patchErrors(component, json::parse(patch)).size(); };
+    CHECK(errors(R"J({ "n": 4, "t": "éé€", "e": 2, "c": [1], "x": 1.5, "b": false, "l": ["a"], "o": { "k": true, "z": 1 }, "q": {}, "any": [null] })J") == 0);
+    CHECK(errors(R"J({ "t": null, "n": 2.0 })J") == 0);
+    CHECK(errors(R"J({ "#children": { "list": { "scroll": 4 } } })J") == 0);   // (the runtime's own, given back)
+    for (const char* bad :
+         { R"({"n":1.5})",     R"({"n":-2})",      R"({"n":12})", R"({"n":3})",  R"({"n":"2"})",           R"({"t":"é"})", R"({"t":"abcd"})", R"({"t":1})",       R"({"e":"b"})",
+           R"({"c":[2]})",     R"({"x":"1"})",     R"({"b":0})",  R"({"l":[]})", R"({"l":["a","b","c"]})", R"({"l":[1]})", R"({"o":{}})",     R"({"o":{"k":1}})", R"({"o":{"k":true,"z":"s"}})",
+           R"({"q":{"z":1}})", R"({"unknown":1})", R"J([1])J" }) {
+        INFO(bad);
+        CHECK(errors(bad) > 0);
+    }
+    CHECK(ooidget::schema::patchErrors(json::object(), { { "anything", 1 } }).empty());   // (no props: any patch)
+    CHECK(ooidget::schema::patchErrors(json::parse(R"({ "interface": { "props": null } })"), { { "anything", 1 } }).empty());
+    // (a false subschema takes nothing; a keyword of the wrong shape says nothing)
+    const json odd = json::parse(R"J({ "interface": { "props": { "never": false, "any": true, "o": { "required": "k", "enum": "x", "properties": { "never": false } } } } })J");
+    CHECK(ooidget::schema::patchErrors(odd, { { "never", 1 } }).size() == 1);
+    CHECK(ooidget::schema::patchErrors(odd, { { "o", { { "never", 1 } } } }).size() == 1);
+    CHECK(ooidget::schema::patchErrors(odd, { { "any", 1 }, { "o", { { "k", 1 } } } }).empty());
+    CHECK(ooidget::schema::patchErrors(odd, { { "toString", 1 } }).size() == 1);
 }

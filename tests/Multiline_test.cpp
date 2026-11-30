@@ -186,6 +186,41 @@ TEST_CASE("multiline: Up and Down keep the goal x; Up on the first line goes to 
     CHECK(a.text() == "<!");
 }
 
+TEST_CASE("editing: Shift with a press on the edited field selects from the selection's anchor to there", "[core][multiline]")
+{
+    for (const bool multiline : { true, false }) {
+        INFO(multiline);
+        json def = area("abcdefghij");
+        if (!multiline) def["layers"][0]["input"].erase("multiline");
+        Area a(def);
+        const float y = multiline ? lineMiddle(0) : 30;
+        const auto copied = [&] {
+            a.clip.clear();
+            a.c.editCommand("copy", a.now += 1);
+            return a.clip;
+        };
+        a.click(20, y);   // (before "c")
+        REQUIRE(a.c.editing());
+        a.frame();
+        a.c.setModifiers(true, false, false);
+        a.click(70, y);
+        CHECK(copied() == "cdefg");
+        a.click(50, y);   // (soon after, and near: still an extension, not a word's selection)
+        CHECK(copied() == "cde");
+        a.now += 1000;
+        a.click(0, y);   // (back past the anchor)
+        CHECK(copied() == "ab");
+        a.c.pointerDown(60, y, a.now += 1000);   // (dragged on from there, the anchor kept)
+        a.c.pointerMove(90, y, a.now += 1);
+        a.c.pointerUp(90, y, a.now += 1);
+        CHECK(copied() == "cdefghi");
+        a.c.setModifiers(false, false, false);
+        a.now += 1000;
+        a.click(40, y);
+        CHECK(copied().empty());
+    }
+}
+
 TEST_CASE("multiline: Home and End act on the visual line, Ctrl+Home and Ctrl+End on the whole text", "[core][multiline]")
 {
     Area a(area("aaaa bbbb cccc dddd"));   // ("aaaa bbbb " / "cccc dddd")

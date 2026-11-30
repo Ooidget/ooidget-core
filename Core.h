@@ -146,6 +146,10 @@ public:
     void applyPatch(const json& patch);   // a state patch from the host, into the root's state
     void reset();   // its state as the definition starts it
     void forget();   // (the definitions replaced: its tree dropped - nothing picked or hit until laid out again)
+    // (the tokens - the themes among them - about to change, the definitions the same: a press or key held is released
+    // now, on the tree as it is; the next frame builds it in the new ones. An edit under way, the focus and the
+    // selection go on)
+    void tokensChanging() { releaseInputs(); }
     // one core shown to several people in turn, each with a state of their own (a host's sessions): the tree and what is kept
     // of its drawing are each one's, so a frame of one keeps what that one's last frame built, whoever's came between.
     // treeFor: the one the next frames are made for ("" the host's own, as at first); treeDrop: one gone, theirs forgotten
@@ -168,6 +172,10 @@ public:
         altHeld = alt;
     }
     void setButton(int button) { pressButton = button; }   // (the button of the press that comes next: ui.button, 0 left, 1 middle)
+
+    // The state the widget starts with in place before any frame, the members the host gave kept: what a host reads
+    // as its state from the first, none of it a change the interface made.
+    void startState(const json& widget, const Resolve& resolve);
 
     // The tree built and laid out for this frame, nothing evaluated for drawing. pixelScale: device pixels per unit; a set
     // zoom puts the origin on a whole one.
@@ -459,6 +467,7 @@ protected:
     json def_;
     const json* versionedAt_ = nullptr;
     uint64_t versionedIs_ = 0, versionedHash_ = 0;   // (the numbered definition last hashed)
+    uint64_t definedWidgetHash_ = 0;   // (the widget the state's definition was last made of, its tokens apart)
     std::unordered_map<std::string, std::pair<const json*, json>> tokenUses_;
     uint64_t tokensHash_ = 0;
     // (the tokens in scope below a component or an entry that overrides some - "tokenOverrides" - each a scope of its own, numbered from 1,
@@ -862,6 +871,7 @@ protected:
     bool plainDef(const json& d, uint32_t scope) const;
     json preparedDef(const json& d, uint32_t scope) const;
     void setResolver(const Resolve& resolve);
+    bool holdWidget(const json& widget, const Resolve& resolve, double& hashMs);
     bool definitionsHeld(const json& widget);
     void newDefinition(const json& widget, uint64_t h);
     void mergeDefaults();
