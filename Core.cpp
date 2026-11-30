@@ -589,6 +589,31 @@ std::vector<std::pair<std::string, std::string>> namesOf(const std::string& list
     }
     return out;
 }
+// re's first match in s at or after `from`, re's matches all beginning with `word`: tried only where the word is - a
+// module may be a library of a hundred KB, and std::regex over all of it takes milliseconds a pattern
+bool findAt(const std::string& s, size_t from, std::string_view word, const std::regex& re, std::smatch& m)
+{
+    for (size_t k = s.find(word, from); k != std::string::npos; k = s.find(word, k + 1)) {
+        auto flags = std::regex_constants::match_continuous;
+        if (k > 0) flags |= std::regex_constants::match_prev_avail;   // (for \b: the character before is the source's)
+        if (std::regex_search(s.cbegin() + (std::ptrdiff_t)k, s.cend(), m, re, flags)) return true;
+    }
+    return false;
+}
+// s, every such match replaced by what `with` makes of it
+template <class With> std::string replacedAll(const std::string& s, std::string_view word, const std::regex& re, With with)
+{
+    std::string out;
+    std::smatch m;
+    size_t at = 0;
+    while (findAt(s, at, word, re, m)) {
+        out.append(s, at, (size_t)(m[0].first - s.cbegin()) - at);
+        out += with(m);
+        at = (size_t)(m[0].second - s.cbegin());
+    }
+    out.append(s, at);
+    return out;
+}
 // the modules a widget's script loads: each once, dependencies first - "globalThis.G = globalThis.G || (...)" lines
 struct Modules {
     const Core::ModuleOf& of;
@@ -600,10 +625,11 @@ struct Modules {
     bool exports(const std::string& src, const std::string& fn) const
     {
         static const std::regex decl(R"(\bexport\s+(?:(?:async\s+)?function\s*\*?\s*|class\s+|const\s+|let\s+|var\s+)([A-Za-z_$][\w$]*))"), list(R"(\bexport\s*\{([^}]*)\})");
-        for (std::sregex_iterator it(src.begin(), src.end(), decl), e; it != e; ++it)
-            if ((*it)[1].str() == fn) return true;
-        for (std::sregex_iterator it(src.begin(), src.end(), list), e; it != e; ++it)
-            for (const auto& [n, as] : namesOf((*it)[1].str()))
+        std::smatch m;
+        for (size_t at = 0; findAt(src, at, "export", decl, m); at = (size_t)(m[0].second - src.cbegin()))
+            if (m[1].str() == fn) return true;
+        for (size_t at = 0; findAt(src, at, "export", list, m); at = (size_t)(m[0].second - src.cbegin()))
+            for (const auto& [n, as] : namesOf(m[1].str()))
                 if (as == fn) return true;
         return false;
     }
@@ -629,42 +655,28 @@ struct Modules {
         const std::string g = "__m_" + std::to_string(hashText(name + '\n' + src));
         globals[name] = g;   // (before its imports: a cycle meets the global, not the loader again)
         static const std::regex imp(R"(import\s*(?:\{([^}]*)\}|([A-Za-z_$][\w$]*))\s*from\s*["']([^"']+)["']\s*;?)");
-        std::string body, rest = src;
-        std::smatch mt;
-        while (std::regex_search(rest, mt, imp)) {   // (imports: the modules they name, relative to this one - their exports bound)
-            body += mt.prefix().str();
+        // (imports: the modules they name, relative to this one - their exports bound)
+        const std::string body = replacedAll(src, "import", imp, [&](const std::smatch& mt) {
             const std::string dep = load(joinPath(folderOf(name), mt[3].str()));
-            if (mt[2].matched) body += "const " + mt[2].str() + " = (" + (dep.empty() ? "{}" : dep) + ").default;";
-            else {
-                body += "const {";
-                for (const auto& [n, as] : namesOf(mt[1].str())) body += " " + n + ": " + as + ",";
-                body += " } = " + (dep.empty() ? std::string("{}") : dep) + ";";
-            }
-            rest = mt.suffix().str();
-        }
-        body += rest;
+            if (mt[2].matched) return "const " + mt[2].str() + " = (" + (dep.empty() ? "{}" : dep) + ").default;";
+            std::string bound = "const {";
+            for (const auto& [n, as] : namesOf(mt[1].str())) bound += " " + n + ": " + as + ",";
+            return bound + " } = " + (dep.empty() ? std::string("{}") : dep) + ";";
+        });
         // (exports: plain declarations, their names collected - the module's object returned)
         std::vector<std::pair<std::string, std::string>> exports;
         static const std::regex decl(R"(\bexport\s+((?:async\s+)?function\s*\*?\s*|class\s+|const\s+|let\s+|var\s+)([A-Za-z_$][\w$]*))");
         static const std::regex def(R"(\bexport\s+default\s+)"), list(R"(\bexport\s*\{([^}]*)\}\s*;?)");
-        std::string out;
-        rest = body;
-        while (std::regex_search(rest, mt, decl)) {
-            out += mt.prefix().str() + mt[1].str() + mt[2].str();
+        std::string out = replacedAll(body, "export", decl, [&](const std::smatch& mt) {
             exports.push_back({ mt[2].str(), mt[2].str() });
-            rest = mt.suffix().str();
-        }
-        out += rest;
-        rest = out;
-        out.clear();
-        while (std::regex_search(rest, mt, list)) {
-            out += mt.prefix().str();
+            return mt[1].str() + mt[2].str();
+        });
+        out = replacedAll(out, "export", list, [&](const std::smatch& mt) {
             for (const auto& [n, as] : namesOf(mt[1].str())) exports.push_back({ n, as });
-            rest = mt.suffix().str();
-        }
-        out += rest;
-        if (std::regex_search(out, def)) {
-            out = std::regex_replace(out, def, "const __default = ", std::regex_constants::format_first_only);
+            return std::string();
+        });
+        if (std::smatch mt; findAt(out, 0, "export", def, mt)) {
+            out.replace((size_t)(mt[0].first - out.cbegin()), (size_t)mt.length(0), "const __default = ");
             exports.push_back({ "__default", "default" });
         }
         std::string ret = "return {";

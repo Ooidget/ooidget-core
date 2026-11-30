@@ -3534,6 +3534,11 @@ TEST_CASE("code modules: a bare { fn } is the component's own module's, else the
     CHECK(textOf("user", { { "a", "export const more = 1" } }).empty());
     // (a module not asked for by its name is not loaded: the one that exports it comes in with its imports)
     CHECK(textOf("user", { { "maker", "import { w } from './word'\nexport const label = () => w" }, { "word", "export const w = 'joined'" } }) == "joined");
+    // (imports and exports are found where their words are, and only there: not inside a longer name)
+    CHECK(textOf("user",
+                 { { "maker",
+                     "const reexport = 'a', export_default = 'b'\nimport d from './dep'\nimport { w as x } from './dep'\nconst label = () => reexport + export_default + d + x\nexport { label }" },
+                   { "dep", "export const w = 'w'\nexport default 'd'" } }) == "abdw");
 }
 
 TEST_CASE("svg text: tspans are spans on one line, each with its own fill, none as raw markup", "[core][svg]")
