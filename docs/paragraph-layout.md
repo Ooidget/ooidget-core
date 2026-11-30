@@ -42,6 +42,14 @@ lines by the core, once, for every runtime. What the core does, and where:
   and its `RunsOp::Line` (units, x, baseline, delta, hyphen) for the JSON draw list's `lines`.
 - **Writers**: native (`OoidgetHost::paintRunsOp`) and the page's SVG (`SvgWrite.cpp`'s `runGlyphs`) draw each glyph at
   its own place, so they draw justified lines with no change of their own.
+- **Inline boxes** (a run's `inlineBox`; 30 Nov 2026). In `TextLayout.h` a boxed `Style` makes its run's units one: the
+  first as wide as the box and unmeasured, the others `inner` (no advance, no caret stop), none a break opportunity or
+  a justified space, and `split` cuts no paragraph at a line feed among them. `Core::lineTops` gives each line what its
+  boxes add (they stand 0.3 size below the pitch's middle, so no face's metrics enter); the lines' tops, kept in
+  `PreparedText`, serve the highlight, the pointer and the menu. `Core::drawBox` places each box's fragment - held to
+  the SVG subset, its `currentColor` the run's ink - and `Core::pushDrawing` gives a layer's boxes as one `SvgOp` of
+  the node's size after its runs op, so every renderer of SVG ops draws them with no change of its own. Not yet: boxes in
+  a multi-line input.
 - **Given breaks** (`Breaking::Given`, `typeset::given`; 29 Nov 2026): a layer's `breaks` - the UTF-16 units of its text
   its lines start at, ascending - are its lines, whatever the width: an author that paginates by its own measure (a
   book reader) keeps its lines exactly, while the core draws, hits and copies them. A start after spaces makes them

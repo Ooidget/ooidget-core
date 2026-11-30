@@ -33,6 +33,10 @@ struct Style {
     bool optical = false;
     float tab = 0;   // (a tab's stops, this far apart from its paragraph's start: it advances to the next; 0: its glyph's own advance)
     bool hidden = false;   // (its units take no room and are no break opportunity; no caret stop between two of them)
+    // (an inline box: the run's units are one, boxWidth wide - no break opportunity and no caret stop among them, none of
+    // them measured or drawn as text; a line feed among them ends no paragraph)
+    bool boxed = false;
+    float boxWidth = 0;
 };
 
 // (a run numbered by its place among prepare's runs)
@@ -50,12 +54,15 @@ struct Run {
 // (one UTF-16 unit's ink in the style of the run of that number)
 using Measure = std::function<Ink(uint32_t run, wchar_t unit)>;
 
-// a unit as placed: its origin from its paragraph's start, its advance (a soft hyphen's and a hidden unit's 0), its run's
-// number, whether it is hidden (the two in one word: a unit stays 16 bytes - a long text's are thousands)
+// a unit as placed: its origin from its paragraph's start, its advance (a soft hyphen's and a hidden unit's 0; a box's
+// first unit's the box's width, its others' 0), its run's number, whether it is hidden, in a box, and after a box's first
+// (all in one word: a unit stays 16 bytes - a long text's are thousands)
 struct Glyph {
     wchar_t ch = 0;
-    uint32_t run : 31 = 0;
+    uint32_t run : 29 = 0;
     uint32_t hidden : 1 = 0;
+    uint32_t boxed : 1 = 0;
+    uint32_t inner : 1 = 0;
     float x = 0, advance = 0;
 };
 
@@ -93,8 +100,9 @@ struct Paragraph {
     std::vector<Break> breaks;
     float origin(uint32_t k) const { return k < glyphs.size() ? glyphs[k].x : right((uint32_t)glyphs.size()); }
     float right(uint32_t k) const { return k == 0 ? 0 : glyphs[k - 1].x + glyphs[k - 1].advance; }   // (the end of the advance before unit k)
-    // (a caret stop before unit k: a character's start, and not between two hidden units - a hidden stretch's edges are)
-    bool stop(uint32_t k) const { return k == 0 || k >= glyphs.size() || (bytes[k] != bytes[k - 1] && !(glyphs[k].hidden && glyphs[k - 1].hidden)); }
+    // (a caret stop before unit k: a character's start, not between two hidden units - a hidden stretch's edges are -, nor
+    // inside a box)
+    bool stop(uint32_t k) const { return k == 0 || k >= glyphs.size() || (bytes[k] != bytes[k - 1] && !glyphs[k].inner && !(glyphs[k].hidden && glyphs[k - 1].hidden)); }
 };
 
 // Given: at the units the caller names (starts) - a paginator's lines, broken by its own measure, kept exactly

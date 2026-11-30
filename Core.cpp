@@ -2,6 +2,7 @@
 #include "CorePhaseTrace.h"
 #include "Core.h"
 #include "SvgSubset.h"
+#include "SvgWrite.h"
 #include "Utf8Input.h"
 #include "CoreDetail.h"
 #include "WidgetScript.h"
@@ -6695,9 +6696,33 @@ void Core::evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
     const NodeEval& e = p.e;
     head.rect = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     json texts = l.contains("runsExpr") ? computedRunTexts(l) : i < p.text.size() && p.text[i].is_array() ? p.text[i] : json::array();
-    head.as = evalRuns(e.n, i, l, head.rect, std::move(texts));
+    std::string drawing;
+    head.as = evalRuns(e.n, i, l, head.rect, std::move(texts), drawing);
     head.layer = l;
     ops.push_back(std::move(head));
+    pushDrawing(p.e, i, l, std::move(drawing), ops);
+}
+
+// (a paragraph's inline boxes: one drawing over its runs, a document of the node's size, its texts taken out for the
+// canvas as a computed fragment's are)
+void Core::pushDrawing(const NodeEval& e, size_t i, const json& l, std::string drawing, DrawOps& ops)
+{
+    if (drawing.empty()) return;
+    SvgOp op;
+    op.w = e.w;
+    op.h = e.h;
+    op.opacity = layerOpacity(l);
+    op.zoom = e.n.z;
+    op.texts = takeTexts(drawing);
+    char svgHead[200];
+    svgHeadOf(svgHead, e.w, e.h);
+    op.doc = std::string(svgHead) + drawing + "</svg>";
+    DrawOp o;
+    o.layerIndex = i;
+    o.rect = e.drawn;
+    o.layer = l;
+    o.as = std::move(op);
+    ops.push_back(std::move(o));
 }
 
 // (a text's label in the drawn list: its first characters, as bytes)
@@ -6757,7 +6782,8 @@ void Core::evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, Draw
     if (selectableLayer(l) && !runs.contains("alignBy")) runs["alignBy"] = "advance";   // (a text is placed by its advances, a line of runs by its ink)
     const json texts = json::array({ i < p.text.size() && p.text[i].is_string() ? p.text[i] : json("") });
     head.rect = box;
-    head.as = evalRuns(p.e.n, i, runs, box, texts);
+    std::string drawing;   // (a text's one run is the layer's style: no inline box)
+    head.as = evalRuns(p.e.n, i, runs, box, texts, drawing);
     head.layer = std::move(runs);
     ops.push_back(std::move(head));
     drawn_.push_back({ p.e.n.path, (int)i, box, "text '" + textLabel(wide(texts[0].get<std::string>())) + "'" });
@@ -6778,6 +6804,29 @@ struct RunGlyph {
     TextMeasure::Ink ink;
     float x = 0;
 };
+// A paragraph run's inline box (layers.md's "Inline boxes"): its size in device units (none: width below 0), and what it
+// is drawn as - the run's, which outlives the pass
+struct InlineBox {
+    float width = -1, ascent = 0, descent = 0;
+    const json* given = nullptr;
+};
+constexpr float kBoxBaseline = .3f;   // (a line holds a box this many of its size below its pitch's middle: where its baseline is taken to be)
+constexpr double kMostBoxSide = 1e5;   // (design units: a box's width, ascent and descent at most, as a decorated span's sizes)
+
+// (a run's "inlineBox" at zoom z; none when it is not one: no object, a side missing, not finite or below 0, or no room)
+InlineBox inlineBoxOf(const json& run, float z)
+{
+    const auto it = run.is_object() ? run.find("inlineBox") : run.end();
+    if (it == run.end() || !it->is_object()) return {};
+    const auto side = [&](const char* k) {
+        const auto v = it->find(k);
+        const double d = v != it->end() && v->is_number() ? v->get<double>() : -1;
+        return std::isfinite(d) && d >= 0 ? (float)std::min(d, kMostBoxSide) : -1.f;
+    };
+    const float width = side("width"), ascent = side("ascent"), descent = side("descent");
+    if (width < 0 || ascent < 0 || descent < 0 || ascent + descent <= 0) return {};
+    return { width * z, ascent * z, descent * z, &*it };
+}
 }
 
 // evalRuns' shared state: the layer, its op as it is made, its runs and glyphs, where the line sits
@@ -6793,6 +6842,12 @@ struct Core::RunsPass {
     uint32_t caretInk = 0;
     float shift = 0, base = 0;   // (how far the glyphs move along the line, and its baseline)
     size_t layer = 0;   // (its index in its node's layers)
+    // (a paragraph's: each run's inline box; where its lines start, and each line's top from there, and after them their
+    // end; and its boxes' drawings, an SVG fragment in the node's design units)
+    std::vector<InlineBox> boxes;
+    float top = 0;
+    std::vector<float> lineTops;
+    std::string drawing;
 };
 
 // (being edited: the masked text, split into the runs at its literals - "130" / ".000")
@@ -6820,9 +6875,11 @@ void Core::runStyles(RunsPass& p)
     const json& l = p.l;
     FallbackMeasure fallback;
     OutlineMeasure M(measure ? *measure : fallback, outlines.get());
+    json base = json::object();   // (the layer's members but its runs, copied once: a run may carry a drawing)
+    for (const auto& [key, value] : l.items())
+        if (key != "runs") base[key] = value;
     for (size_t k = 0; k < l["runs"].size(); ++k) {
-        json st = l;
-        st.erase("runs");
+        json st = base;
         for (const auto& [rk, rv] : l["runs"][k].items()) st[rk] = rv;
         RunStyle r{ st.value("size", 12.f) * p.n.z, flag(st, "bold"), {}, st.value("letterSpacing", 0.f) * p.n.z, 0, st.value("kern", std::string()) == "optical" };
         M.style(&st);
@@ -7041,7 +7098,7 @@ void Core::glyphOps(RunsPass& p)
 
 // spans on one baseline - CSS inline spans - the line centred in its padded box; each glyph placed, the caret and the
 // selection of an edit under them
-RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json texts)
+RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json texts, std::string& drawing)
 {
     RunsPass p{ n, l, box, padded(box, l.value("padding", json()), n.z), edit_.active && edit_.path == n.path && edit_.layer == i };
     p.layer = i;
@@ -7051,7 +7108,11 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
     p.op.clipBox = box;
     p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
     if (wrapsInput(l)) return evalWrapped(p, texts);
-    if (paragraphLayer(l)) return evalParagraph(p, texts);
+    if (paragraphLayer(l)) {
+        RunsOp op = evalParagraph(p, texts);
+        drawing = std::move(p.drawing);
+        return op;
+    }
     if (p.editing) texts = editRunTexts(l["runs"].size());
     measureRuns(p, texts);
     if (p.editing && p.glyphs.empty()) emptyFieldCaret(p);
@@ -7593,14 +7654,14 @@ void Core::keepPlacement(RunsPass& p, PreparedText& t)
     t.box = p.box;
     t.nodeX = p.n.r.x;
     t.nodeY = p.n.r.y;
-    t.pitch = p.runs.front().size * lineHeightOf(p.l);
-    t.top = paragraphTop(p, p.op.lines.size(), t.pitch);
+    t.top = p.top;
+    t.lineTops = p.lineTops;
     t.lineX.clear();
     for (const RunsOp::Line& l : p.op.lines) t.lineX.push_back(l.x);
 }
 
 // (the selection's part of a selectable paragraph, under its glyphs: on each line it covers, from its start - or the
-// line's - to its end - or the line's, a selected line feed shown past it -, the line's pitch high, in the `selection`
+// line's - to its end - or the line's, a selected line feed shown past it -, the line's height, in the `selection`
 // token's colour - its own alpha, else the editor's selection's)
 void Core::selectionFills(RunsPass& p, const PreparedText& t)
 {
@@ -7620,7 +7681,7 @@ void Core::selectionFills(RunsPass& p, const PreparedText& t)
         const typeset::LineStops s = typeset::stopsOf(prepared.paragraph(l.para), l, unit);
         const float mark = l.ending == typeset::End::Paragraph && l.para + 1 < prepared.size() ? p.runs.front().size * kNewlineMark : 0;
         const float x0 = s.x(std::max(a, l.start) - unit), x1 = b >= next ? s.x(s.next) + mark : s.x(b - unit);
-        p.op.fills.push_back({ { t.lineX[li] + x0, t.top + (float)li * t.pitch, x1 - x0, t.pitch }, ink.rgb, alpha, 0 });
+        p.op.fills.push_back({ { t.lineX[li] + x0, t.top + t.lineTops[li], x1 - x0, t.lineTops[li + 1] - t.lineTops[li] }, ink.rgb, alpha, 0 });
     }
     highlighted_.insert(t.path);
 }
@@ -7643,7 +7704,12 @@ void Core::prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& p
     for (size_t k = 0; k < p.runs.size(); ++k) {
         const RunStyle& r = p.runs[k];
         p.op.texts.push_back(k < texts.size() && texts[k].is_string() ? texts[k].get<std::string>() : std::string());
-        runs.push_back({ {}, { hashMix(hashJson(p.op.styles[k]), hashFloat(r.size)), r.spacing, r.gap, r.optical, tabOf(k) } });
+        p.boxes.push_back(inlineBoxOf(p.l["runs"][k], p.n.z));
+        // (the op's style says the box's size; what draws it goes in the layer's drawing, once)
+        if (p.boxes[k].given) p.op.styles[k]["inlineBox"].erase("svg");
+        else p.op.styles[k].erase("inlineBox");
+        const float width = p.boxes[k].width;
+        runs.push_back({ {}, { hashMix(hashJson(p.op.styles[k]), hashFloat(r.size)), r.spacing, r.gap, r.optical, tabOf(k), false, width >= 0, std::max(width, 0.f) } });
     }
     for (size_t k = 0; k < runs.size(); ++k) runs[k].text = p.op.texts[k];   // (views of the op's own texts, now they stay put)
     std::optional<uint32_t> styled;
@@ -7676,15 +7742,35 @@ static std::string_view paragraphAlign(const json& l)
 // (where a paragraph's lines, pitch apart, start in its padded box: placed as one block by valign. A selectable layer's one
 // line it does not break - the line it is without selectable - has its baseline where a line of runs has it (baselineIn):
 // selectable moves nothing it draws)
-float Core::paragraphTop(const RunsPass& p, size_t lines, float pitch)
+float Core::paragraphTop(const RunsPass& p, size_t lines, float pitch, float height, float over)
 {
     if (lines == 1 && !breaksLines(p.l)) {
         const RunStyle& first = p.runs.front();
-        return baselineIn(p.in, p.cap, p.l.value("valign", std::string("center"))) - first.m.baseline - (pitch - first.m.height) / 2;
+        return baselineIn(p.in, p.cap, p.l.value("valign", std::string("center"))) - first.m.baseline - (pitch - first.m.height) / 2 - over;
     }
     const std::string_view valign = paragraphValign(p.l);
-    const float height = (float)lines * pitch;
     return valign == "bottom" ? p.in.y + p.in.h - height : valign == "middle" ? p.in.y + (p.in.h - height) / 2 : p.in.y;
+}
+
+// (each line's top from the first's, and the last's end - `pitch` apart, a line whose boxes reach past it as much higher -,
+// and into `over` how far each line's boxes reach above it: its baseline that much lower)
+std::vector<float> Core::lineTops(const RunsPass& p, const typeset::Prepared& prepared, float pitch, std::vector<float>& over)
+{
+    const float below = pitch / 2 - kBoxBaseline * p.runs.front().size, above = pitch - below;
+    std::vector<float> tops{ 0 };
+    for (const typeset::Line& l : prepared.lines()) {
+        float up = 0, down = 0;
+        const typeset::Paragraph& para = prepared.paragraph(l.para);
+        const uint32_t unit = prepared.unitOf(l.para);
+        for (uint32_t g = l.start - unit; g < l.end - unit; ++g)
+            if (const typeset::Glyph& q = para.glyphs[g]; q.boxed && !q.inner) {
+                up = std::max(up, p.boxes[q.run].ascent - above);
+                down = std::max(down, p.boxes[q.run].descent - below);
+            }
+        over.push_back(up);
+        tops.push_back(tops.back() + up + pitch + down);
+    }
+    return tops;
 }
 
 // (a paragraph's own indentation: the advance of the spaces and tabs it begins with - a hung line starts past it, so a
@@ -7692,20 +7778,22 @@ float Core::paragraphTop(const RunsPass& p, size_t lines, float pitch)
 static float leadingSpace(const typeset::Paragraph& para)
 {
     uint32_t k = 0;
-    while (k < para.glyphs.size() && (para.glyphs[k].ch == L' ' || para.glyphs[k].ch == L'\t')) ++k;
+    while (k < para.glyphs.size() && !para.glyphs[k].boxed && (para.glyphs[k].ch == L' ' || para.glyphs[k].ch == L'\t')) ++k;
     return para.right(k);
 }
 
-// (its lines lineHeight x the first run's size apart, placed in the box as one block by valign, each line box centred in
-// its pitch; each line across the box by align, at its width as set - a paragraph's first line in by the layer's indent,
-// a line that continues its paragraph past the hang)
+// (its lines lineHeight x the first run's size apart - one with taller boxes as much further -, placed in the box as one
+// block by valign, each line box centred in its pitch; each line across the box by align, at its width as set - a
+// paragraph's first line in by the layer's indent, a line that continues its paragraph past the hang)
 void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
 {
     const auto& lines = prepared.lines();
     const RunStyle& first = p.runs.front();
     const float pitch = first.size * lineHeightOf(p.l);
     const std::string_view align = paragraphAlign(p.l);
-    const float top = paragraphTop(p, lines.size(), pitch);
+    std::vector<float> over;
+    p.lineTops = lineTops(p, prepared, pitch, over);
+    p.top = paragraphTop(p, lines.size(), pitch, p.lineTops.back(), over.empty() ? 0 : over.front());
     const bool aLine = lines.size() == 1 && !breaksLines(p.l);   // (selectable, the one line it is without: placed as one)
     const float hang = p.l.value("hang", 0.f) * p.n.z, firstIndent = p.l.value("indent", 0.f) * p.n.z;
     for (size_t li = 0; li < lines.size(); ++li) {
@@ -7715,7 +7803,7 @@ void Core::paragraphLines(RunsPass& p, const typeset::Prepared& prepared)
         const float indent = !continues ? firstIndent : hang ? hang + leadingSpace(prepared.paragraph(l.para)) : 0;
         const float room = p.in.w - indent - (l.width + l.delta * (float)l.spaces);
         const float x = aLine && l.next > l.start ? lineOfRunsX(p, prepared, l) : p.in.x + indent + (align == "center" ? room / 2 : align == "right" ? room : 0);
-        const float base = top + (float)li * pitch + (pitch - first.m.height) / 2 + first.m.baseline;
+        const float base = p.top + p.lineTops[li] + over[li] + (pitch - first.m.height) / 2 + first.m.baseline;
         paragraphGlyphs(p, prepared.paragraph(l.para), l, x, base, prepared.unitOf(l.para));
         p.op.lines.push_back({ l.start, l.end, x, base, l.delta, l.ending == typeset::End::Hyphen });
     }
@@ -7731,6 +7819,7 @@ float Core::lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, co
     OutlineMeasure M(measure ? *measure : fallback, outlines.get());
     const auto inkOf = [&](uint32_t g) {
         const typeset::Glyph& q = para.glyphs[g];
+        if (q.boxed) return TextMeasure::Ink{ 0, q.advance, q.advance };
         M.style(&p.op.styles[q.run]);
         const TextMeasure::Ink i = M.ink(std::wstring_view(&q.ch, 1), p.runs[q.run].size, p.runs[q.run].bold);
         M.style(nullptr);
@@ -7738,6 +7827,33 @@ float Core::lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, co
     };
     const float o = para.origin(first), x0 = inkOf(first).left, x1 = para.glyphs[last].x - o + inkOf(last).right, a1 = para.right(last + 1) - o;
     return alignedShift(p.in, paragraphAlign(p.l), stringAt(p.l, "alignBy") == "advance", x0, x1, 0, a1);
+}
+
+// (a box's drawing at x on a line's baseline, added to the layer's: its fragment held to the SVG subset, its
+// currentColor the run's ink; its viewBox mapped onto the box, else its units the design's from the box's start on the
+// baseline)
+void Core::drawBox(RunsPass& p, uint32_t run, float x, float base)
+{
+    const InlineBox& box = p.boxes[run];
+    const auto svg = box.given->find("svg");
+    if (svg == box.given->end() || !svg->is_string()) return;
+    const float z = p.n.z, left = (x - p.n.r.x) / z, baseline = (base - p.n.r.y) / z;
+    std::string place = "translate(" + svgNum(left) + " " + svgNum(baseline) + ")";
+    const json view = box.given->value("viewBox", json());
+    const bool viewed =
+        view.is_array() && view.size() == 4 && std::all_of(view.begin(), view.end(), [](const json& v) { return v.is_number(); }) && view[2].get<double>() > 0 && view[3].get<double>() > 0;
+    if (viewed) {
+        const double vx = view[0].get<double>(), vy = view[1].get<double>();
+        const double sx = box.width / z / view[2].get<double>(), sy = (box.ascent + box.descent) / z / view[3].get<double>();
+        char scales[64];   // (to six figures: a formula's viewBox is thousands of units wide)
+        std::snprintf(scales, sizeof scales, "%.6g %.6g", sx, sy);
+        place = "translate(" + svgNum(left) + " " + svgNum(baseline - box.ascent / z) + ") scale(" + scales + ") translate(" + svgNum(-vx) + " " + svgNum(-vy) + ")";
+    }
+    char ink[8];
+    std::snprintf(ink, sizeof ink, "#%06x", (unsigned)(colourOf(p.op.styles[run].value("color", json()), defaultTextInk) & 0xffffff));
+    std::string body = svg->get<std::string>();
+    for (size_t k = body.find("currentColor"); k != std::string::npos; k = body.find("currentColor", k + 7)) body.replace(k, 12, ink);
+    p.drawing += "<g transform=\"" + place + "\" fill=\"" + ink + "\">" + svgSubset(body) + "</g>";
 }
 
 // (a line's glyphs from x on its baseline, each in its run's style and colour: each space before it adding the line's delta,
@@ -7755,6 +7871,10 @@ void Core::paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const ty
     };
     for (uint32_t g = g0; g < g1; ++g) {
         const typeset::Glyph& q = para.glyphs[g];
+        if (q.boxed) {   // (no unit of a box is drawn as text, nor a space of it justified)
+            if (!q.inner) drawBox(p, q.run, x0 + q.x + shift, base);
+            continue;
+        }
         if (typeset::unbrokenHidden(q.ch)) continue;
         if (q.ch != L'\t') glyph(q.ch, q.run, x0 + q.x + shift, q.advance);   // (a tab draws nothing: its advance is the gap)
         if (q.ch == L' ' || q.ch == L'\t') shift += l.delta;
@@ -7916,9 +8036,11 @@ uint64_t Core::selectionKey(const std::string& path, size_t layer) const
 uint32_t Core::offsetAt(const PreparedText& t, const Node& n, float x, float y) const
 {
     const auto& lines = t.prepared.lines();
-    if (lines.empty() || t.pitch <= 0) return 0;
+    if (lines.empty() || t.lineTops.size() != lines.size() + 1) return 0;
     const float dx = n.r.x - t.nodeX, dy = n.r.y - t.nodeY;
-    const size_t li = (size_t)std::clamp(std::floor((y - dy - t.top) / t.pitch), 0.f, (float)lines.size() - 1);
+    // (the last line that starts at or above y; the first for a y above them all)
+    const auto below = std::upper_bound(t.lineTops.begin() + 1, t.lineTops.end() - 1, y - dy - t.top);
+    const size_t li = (size_t)(below - t.lineTops.begin()) - 1;
     const typeset::Line& l = lines[li];
     const uint32_t unit = t.prepared.unitOf(l.para);
     return unit + typeset::stopsOf(t.prepared.paragraph(l.para), l, unit).nearest(x - dx - t.lineX[li]);
@@ -7977,7 +8099,7 @@ std::optional<std::pair<float, float>> Core::placeOf(const TextPoint& p) const
     const size_t li = it == lines.begin() ? 0 : (size_t)(it - lines.begin()) - 1;
     const uint32_t unit = t->prepared.unitOf(lines[li].para);
     const float x = t->lineX[li] + n->r.x - t->nodeX + typeset::stopsOf(t->prepared.paragraph(lines[li].para), lines[li], unit).x(std::max(p.offset, unit) - unit);
-    return std::pair{ x, t->top + n->r.y - t->nodeY + (float)(li + 1) * t->pitch };
+    return std::pair{ x, t->top + n->r.y - t->nodeY + t->lineTops[li + 1] };
 }
 
 // (the selection from anchor to focus - none while they meet -, and the instances it covers, drawn again with it)

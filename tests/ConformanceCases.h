@@ -459,10 +459,14 @@ inline std::string runParagraph(const json& c)
     std::vector<ooidget::typeset::Run> runs;
     for (const auto& r : c["runs"]) {
         Table& t = tables.emplace_back();
-        for (const auto& [ch, advance] : r["advances"].items())
+        ooidget::typeset::Style style{ runs.size() };
+        style.boxed = r.contains("box");   // (an inline box: its width, no advances)
+        style.boxWidth = r.value("box", 0.f);
+        const json advances = r.value("advances", json::object());
+        for (const auto& [ch, advance] : advances.items())
             for (const wchar_t unit : ooidget::render::wide(ch)) t.by[unit] = advance.get<float>();
-        t.other = r["advances"].value("*", 0.f);
-        runs.push_back({ r["text"].get_ref<const std::string&>(), { runs.size() } });
+        t.other = advances.value("*", 0.f);
+        runs.push_back({ r["text"].get_ref<const std::string&>(), style });
     }
     ooidget::typeset::Prepared p;
     p.prepare(runs, [&](uint32_t run, wchar_t unit) {

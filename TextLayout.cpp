@@ -16,8 +16,8 @@ namespace {
 constexpr float kFit = .01f;   // (a width this little past the line's still fits it: single-precision rounding, not overflow)
 constexpr wchar_t kHyphen = L'-';
 bool isSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
-// (a space a line may break at, counted among its spaces: a hidden one is neither)
-bool breakingSpace(const Glyph& g) { return isSpace(g.ch) && !g.hidden; }
+// (a space a line may break at, counted among its spaces: a hidden one is neither, nor one in a box)
+bool breakingSpace(const Glyph& g) { return isSpace(g.ch) && !g.hidden && !g.boxed; }
 
 // --- prepare: a paragraph's units measured and placed, its break opportunities found -----------------------------------
 
@@ -27,7 +27,7 @@ float tabAdvance(float x, float stop) { return (std::floor(x / stop + 1e-4f) + 1
 
 // (each unit placed after the one before: by its advance and that one's letterSpacing, or - kern "optical" - by its ink,
 // as Core's measureRuns places a line's; a soft hyphen and a hidden unit at the end of the advance before them, moving
-// nothing)
+// nothing; a box's first unit as one as wide as the box, its others at its end)
 struct Placer {
     const Measure& measure;
     Paragraph& p;
@@ -36,15 +36,16 @@ struct Placer {
     float spacing = 0;
     void place(wchar_t ch, uint32_t run, const Style& s, uint32_t byte)
     {
+        const bool inner = s.boxed && !p.glyphs.empty() && p.glyphs.back().boxed && p.glyphs.back().run == run;
         p.bytes.push_back(byte);
-        if (s.hidden || unbrokenHidden(ch)) {
-            p.glyphs.push_back({ ch, run, s.hidden, last ? last->x + last->advance : 0, 0 });
+        if (s.hidden || inner || (!s.boxed && unbrokenHidden(ch))) {
+            p.glyphs.push_back({ ch, run, s.hidden, s.boxed, inner, last ? last->x + last->advance : 0, 0 });
             return;
         }
-        Ink ink = measure(run, ch);
+        Ink ink = s.boxed ? Ink{ 0, s.boxWidth, s.boxWidth } : measure(run, ch);
         const float x = !last ? 0 : s.optical ? last->x + before.right + s.gap - ink.left : last->x + before.advance + spacing;
-        if (ch == L'\t' && s.tab > 0) ink = { 0, 0, tabAdvance(x, s.tab) };   // (to the next stop; no ink)
-        last = Glyph{ ch, run, 0, x, ink.advance };
+        if (ch == L'\t' && s.tab > 0 && !s.boxed) ink = { 0, 0, tabAdvance(x, s.tab) };   // (to the next stop; no ink)
+        last = Glyph{ ch, run, 0, s.boxed, 0, x, ink.advance };
         p.glyphs.push_back(*last);
         before = ink;
         spacing = s.spacing;
@@ -54,7 +55,7 @@ struct Placer {
 // (whether nothing from unit k on takes a line of its own: spaces, and hidden units)
 bool trailingFrom(const Paragraph& p, uint32_t k)
 {
-    return std::all_of(p.glyphs.begin() + k, p.glyphs.end(), [](const Glyph& g) { return g.hidden || isSpace(g.ch); });
+    return std::all_of(p.glyphs.begin() + k, p.glyphs.end(), [](const Glyph& g) { return g.hidden || (isSpace(g.ch) && !g.boxed); });
 }
 
 // (its break opportunities in order: after each run of spaces and tabs but a trailing one - hidden units after it or not -, at each soft hyphen - with the
@@ -76,7 +77,7 @@ void findBreaks(Paragraph& p, const Measure& measure)
             p.breaks.push_back({ from, k, Kind::Space, 0, atEnd, sum });
             continue;
         }
-        if (g.ch == softHyphen && !g.hidden) p.breaks.push_back({ k + 1, k + 1, Kind::Hyphen, measure(g.run, kHyphen).advance, sum, sum });
+        if (g.ch == softHyphen && !g.hidden && !g.boxed) p.breaks.push_back({ k + 1, k + 1, Kind::Hyphen, measure(g.run, kHyphen).advance, sum, sum });
         ++k;
     }
     if (p.breaks.empty() || p.breaks.back().kind != Kind::End) p.breaks.push_back({ n, n, Kind::End, 0, sum, sum });
@@ -320,7 +321,7 @@ std::vector<Line> given(const Paragraph& p, const std::vector<uint32_t>& starts)
     };
     uint32_t from = 0;
     for (const uint32_t s : starts) {
-        if (s <= from || s >= n) continue;
+        if (s <= from || s >= n || p.glyphs[s].inner) continue;   // (none inside a box: it is one unit)
         add(from, s, false);
         from = s;
     }
@@ -429,7 +430,11 @@ std::pair<uint32_t, uint32_t> Prepared::wordAt(uint32_t unit) const
     const Paragraph& p = *paras_[i].p;
     const uint32_t u0 = paras_[i].unit;
     const int n = (int)p.glyphs.size();
-    const auto space = [&](int k) { return p.glyphs[(size_t)k].ch < 128 && std::isspace((int)p.glyphs[(size_t)k].ch) != 0; };
+    // (a box is no space, whatever its text begins with: a word with it holds it whole)
+    const auto space = [&](int k) {
+        const Glyph& g = p.glyphs[(size_t)k];
+        return !g.boxed && g.ch < 128 && std::isspace((int)g.ch) != 0;
+    };
     const auto back = [&](int k) {
         do --k;
         while (k > 0 && !p.stop((uint32_t)k));
@@ -444,7 +449,8 @@ std::pair<uint32_t, uint32_t> Prepared::wordAt(uint32_t unit) const
     return { u0 + (uint32_t)a, u0 + (uint32_t)b };
 }
 
-// (the runs' text split at its line feeds into paragraphs, each its non-empty pieces of the runs: views, not yet copied)
+// (the runs' text split at its line feeds - but a box's - into paragraphs, each its non-empty pieces of the runs: views,
+// not yet copied)
 void Prepared::split(const std::vector<Run>& runs)
 {
     spans_.clear();
@@ -452,7 +458,7 @@ void Prepared::split(const std::vector<Run>& runs)
     for (uint32_t r = 0; r < runs.size(); ++r) {
         const std::string_view t = runs[r].text;
         for (size_t from = 0;;) {
-            const size_t nl = t.find('\n', from);
+            const size_t nl = runs[r].style.boxed ? std::string_view::npos : t.find('\n', from);
             const std::string_view piece = t.substr(from, nl == std::string_view::npos ? std::string_view::npos : nl - from);
             if (!piece.empty()) spans_.push_back({ piece, runs[r].number == ownNumber ? r : runs[r].number, runs[r].style.key, &runs[r].style });
             if (nl == std::string_view::npos) break;

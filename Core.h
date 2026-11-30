@@ -615,7 +615,7 @@ protected:
     uint64_t evalFrame_ = 0, evalEpoch_ = 0, buildSerial_ = 0;
     uint64_t uiStamp(const Node& n, uint32_t reads) const;
     void evalShape(const std::string& scriptKey, const std::string& path, float z, size_t index, const json& layer, Rect box, const json& s, const ShapeOp& shell, DrawOp head, DrawOps& out);
-    RunsOp evalRuns(const Node& n, size_t i, const json& layer, Rect box, json texts);
+    RunsOp evalRuns(const Node& n, size_t i, const json& layer, Rect box, json texts, std::string& drawing);
     std::string runPainterScript(const std::string& key, const std::string& source, const std::string& args, const std::string& slot);   // (slot: whose - failing, its last good calls)
     std::unordered_map<std::string, std::string> goodPaints_;
     std::unordered_map<std::string, json> goodViews_;   // (what a script last made, kept for when one fails)
@@ -839,6 +839,7 @@ protected:
     void evalShapeLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalSvgLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
+    void pushDrawing(const NodeEval& e, size_t i, const json& l, std::string drawing, DrawOps& ops);
     void evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, DrawOp& head, DrawOps& ops);
 
@@ -1032,16 +1033,16 @@ protected:
 
     // A paragraph's runs (layers.md's "Paragraph layout") as last prepared, kept by its node's path and layer as a
     // multi-line input's lines are: a text unchanged is not measured again, another width only laid out again
-    // A selectable one's lines as last drawn, for the pointer: its box, its lines' top and pitch, each line's x, and where
-    // its node was then - its node moved since (scrolled), each where it moved to
+    // A selectable one's lines as last drawn, for the pointer: its box, its lines' top, each line's top from there (and
+    // their end) and x, and where its node was then - its node moved since (scrolled), each where it moved to
     struct PreparedText {
         typeset::Prepared prepared;
         std::string path;
         size_t layer = 0;
         bool selectable = false;
         Rect box;
-        float nodeX = 0, nodeY = 0, top = 0, pitch = 0;
-        std::vector<float> lineX;
+        float nodeX = 0, nodeY = 0, top = 0;
+        std::vector<float> lineTops, lineX;
     };
     std::unordered_map<std::string, PreparedText> paragraphs_;
     // evalRuns' paragraph stages (Core.cpp): its runs prepared and laid out in lines, each line placed in the box; a
@@ -1050,7 +1051,9 @@ protected:
     void prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& prepared);
     void paragraphLines(RunsPass& p, const typeset::Prepared& prepared);
     void paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const typeset::Line& l, float x, float base, uint32_t unit);
-    static float paragraphTop(const RunsPass& p, size_t lines, float pitch);
+    static float paragraphTop(const RunsPass& p, size_t lines, float pitch, float height, float over);
+    static std::vector<float> lineTops(const RunsPass& p, const typeset::Prepared& prepared, float pitch, std::vector<float>& over);
+    void drawBox(RunsPass& p, uint32_t run, float x, float base);
     float lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, const typeset::Line& l);
     void keepPlacement(RunsPass& p, PreparedText& t);
     void selectionFills(RunsPass& p, const PreparedText& t);

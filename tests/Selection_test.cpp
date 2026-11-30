@@ -5,6 +5,7 @@
 #include <catch2/catch_approx.hpp>
 #include "Core.h"
 #include "SvgWrite.h"
+#include <functional>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -733,4 +734,88 @@ TEST_CASE("selection menu: a snapshot, light and dark", "[.][snapshot][selection
         std::ofstream(std::string(dir) + "/selection-menu-" + (dark ? "dark" : "light") + ".svg", std::ios::binary) << svg << "</svg>\n";
         CHECK(f.roots.size() == 2);
     }
+}
+
+// --- inline boxes (layers.md's "Inline boxes"): a run drawn as a drawing in its line --------------------------------
+
+namespace {
+// "a " then a box 40 wide, `ascent` up and `descent` down, over "$x y$", then " b"; broken before "b" (unit 8)
+json boxLayer(float ascent, float descent, json more = json::object())
+{
+    json box = { { "width", 40 }, { "ascent", ascent }, { "descent", descent }, { "viewBox", { 0, -100, 200, 150 } }, { "svg", "<path d='M0 0h10' fill='currentColor'/><script>x</script>" } };
+    json l = { { "runs", { { { "text", "'a '" } }, { { "text", "'$x y$'" }, { "inlineBox", box } }, { { "text", "' b'" } } } },
+               { "breaks", { 8 } },
+               { "box", { 0, 0, 200, 100 } },
+               { "selectable", true },
+               { "color", "#ff0000" } };
+    for (const auto& [k, v] : more.items()) l[k] = v;
+    return l;
+}
+std::vector<json> svgOpsOf(const json& list)
+{
+    std::vector<json> out;
+    const std::function<void(const json&)> walk = [&](const json& ops) {
+        for (const auto& op : ops) {
+            if (op["op"] == "svg") out.push_back(op);
+            if (op["op"] == "group") walk(op["ops"]);
+        }
+    };
+    walk(list["ops"]);
+    return out;
+}
+}
+
+TEST_CASE("inline box: its line grows to hold it, the lines after move down, and it is drawn on its baseline", "[core][selection][box]")
+{
+    // size 12, lines 16.2 apart: a line holds 16.2/2 + 0.3*12 = 11.7 above its baseline's place and 4.5 below
+    Reader r(page({ { "layers", { boxLayer(20, 10) } } }));
+    const json list = r.list();
+    const json runs = runsOps(list).at(0);
+    const float above = 20 - 11.7f, below = 10 - 4.5f;
+    const float base = (kPitch - 12) / 2 + 12 * 1.f;   // (Fixed: baseline = size)
+    CHECK(runs["lines"][0]["baseline"].get<float>() == Catch::Approx(above + base));
+    CHECK(runs["lines"][1]["baseline"].get<float>() == Catch::Approx(above + kPitch + below + base));
+    // (the box's units are drawn by no glyph: "a ", then " b" less the space that hangs)
+    const auto drawn = drawnRuns(r.frame()).at(0);
+    for (const auto& g : drawn.glyphs) CHECK(g.run != 1);
+    const auto svgs = svgOpsOf(list);
+    REQUIRE(svgs.size() == 1);
+    const std::string doc = svgs[0]["svg"];
+    // (x 20: after "a "; the viewBox's 200 x 150 into 40 x 30, its corner at the box's)
+    INFO(doc);
+    CHECK(doc.find("translate(20 ") != std::string::npos);
+    CHECK(doc.find("scale(0.2 0.2) translate(0 100)") != std::string::npos);
+    CHECK(doc.find("fill=\"#ff0000\"") != std::string::npos);
+    CHECK(doc.find("currentColor") == std::string::npos);
+    CHECK(doc.find("script") == std::string::npos);   // (held to the SVG subset)
+}
+
+TEST_CASE("inline box: selected and copied as its text, its highlight the line's height; a click on a lower line finds it", "[core][selection][box]")
+{
+    Reader r(page({ { "layers", { boxLayer(20, 10) } } }));
+    const float high = 16.2f + (20 - 11.7f) + (10 - 4.5f);
+    r.drag(22, 10, 58, 10);   // (the box's left half to its right half)
+    CHECK(r.c.selectionText() == "$x y$");
+    const auto fills = runsOps(r.list()).at(0)["fills"];
+    REQUIRE(fills.size() == 1);
+    CHECK(fills[0]["rect"][0].get<float>() == Catch::Approx(20));
+    CHECK(fills[0]["rect"][2].get<float>() == Catch::Approx(40));
+    CHECK(fills[0]["rect"][3].get<float>() == Catch::Approx(high));
+    r.drag(0, high + 5, 10, high + 5);
+    CHECK(r.c.selectionText() == "b");
+    r.key(kA, false, true);
+    CHECK(r.c.selectionText() == "a $x y$ b");
+}
+
+TEST_CASE("inline box: one that its line holds changes no line; with no viewBox it is drawn in design units from its baseline", "[core][selection][box]")
+{
+    json l = boxLayer(8, 3);
+    l["runs"][1]["inlineBox"].erase("viewBox");
+    Reader r(page({ { "layers", { l } } }));
+    const json list = r.list();
+    const float base = (kPitch - 12) / 2 + 12;
+    CHECK(runsOps(list).at(0)["lines"][1]["baseline"].get<float>() == Catch::Approx(kPitch + base));
+    const std::string doc = svgOpsOf(list).at(0)["svg"];
+    CHECK(doc.find("translate(20 " + ooidget::svgNum(base) + ")") != std::string::npos);
+    CHECK(doc.find("scale(") == std::string::npos);
 }

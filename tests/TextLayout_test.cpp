@@ -308,3 +308,76 @@ TEST_CASE("text: an empty text is one empty line", "[text]")
     CHECK(l.lines[0].end == 0);
     CHECK(l.lines[0].width == 0);
 }
+
+// --- inline boxes (layers.md's "Inline boxes") ----------------------------------------------------------------------
+
+namespace {
+// "ab " in a run, a box of `width` over `text`, " cd" in a third
+struct Boxed {
+    Tables tables;
+    Prepared prepared;
+    std::vector<Line> lines;
+};
+Boxed boxed(const std::string& text, float boxWidth, float width, const Options& o = {}, const std::string& after = " cd")
+{
+    Boxed b;
+    b.tables.runs = { kEven, kEven, kEven };
+    Style box{ 2 };
+    box.boxed = true;
+    box.boxWidth = boxWidth;
+    b.prepared.prepare({ { "ab ", { 1 } }, { text, box }, { after, { 3 } } }, b.tables.measure());
+    b.lines = b.prepared.layout(width, o);
+    return b;
+}
+}
+
+TEST_CASE("text: an inline box is one unbreakable unit of its width: no break, stop or measure inside it", "[text]")
+{
+    // "ab " 30, the box 50 over "x + y", " cd" 30
+    const auto b = boxed("x + y", 50, 80);
+    CHECK(starts(b.lines) == std::vector<uint32_t>{ 0, 9 });   // (after the box and its space, never at a space inside it)
+    CHECK_THAT(b.lines[0].width, WithinAbs(80, 1e-4));
+    CHECK(b.lines[0].spaces == 1);
+    CHECK(b.tables.measured == 6);   // ("ab " and " cd")
+    const Paragraph& p = b.prepared.paragraph(0);
+    for (uint32_t k = 4; k < 8; ++k) CHECK_FALSE(p.stop(k));
+    CHECK(p.stop(3));
+    CHECK(p.stop(8));
+    const LineStops s = stopsOf(p, b.lines[0], 0);
+    CHECK(s.nearest(40) == 3);   // (the box's left half: before it)
+    CHECK(s.nearest(70) == 8);
+    CHECK(b.prepared.wordAt(3) == std::pair<uint32_t, uint32_t>{ 3, 8 });
+    CHECK(b.prepared.text(3, 8) == "x + y");
+}
+
+TEST_CASE("text: a given break inside a box is passed over", "[text]")
+{
+    Options o;
+    o.breaking = Breaking::Given;
+    o.starts = { 5, 9 };
+    CHECK(starts(boxed("x + y", 50, 80, o).lines) == std::vector<uint32_t>{ 0, 9 });
+}
+
+TEST_CASE("text: a box wider than the line stands on a line of its own; its line feeds end no paragraph", "[text]")
+{
+    for (const Options& o : { Options{}, optimal() }) {
+        const auto b = boxed("x\ny", 200, 100, o);
+        CHECK(b.prepared.size() == 1);
+        CHECK(starts(b.lines) == std::vector<uint32_t>{ 0, 3, 7 });
+        CHECK_THAT(b.lines[1].width, WithinAbs(200, 1e-4));
+        CHECK(b.prepared.text(0, b.prepared.units()) == "ab x\ny cd");
+    }
+}
+
+TEST_CASE("text: a box with no space around it stays in its word, and the word breaks at its edges only", "[text]")
+{
+    Tables t;
+    t.runs = { kEven, kEven, kEven };
+    Style box{ 2 };
+    box.boxed = true;
+    box.boxWidth = 60;
+    Prepared p;
+    p.prepare({ { "(", { 1 } }, { "q q", box }, { ")", { 3 } } }, t.measure());
+    CHECK(starts(p.layout(65, {})) == std::vector<uint32_t>{ 0, 1, 4 });
+    CHECK(p.wordAt(1) == std::pair<uint32_t, uint32_t>{ 0, 5 });
+}
