@@ -10,8 +10,6 @@ namespace ooidget::decor {
 using json = nlohmann::json;
 
 namespace {
-constexpr double kMostUnits = 1e5, kMostWeight = 1000;   // (a size or a block's room past this, or a weight, is no layout's)
-
 // (each UTF-16 unit's byte in text, and the text's size after them: a surrogate pair's second unit its first's)
 std::vector<uint32_t> unitBytes(const std::string& text)
 {
@@ -27,13 +25,29 @@ std::vector<uint32_t> unitBytes(const std::string& text)
     at.push_back((uint32_t)text.size());
     return at;
 }
-
-// (a byte's offset in text as the function counts it: in UTF-16 units)
-size_t unitsBefore(std::string_view text, size_t byte)
-{
-    const std::vector<uint32_t> at = unitBytes(std::string(text.substr(0, byte)));
-    return at.size() - 1;
 }
+
+// (counted as unitBytes places them, with nothing allocated: asked for at every frame of an edit with a "place")
+size_t unitsBefore(const std::string& text, size_t byte)
+{
+    size_t units = 0;
+    for (size_t i = 0; i < std::min(byte, text.size()); ++units) {
+        uint32_t cp = 0;
+        const int n = render::utf8Sequence(text, i, cp);
+        if (n >= 0 && cp > 0xFFFF) ++units;
+        i += n < 0 ? 1 : (size_t)n + 1;
+    }
+    return units;
+}
+
+size_t byteAtUnit(const std::string& text, double units)
+{
+    const std::vector<uint32_t> at = unitBytes(text);
+    return at[(size_t)std::clamp(units, 0.0, (double)(at.size() - 1))];
+}
+
+namespace {
+constexpr double kMostUnits = 1e5, kMostWeight = 1000;   // (a size or a block's room past this, or a weight, is no layout's)
 
 // (the spans of what was returned, their offsets as bytes within the text; one without a from, a to and a style, or more
 // than a paragraph takes: a problem)
@@ -310,7 +324,7 @@ const Paragraph& Decorations::plain(size_t size, const std::string& state)
 const Paragraph& Decorations::ask(Variants& variants, std::string_view line, Pass& pass)
 {
     const std::string own(line);
-    const json at = pass.caret ? json(unitsBefore(line, *pass.caret)) : json();
+    const json at = pass.caret ? json(unitsBefore(own, *pass.caret)) : json();
     const Answer answer = pass.call(own, at, json::parse(pass.state));
     pass.stopped = answer.overBudget;
     auto v = std::make_unique<Variant>(Variant{ pass.state, read(own, answer.returned), update_ });

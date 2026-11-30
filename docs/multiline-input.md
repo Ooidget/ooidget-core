@@ -33,6 +33,11 @@ core does, and where:
 - **The scroll** (`wrapScroll`): the state member `input.scroll` names, or the layer's own (a wheel over the edit
   scrolls it, `wheelEdit`). Scroll and content height are written to `input.scroll` and `input.contentHeight` after the
   frame (`viewWrites_`, applied at the end of `evaluate`), and the frame asks for another.
+- **Places** (`wrapPlace`, `Core::goTo`): `input.goTo` names a member through which the host gives a place, a UTF-16
+  offset; it is taken after the frame (the edit begun there, the caret's line put at the top
+  once, `Edit::atTop`) and set to -1. `input.place` names a member the core writes the view's place to:
+  the caret's while edited and in sight, else the first line's in sight, rewritten only when the view moved or the
+  member holds -1.
 - **Writers**: native (`OoidgetHost::paintRunsOp`) and the page's SVG (`SvgWrite.cpp`'s `runGlyphs`) draw each glyph at
   its own place and baseline and each fill as a rectangle, so they draw the lines, the caret and the selection with no
   change of their own. The JSON draw list gives the lines drawn as the span's text, a newline between them.

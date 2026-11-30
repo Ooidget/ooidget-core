@@ -2907,12 +2907,23 @@ bool Core::applyResult(const Node& n, json j)
     return true;
 }
 
-// ("$edit": true - the node's input edited, as a click on a field begins it: a rename from a menu or a key. The node has
-// to have one; an edit under way elsewhere is committed first, as a press elsewhere commits it)
+namespace {
+// (a part by its path under another's, as "$focus" and "$edit" name one; an empty one: that other)
+std::string pathUnder(const std::string& path, const std::string& under)
+{
+    if (under.empty()) return path;
+    return path.empty() ? under : path + "/" + under;
+}
+}
+
+// ("$edit": true - the node's input edited, as a click on a field begins it: a rename from a menu or a key -, or a path
+// under it - that part's. The part has to have one; an edit under way elsewhere is committed first, as a press elsewhere
+// commits it)
 void Core::editRequested(const Node& n, const json& target)
 {
-    if (target != true) return;
-    const InputHit hit = editableInputOf(n);
+    const Node* part = target == true ? &n : target.is_string() ? find(pathUnder(n.path, target)) : nullptr;
+    if (!part) return;
+    const InputHit hit = editableInputOf(*part);
     if (!hit.n) return;
     if (edit_.active) endEdit(true);
     beginEdit(*hit.n, hit.layer);
@@ -2938,10 +2949,8 @@ void Core::requestFocus(const Node& n, const json& target)
         return;
     }
     std::string to = n.path;
-    if (target.is_string()) {
-        const std::string under = target.get<std::string>();
-        if (!under.empty()) to = to.empty() ? under : to + "/" + under;
-    } else if (!target.is_boolean()) return;
+    if (target.is_string()) to = pathUnder(n.path, target);
+    else if (!target.is_boolean()) return;
     if (focusSet_ && focus_ == to) return;
     focusReturns_.push_back({ to, focus_, focusSet_ });
     focus_ = to;
@@ -4754,6 +4763,7 @@ bool Core::editKey(const KeyEvent& e, bool ctrl, double nowMs)
     edit_.since = now_;   // (the caret shown at once: its blink starts again; a click still to be placed is, once laid out)
     if (!modifierKey(e.vk)) edit_.reveal = true;   // (the view back to the caret: a multi-line input's)
     if (!modifierKey(e.vk) && !verticalKey(e.vk)) edit_.goalX = -1;
+    if (keyPassed(e, ctrl)) return keyPastEdit(e, ctrl);
     if (caretKey(e.vk, e.shift, ctrl)) return true;
     switch (e.vk) {
     case 0x08:
@@ -4765,6 +4775,16 @@ bool Core::editKey(const KeyEvent& e, bool ctrl, double nowMs)
     case 0x1B: endEdit(false); return true;   // (escape)
     }
     return ctrl ? editShortcut(e.vk, e.shift, nowMs) || keyPastEdit(e, ctrl) : true;
+}
+
+// (a key the edited input passes on: one its "passKeys" names)
+bool Core::keyPassed(const KeyEvent& e, bool ctrl) const
+{
+    const Node* n = edit_.path.empty() ? &root_ : find(edit_.path);
+    if (!n) return false;
+    const json& input = (*n->def)["layers"][edit_.layer]["input"];
+    const auto keys = input.find("passKeys");
+    return keys != input.end() && keys->is_array() && std::find(keys->begin(), keys->end(), keyOffer(e, ctrl).name) != keys->end();
 }
 
 // (Ctrl or Cmd with a key the editor does not use - Cmd+S -: a shortcut's, else the edited part's own key, then those above
@@ -5051,6 +5071,29 @@ bool Core::scrollOn(const Node& p, const json& ws, bool vertical, double by)
     return true;
 }
 
+// (an edit whose part has left the tree - a find bar closed by a key it passed - is over: there is nothing to commit to,
+// and the keys are the parts' again)
+void Core::dropGoneEdit()
+{
+    if (!edit_.active || focusThere(edit_.path)) return;
+    utf8input::reset(this);
+    edit_ = Edit{};
+}
+
+// (what the frame's multi-line inputs write to their state, and the places they were given: both drawn by the next frame)
+void Core::takeViewWrites()
+{
+    for (auto& [path, patch] : std::exchange(viewWrites_, {}))
+        if (const Node* n = path.empty() ? &root_ : find(path)) {
+            write(*n, patch);
+            animating_ = true;
+        }
+    for (const GoTo& g : std::exchange(goTos_, {})) {
+        goTo(g);
+        animating_ = true;
+    }
+}
+
 Frame Core::evaluate()
 {
     OOIDGET_UI_TRACE("core.evaluate");
@@ -5084,11 +5127,8 @@ Frame Core::evaluate()
         o.overlay = true;
     }   // (over everything, in order)
     if (menu_.isOpen()) f.roots.push_back(menuNode());   // (the context menu over the text: over them all)
-    for (auto& [path, patch] : std::exchange(viewWrites_, {}))   // (multi-line inputs' scroll and content height: drawn by the next frame)
-        if (const Node* n = path.empty() ? &root_ : find(path)) {
-            write(*n, patch);
-            animating_ = true;
-        }
+    dropGoneEdit();
+    takeViewWrites();
     pruneWrapped();
     relistSelectables();   // (its paragraphs pruned: no listing left pointing at one)
     f.animating = animating_;
@@ -7040,13 +7080,15 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
     if (!p.editing)
         for (const auto& t : texts)
             if (t.is_string()) joined += t.get_ref<const std::string&>();
-    layOutWrapped(w, p.editing ? std::string_view(edit_.text) : std::string_view(joined), p.editing ? decorCaret(w) : std::nullopt);
+    const std::string& text = p.editing ? edit_.text : joined;
+    layOutWrapped(w, text, p.editing ? decorCaret(w) : std::nullopt);
     if (p.editing) {
         edit_.line = p.box;
         if (edit_.placeX >= 0) placePendingClick(w);   // (an edit begun by a click before its text was laid out)
     }
     keepDecorating(w);
     wrapScroll(w, p);
+    wrapPlace(w, p, text);
     if (w.decorations) {
         decoratedStyles(p, w);
         wrappedPanels(p, w);
@@ -7122,6 +7164,8 @@ void Core::wrapStyle(Wrapped& w, const RunsPass& p)
     const json& in = p.l["input"];
     w.scrollKey = in.value("scroll", std::string());
     w.heightKey = in.value("contentHeight", std::string());
+    w.goToKey = in.value("goTo", std::string());
+    w.placeKey = in.value("place", std::string());
 }
 
 // (a decorated input's decorations: made when its layer has "decorate", and all forgotten when what the function can
@@ -7270,8 +7314,17 @@ float Core::scrollOf(const Wrapped& w, const json& view)
     return it != view.end() && it->is_number() ? it->get<float>() * w.zoom : 0.f;
 }
 
+namespace {
+// (a view's number under a key an input names; -1: none, or no key)
+double numberAt(const json& view, const std::string& key)
+{
+    const auto it = key.empty() ? view.end() : view.find(key);
+    return it != view.end() && it->is_number() ? it->get<double>() : -1;
+}
+}
+
 // (its view's scroll: the state's, when it names a key for it, else its own; while edited, moved just enough to show the
-// caret's line when the caret moved; within its text. Its scroll and content height, in design units, written to the keys
+// caret's line when the caret moved - to the top of the view after a "goTo" -; within its text. Its scroll and content height, in design units, written to the keys
 // it names when they changed - after the frame)
 void Core::wrapScroll(Wrapped& w, const RunsPass& p)
 {
@@ -7281,10 +7334,11 @@ void Core::wrapScroll(Wrapped& w, const RunsPass& p)
         return it != view.end() && it->is_number() ? it->get<float>() : 0.f;
     };
     w.scroll = scrollOf(w, view);
-    if (p.editing && edit_.reveal) {
+    if (p.editing && (edit_.reveal || edit_.atTop)) {
         const wrap::Line& l = w.layout.lines()[w.layout.lineOf(caretOf())];
-        w.scroll = std::min(std::max(w.scroll, l.top + l.height - w.in.h), l.top);
-        edit_.reveal = false;
+        w.scroll = edit_.atTop ? l.top : std::min(std::max(w.scroll, l.top + l.height - w.in.h), l.top);
+        // (once: the view is then the user's to scroll, and a change still being carried keeps the caret in sight)
+        edit_.reveal = edit_.atTop = false;
     }
     w.scroll = std::clamp(w.scroll, 0.f, std::max(0.f, w.layout.contentHeight() - w.in.h));
     json patch = json::object();
@@ -7292,6 +7346,53 @@ void Core::wrapScroll(Wrapped& w, const RunsPass& p)
     if (!w.scrollKey.empty() && std::abs(stateOf(w.scrollKey) - w.scroll / p.n.z) > kChanged) patch[w.scrollKey] = w.scroll / p.n.z;
     if (!w.heightKey.empty() && std::abs(stateOf(w.heightKey) - w.layout.contentHeight() / p.n.z) > kChanged) patch[w.heightKey] = w.layout.contentHeight() / p.n.z;
     if (!patch.empty()) viewWrites_.push_back({ p.n.path, std::move(patch) });
+}
+
+// (its "goTo", a place the host set - a UTF-16 offset in its text -, kept for after the frame; and its "place", where the
+// view is: the caret's offset while edited and in sight, else - when the view has moved since, or the host forgot it -
+// the offset of the first line in sight)
+void Core::wrapPlace(Wrapped& w, const RunsPass& p, const std::string& text)
+{
+    const json& view = p.n.view();
+    if (const double to = numberAt(view, w.goToKey); to >= 0 && !flag(view, "disabled")) {
+        goTos_.push_back({ p.n.path, p.layer, to });
+        return;
+    }
+    if (w.placeKey.empty() || w.layout.lines().empty()) return;
+    const double kept = numberAt(view, w.placeKey);
+    const bool moved = std::abs(w.scroll - w.placedScroll) > 1e-3f;
+    w.placedScroll = w.scroll;
+    std::optional<size_t> byte;
+    if (p.editing) {
+        const wrap::Line& l = w.layout.lines()[w.layout.lineOf(caretOf())];
+        if (l.top + l.height > w.scroll && l.top < w.scroll + w.in.h) byte = (size_t)edit_.caret;
+    }
+    if (!byte && (moved || kept < 0)) byte = w.layout.lines()[w.layout.lineAt(w.scroll + 1e-2f)].byte0;
+    if (!byte) return;
+    const double units = (double)decor::unitsBefore(text, *byte);
+    if (units != kept) viewWrites_.push_back({ p.n.path, { { w.placeKey, units } } });
+}
+
+// (a "goTo" taken: its input edited - an edit under way elsewhere committed first -, the caret at that place, its line to
+// the top of the view; the member set to -1, to be given again)
+void Core::goTo(const GoTo& g)
+{
+    const Node* n = g.path.empty() ? &root_ : find(g.path);
+    if (!n) return;
+    const auto it = wrapped_.find(wrapKey(g.path, g.layer));
+    if (it == wrapped_.end()) return;
+    write(*n, { { it->second.goToKey, -1 } });
+    if (!(edit_.active && edit_.path == g.path && edit_.layer == g.layer)) {
+        if (edit_.active) endEdit(true);
+        beginEdit(*n, g.layer);
+    }
+    edit_.caret = edit_.anchor = (int)decor::byteAtUnit(edit_.text, g.units);
+    edit_.placeX = edit_.goalX = -1;
+    edit_.upstream = edit_.reveal = false;
+    edit_.atTop = true;
+    focus_ = g.path;
+    focusSet_ = true;
+    focusVisible_ = false;
 }
 
 namespace {

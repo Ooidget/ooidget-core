@@ -356,6 +356,7 @@ protected:
         bool multiline = false;
         float goalX = -1;
         bool upstream = false, reveal = false;
+        bool atTop = false;   // (a "goTo": the caret's line to the top of the view at the next layout)
         struct Snap {
             std::string text;
             int caret = 0, anchor = 0;
@@ -911,6 +912,7 @@ protected:
     bool keyToFocused(const KeyOffer& k);
     bool editKey(const KeyEvent& e, bool ctrl, double nowMs);
     bool keyPastEdit(const KeyEvent& e, bool ctrl);
+    bool keyPassed(const KeyEvent& e, bool ctrl) const;
     void insertFree(const std::string& s);
     int caretStep(bool forward, bool ctrl);
     bool caretKey(int vk, bool shift, bool ctrl);
@@ -965,7 +967,8 @@ protected:
         TextMeasure::Line metrics;
         Rect box, in;
         float pitch = 0, scroll = 0, lineHeight = 0, zoom = 1;   // (pitch: a line's in the input's own style)
-        std::string align, scrollKey, heightKey;
+        std::string align, scrollKey, heightKey, goToKey, placeKey;
+        float placedScroll = 0;   // (the scroll when its place was last looked at)
         std::string path;   // (its node's, and its layer's index: kept while that is a multi-line input in the tree)
         size_t layer = 0;
         std::vector<Face> faces;   // (by look number: the first the input's own, the only one of an undecorated input's)
@@ -985,6 +988,16 @@ protected:
     };
     std::unordered_map<std::string, Wrapped> wrapped_;
     std::vector<std::pair<std::string, json>> viewWrites_;   // (what the frame's multi-line inputs write to their state after it)
+    // (a "goTo" a frame's multi-line input was given: taken after the frame, as its edit begins)
+    struct GoTo {
+        std::string path;
+        size_t layer = 0;
+        double units = 0;
+    };
+    std::vector<GoTo> goTos_;
+    void goTo(const GoTo& g);
+    void takeViewWrites();
+    void dropGoneEdit();
     Wrapped* editWrap();   // (the edit's, laid out for its text as it is now; null: not laid out yet)
     void pruneWrapped();
     bool wheelEdit(float x, float y, float notches);
@@ -1009,6 +1022,7 @@ protected:
     void wrappedPanels(RunsPass& p, const Wrapped& w);
     void wrappedBackgrounds(RunsPass& p, const Wrapped& w);
     void wrapScroll(Wrapped& w, const RunsPass& p);
+    void wrapPlace(Wrapped& w, const RunsPass& p, const std::string& text);
     static float scrollOf(const Wrapped& w, const json& view);   // (its scroll as the view has it now, else its own)
     void wrappedGlyphs(RunsPass& p, const Wrapped& w);
     static std::vector<uint32_t> lookInks(const RunsPass& p, const Wrapped& w);

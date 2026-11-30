@@ -290,6 +290,68 @@ TEST_CASE("multiline: the view scrolls to keep the caret in sight; its content h
     CHECK(first < kPitch);   // (the third line now at the top)
 }
 
+TEST_CASE("multiline: a place set in the goTo member begins the edit there, its line at the top of the view", "[core][multiline]")
+{
+    // (offsets in UTF-16 units: the e-acute one, the astral character two)
+    const std::string text = "\xC3\xA9\xF0\x9F\x98\x80\nl1\nl2\nl3\nl4\nl5\nl6\nl7";
+    Area a(area(text, 32, { { "scroll", "top" }, { "goTo", "to" }, { "place", "at" } }));
+    a.frame();
+    CHECK_FALSE(a.c.editing());
+    a.c.state["to"] = 13;   // (the start of "l4": 3 units and its line feed, then three lines of 3)
+    a.frame();
+    a.frame();
+    REQUIRE(a.c.editing());
+    CHECK(a.c.state["to"].get<float>() == Catch::Approx(-1));   // (taken: the host may give it again)
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(4 * kPitch));
+    CHECK(a.c.state["at"].get<float>() == Catch::Approx(13));
+    a.type("X");
+    CHECK(a.text() == "\xC3\xA9\xF0\x9F\x98\x80\nl1\nl2\nl3\nXl4\nl5\nl6\nl7");
+
+    a.c.state["to"] = 4;   // (while edited: the caret moved, the view with it)
+    a.frame();
+    a.frame();
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(kPitch));
+    a.type("Y");
+    CHECK(a.text() == "\xC3\xA9\xF0\x9F\x98\x80\nYl1\nl2\nl3\nXl4\nl5\nl6\nl7");
+
+    a.c.state["to"] = 1000;   // (past the text: its end; the view as far as the text goes)
+    a.frame();
+    a.frame();
+    CHECK(a.c.state["top"].get<float>() == Catch::Approx(8 * kPitch - 32));
+    a.type("Z");
+    CHECK(a.text() == "\xC3\xA9\xF0\x9F\x98\x80\nYl1\nl2\nl3\nXl4\nl5\nl6\nl7Z");
+}
+
+TEST_CASE("multiline: the place member holds where the view is: the caret while in sight, else the first line in sight", "[core][multiline]")
+{
+    Area a(area("l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7", 32, { { "scroll", "top" }, { "place", "at" } }));
+    const auto at = [&] { return a.c.state.value("at", -2.f); };
+    a.frame();
+    a.frame();
+    CHECK(at() == Catch::Approx(0));
+    a.c.state["top"] = 3 * kPitch;   // (scrolled, not edited)
+    a.frame();
+    a.frame();
+    CHECK(at() == Catch::Approx(9));
+    a.click(12, lineMiddle(1));   // (between l and 4)
+    a.frame();
+    CHECK(at() == Catch::Approx(13));
+    a.type("ab");
+    a.frame();
+    CHECK(at() == Catch::Approx(15));
+    a.key(0x1B);   // (the edit over, nothing scrolled: the place it left)
+    a.frame();
+    CHECK(at() == Catch::Approx(15));
+    a.c.state["top"] = 0;
+    a.frame();
+    a.frame();
+    CHECK(at() == Catch::Approx(0));
+    a.c.state["at"] = -1;   // (the host forgot it - another text -: given again)
+    a.frame();
+    a.frame();
+    CHECK(at() == Catch::Approx(0));
+}
+
 TEST_CASE("multiline: the wheel scrolls an edited text area that names no scroll of its own, within its text", "[core][multiline]")
 {
     Area a(area("l0\nl1\nl2\nl3\nl4\nl5", 32));
@@ -510,4 +572,86 @@ TEST_CASE("multiline: Page Up from the line a page and a bit down goes to the fi
     b.key(kPageUp);
     b.type("X");
     CHECK(b.text().substr(0, 5) == "Xaaaa");
+}
+
+TEST_CASE("editing: the keys an input passes reach its part's key handler, the edit going on", "[core][multiline]")
+{
+    json def = area("ab");
+    json& input = def["layers"][0]["input"];
+    input.erase("multiline");
+    input["passKeys"] = { "Enter", "Escape", "F3" };
+    def["state"]["keys"] = "";
+    def["interaction"] = "({ key(s, k) { return { keys: s.keys + (k.shift ? 'Shift+' : '') + k.key + ' ' } } })";
+    Area a(def);
+    a.click(95, lineMiddle(0));
+    a.key(kReturn);
+    a.key(kReturn, true);
+    a.key(0x72);   // (F3)
+    a.key(0x1B);
+    CHECK(a.c.editing());
+    CHECK(a.c.state.value("keys", std::string()) == "Enter Shift+Enter F3 Escape ");
+    a.type("c");
+    CHECK(a.text() == "abc");
+    a.key(kHome);   // (a key it does not name stays the edit's)
+    CHECK(a.c.state.value("keys", std::string()) == "Enter Shift+Enter F3 Escape ");
+}
+
+TEST_CASE("editing: \"$edit\" naming a child begins that child's input", "[core][multiline]")
+{
+    const json field = area("ab");
+    const Core::Resolve one = [&](const std::string& name) -> const json* { return name == "field" ? &field : nullptr; };
+    const json def = { { "size", { 100, 100 } },
+                       { "focusable", true },
+                       { "state", { { "t", "ab" } } },
+                       { "children", json::array({ { { "use", "field" }, { "frame", { { "l", 0 }, { "t", 40 }, { "w", 100 }, { "h", 60 } } }, { "bind", { { "t", "t" } } } } }) },
+                       { "interaction", "({ key(s, k) { if (k.key === 'F3') return { $edit: '0' }; if (k.key === 'F4') return { $edit: '7' } } })" } };
+    Fixed m;
+    Core c;
+    c.measure = &m;
+    c.fillArea = true;
+    double now = 0;
+    const auto frame = [&] { c.frame(def, { 0, 0, 100, 100 }, one, 1, 1, now += 16); };
+    frame();
+    c.pointerDown(5, 5, now += 1);
+    c.pointerUp(5, 5, now += 1);
+    c.key(0x73, false, false, false, now += 1);   // (F4: no such child)
+    CHECK_FALSE(c.editing());
+    c.key(0x72, false, false, false, now += 1);
+    frame();
+    REQUIRE(c.editing());
+    c.character(L'z', now += 1);   // (all selected: replaced)
+    frame();
+    CHECK(c.state.value("t", std::string()) == "z");
+}
+
+TEST_CASE("editing: an edit whose part leaves the tree is over, the keys the parts' again", "[core][multiline]")
+{
+    json field = area("ab");
+    json& input = field["layers"][0]["input"];
+    input.erase("multiline");
+    input["passKeys"] = { "Escape" };
+    const Core::Resolve one = [&](const std::string& name) -> const json* { return name == "field" ? &field : nullptr; };
+    const json def = { { "size", { 100, 100 } },
+                       { "focusable", true },
+                       { "state", { { "t", "ab" }, { "gone", false }, { "keys", "" } } },
+                       { "children", json::array({ { { "use", "field" }, { "when", "!s.gone" }, { "frame", { { "l", 0 }, { "t", 40 }, { "w", 100 }, { "h", 60 } } } } }) },
+                       { "interaction", "({ key(s, k) { if (k.key === 'Escape') return { gone: true }; return { keys: s.keys + k.key } } })" } };
+    Fixed m;
+    Core c;
+    c.measure = &m;
+    c.fillArea = true;
+    double now = 0;
+    const auto frame = [&] { c.frame(def, { 0, 0, 100, 100 }, one, 1, 1, now += 16); };
+    frame();
+    c.pointerDown(50, 45, now += 1);
+    c.pointerUp(50, 45, now += 1);
+    frame();
+    REQUIRE(c.editing());
+    c.key(0x1B, false, false, false, now += 1);
+    frame();
+    CHECK_FALSE(c.editing());
+    c.pointerDown(5, 5, now += 1);
+    c.pointerUp(5, 5, now += 1);
+    c.key(0x72, false, false, false, now += 1);
+    CHECK(c.state.value("keys", std::string()) == "F3");
 }

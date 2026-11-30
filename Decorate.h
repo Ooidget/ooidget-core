@@ -69,6 +69,11 @@ using Decorate = std::function<Answer(const std::string& text, const nlohmann::j
 inline constexpr int kStateAsks = 64;
 inline constexpr size_t kMostSpans = 2000, kMostOverlap = 32, kMostLooks = 1024, kMostPanels = 256;
 
+// A byte's offset in text as the function and a "goTo" count it, in UTF-16 units; and the byte of such an offset (clamped
+// to the text; a surrogate pair's second unit: its first's)
+size_t unitsBefore(const std::string& text, size_t byte);
+size_t byteAtUnit(const std::string& text, double units);
+
 class Decorations {
 public:
     Decorations() { clear(); }
