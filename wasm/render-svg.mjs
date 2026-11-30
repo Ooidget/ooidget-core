@@ -263,7 +263,7 @@ function bakedUse (components, prefix) {
 // A context menu ($menu): the bundle's menu component (the root's "menu" names it, else "menu") over the widget at the pointer, its state
 // { items, hover, row, separator, pad }; a press outside or Escape closes it. No such component: the host's onMenu(items, [x, y], from), answering with the id.
 function menuLayer (element, core, bundle, w, name, svg, onMenu, then) {
-  let open = null   // ({ from, items, hover, widget, renderer, el })
+  let open = null, gone = false   // ({ from, items, hover, widget, renderer, el }; gone: destroyed, its widget with it)
   const close = () => { if (!open) return; open.el.remove(); open.widget.destroy(); open = null; document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true); then() }
   const outside = e => { if (open && !open.el.contains(e.target)) close() }
   const escape = e => { if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); close() } }
@@ -272,7 +272,7 @@ function menuLayer (element, core, bundle, w, name, svg, onMenu, then) {
     close()
     const menuName = bundle.components?.[name]?.widget?.menu || 'menu', def = bundle.components?.[menuName]?.widget
     if (!def) {
-      if (onMenu) Promise.resolve(onMenu(items, [x, y], from)).then(id => { if (id != null) { w.menuChosen(from, id); then() } })
+      if (onMenu) Promise.resolve(onMenu(items, [x, y], from)).then(id => { if (id != null && !gone) { w.menuChosen(from, id); then() } })
       return
     }
     const tokens = w.tokens(), m = def.menu || {}, row = tokenNum(tokens, m.row) || 26, separator = tokenNum(tokens, m.separator) || 9, pad = tokenNum(tokens, m.pad) || 6
@@ -295,7 +295,7 @@ function menuLayer (element, core, bundle, w, name, svg, onMenu, then) {
     document.addEventListener('keydown', escape, true)
     draw(); then()
   }
-  return { show, close, get open () { return open } }
+  return { show, close, destroy () { gone = true; close() }, get open () { return open } }
 }
 
 // --- a widget in an element: the core, this renderer, the browser's input and frames ---------------------------------------
@@ -414,7 +414,7 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
   const onMotion = () => { w.reducedMotion(motionQuery.matches); w.env({ dark: darkQuery.matches, hover: hoverQuery.matches, themes: themes || [] }); request() }
   if (motionQuery) { onMotion(); for (const q of [motionQuery, darkQuery, hoverQuery]) q.addEventListener('change', onMotion) }
   const redrawn = change => (...args) => { change(...args); request() }
-  const fontsReady = loadFonts(core, bundle, host.assetBase || '', svg, () => { core.ports?.clear?.(); w.fresh(); if (alive) draw() })
+  const fontsReady = loadFonts(core, bundle, host.assetBase || '', svg, () => { core.ports?.clear?.(); if (!alive) return; w.fresh(); draw() })
   const unlanded = core.onLanded?.(() => { if (alive) { w.fresh(); draw() } })   // (a field's picture made: written again with it)
   draw()
   return {
@@ -449,7 +449,7 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
     destroy () {
       if (!alive) return
       alive = false; w.focusOut(); for (const c of w.commands()) handled(c); unlanded?.(); cancelAnimationFrame(queued); clearTimeout(ariaTimer); document.removeEventListener('keydown', onTab, true); resized?.disconnect(); for (const q of [motionQuery, darkQuery, hoverQuery]) q?.removeEventListener('change', onMotion)
-      menu.close(); tips.destroy(); touch.destroy(); aria.destroy(); svg.remove(); w.destroy()
+      menu.destroy(); tips.destroy(); touch.destroy(); aria.destroy(); svg.remove(); w.destroy()
     }
   }
 }
