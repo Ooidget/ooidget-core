@@ -2496,7 +2496,7 @@ TEST_CASE("layout regions: generic strips share auto tracks and keep a flat chil
 TEST_CASE("svg: a painter's calls as elements", "[svg]")
 {
     const json calls = json::parse(R"([["fill",[1,2,3,4],"#ff0000",0.5,2],["pushOpacity",0.5],["circle",5,6,7,16711680],["arc",0,0,10,0,90,"#fff"],["text",[0,0,10,10],"a<b"]])");
-    const std::string s = ooidget::svgPaintCalls(calls, "i", "");
+    const std::string s = ooidget::svgPaintCalls(calls, "i", ooidget::SvgWriter{});
     CHECK(s.find(R"(<rect x="1" y="2" width="3" height="4" rx="2" fill="#ff0000" opacity="0.5"/>)") != std::string::npos);
     CHECK(s.find(R"(<circle cx="5" cy="6" r="7" fill="#ff0000"/>)") != std::string::npos);
     CHECK(s.find("a&lt;b") != std::string::npos);

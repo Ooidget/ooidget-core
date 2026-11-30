@@ -79,6 +79,8 @@ class SvgWriter {
 public:
     SvgMeasure* measure = nullptr;
     std::string assetBase;
+    const nlohmann::json* assets = nullptr;   // (a bundle's, by name: data: URLs; none: every name against assetBase)
+    std::string assetUrl(const std::string& name) const;   // (the bundle's asset of that name, else the name against assetBase)
     SvgHostHooks hooks;
     float pixelScale = 0;   // (the page's device pixels per layout unit - its devicePixelRatio: dithered gradients and snapped strokes made on them; 0 none)
     bool occlusion = true;   // render-only; complete DOM and accessibility/input data remain present
@@ -107,7 +109,7 @@ private:
     std::string svg(const SvgOp&, const Rect&, const std::string& id);
     std::string image(const ImageOp&, const Rect&);
 };
-std::string svgPaintCalls(const nlohmann::json& calls, const std::string& id, const std::string& assetBase);
+std::string svgPaintCalls(const nlohmann::json& calls, const std::string& id, const SvgWriter& writer);
 
 // what changed between two pieces of markup as e and t records for the element `id`; false when only the whole will do
 bool svgMarkupDiff(const std::string& before, const std::string& after, int id, std::string& records);

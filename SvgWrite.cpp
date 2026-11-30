@@ -850,10 +850,17 @@ std::string SvgWriter::svg(const SvgOp& v, const Rect& r, const std::string& id)
     return doc + "<g transform=\"translate(" + svgNum(r.x) + " " + svgNum(r.y) + ") scale(" + jsNum(v.zoom) + ")\">" + fragmentTexts(v.texts) + "</g>";
 }
 
+std::string SvgWriter::assetUrl(const std::string& name) const
+{
+    if (assets)
+        if (const auto it = assets->find(name); it != assets->end() && it->is_string()) return it->get<std::string>();
+    return assetBase + name;
+}
+
 std::string SvgWriter::image(const ImageOp& i, const Rect& r)
 {
     if (i.name.empty()) return {};
-    const std::string a = i.opacity != 1 ? " opacity=\"" + svgNum(i.opacity) + "\"" : std::string(), href = attr(assetBase + i.name);
+    const std::string a = i.opacity != 1 ? " opacity=\"" + svgNum(i.opacity) + "\"" : std::string(), href = attr(assetUrl(i.name));
     const std::string place = "x=\"" + svgNum(r.x) + "\" y=\"" + svgNum(r.y) + "\" width=\"" + svgNum(r.w) + "\" height=\"" + svgNum(r.h) + "\" ";
     const std::string fit = i.fit == "contain" ? "xMidYMid meet" : i.fit == "cover" ? "xMidYMid slice" : "none";   // (CSS object-fit, as SVG has it)
     if (i.frames > 1)   // (its frame's proportions the page's to give, once it has cut the frame out: render-svg.mjs)
@@ -869,7 +876,7 @@ namespace {
 // and images, and the groups (transforms, opacity, clips) opened and closed in nested order.
 class PaintCallWriter {
 public:
-    PaintCallWriter(const std::string& id, const std::string& assetBase) : id_(id), assetBase_(assetBase) {}
+    PaintCallWriter(const std::string& id, const SvgWriter& writer) : id_(id), writer_(writer) {}
 
     void write(const json& call)
     {
@@ -1042,7 +1049,7 @@ private:
     // an image in its box; a strip of frames stacked top to bottom: the one asked for, through a one-frame viewport
     void image(const Args& A)
     {
-        const std::string href = attr(assetBase_ + jsText(A(1)));
+        const std::string href = attr(writer_.assetUrl(jsText(A(1))));
         const json r = A.rect(0);
         const double frames = A(3).is_number() ? A(3).get<double>() : 1;
         if (frames > 1) {
@@ -1077,7 +1084,7 @@ private:
     }
 
     const std::string& id_;
-    const std::string& assetBase_;
+    const SvgWriter& writer_;
     std::string out_;
     int serial_ = 0;
     std::vector<char> open_;   // (the groups open, innermost last)
@@ -1085,10 +1092,10 @@ private:
 }
 
 // a painter's calls, as QuickJS recorded them, as elements
-std::string svgPaintCalls(const json& calls, const std::string& id, const std::string& assetBase)
+std::string svgPaintCalls(const json& calls, const std::string& id, const SvgWriter& writer)
 {
     if (!calls.is_array()) return {};
-    PaintCallWriter w(id, assetBase);
+    PaintCallWriter w(id, writer);
     for (const auto& call : calls) w.write(call);
     return w.finish();
 }
@@ -1142,7 +1149,7 @@ std::string SvgWriter::host(const HostOp& h, const DrawOp& op, const DrawNode& n
 {
     const Rect& r = op.rect;
     if (h.kind == "paint") {
-        const std::string inner = svgPaintCalls(painterCalls ? painterCalls(h, op, n) : json::array(), id, assetBase);
+        const std::string inner = svgPaintCalls(painterCalls ? painterCalls(h, op, n) : json::array(), id, *this);
         return inner.empty() ? inner : "<g transform=\"translate(" + svgNum(r.x) + " " + svgNum(r.y) + ")" + (h.zoom != 1 ? " scale(" + jsNum(h.zoom) + ")" : std::string()) + "\">" + inner + "</g>";
     }
     const bool hooked = h.kind == "slot" ? hooks.slot : h.kind == "primitive" ? hooks.primitive : hooks.use;

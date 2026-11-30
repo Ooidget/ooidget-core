@@ -263,6 +263,9 @@ public:
     };
     Pick pick(float x, float y) const;
     bool editing() const { return edit_.active; }
+    // where the edit's caret stands, as the last frame laid it out - shown or in its blink's off half, at a selection's
+    // moving end -, in the frame's units: where a host puts an input method's composition; none while nothing is edited
+    std::optional<Rect> caretRect() const { return edit_.caretBox; }
     bool contains(float x, float y) const { return root_.r.contains(x, y); }
     bool pressed() const { return downSet_; }
     Rect bounds() const { return root_.r; }
@@ -331,6 +334,7 @@ protected:
         int caret = 0, anchor = 0;
         std::vector<std::pair<float, float>> glyphs;
         Rect line;
+        std::optional<Rect> caretBox;   // (caretRect's)
         bool selecting = false;
         bool fresh = false;   // (just begun: the first digit typed starts a new number)
         bool free = false;   // (free text - "input": { "text": true }: any characters, no mask)
@@ -920,6 +924,8 @@ protected:
     void runStyles(RunsPass& p);
     void measureRuns(RunsPass& p, const json& texts);
     bool caretShown();
+    Rect caretBoxAt(const RunsPass& p, float x, float top, float height) const;
+    void drawCaret(RunsPass& p, float x, float top, float height);
     void emptyFieldCaret(RunsPass& p);
     float lineShift(const RunsPass& p);
     void scrollToCaret(RunsPass& p);

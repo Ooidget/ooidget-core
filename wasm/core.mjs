@@ -73,6 +73,7 @@ export async function createCore ({ moduleUrl, measure = true, wasmBinary, field
     try { return f(p) } finally { M._free(p) }
   }
   const taken = p => decoder.decode(M.HEAPU8.subarray(p, p + M._oo_length()))
+  const answered = ok => { const text = taken(M._oo_result()); if (!ok) throw new Error(text); return text }
   const stats = { startupMs: performance.now() - started, boundaryBytes: 0, boundaryMs: 0, parseMs: 0 }
   // a document read once however many widgets draw it (the same text: the same one), while any does
   const bundles = new Map()
@@ -102,6 +103,10 @@ export async function createCore ({ moduleUrl, measure = true, wasmBinary, field
       try { return withText(family, f => !!M._oo_font_add(f, p, b.length)) } finally { M._free(p) }
     },
     heap: () => M.HEAPU8.length,   // (extends and behaviours: the plain components)
+    // an application's module calls (app-host.md), apart from the widgets' scripts: each throws why it failed
+    addModules: bundle => withText(JSON.stringify(bundle), p => { answered(M._oo_modules_add(p)) }),
+    callModule: (module, fn, argument) => withText(module, m => withText(fn, f => withText(argument, a => answered(M._oo_module_call(m, f, a))))),   // (argument and answer: JSON texts)
+    dropModules: () => M._oo_modules_free(),
     widget (bundle, { fill = false, fit = false, occlusion = true } = {}) {   // occlusion affects paint only, never the logical tree
       const h = M._oo_new(measure ? 1 : 0)
       let held = null
@@ -158,6 +163,7 @@ export async function createCore ({ moduleUrl, measure = true, wasmBinary, field
         tokens: () => JSON.parse(get(9)),
         animating: () => !!M._oo_animating(h),
         editing: () => !!M._oo_editing(h),
+        caret: () => { const c = taken(M._oo_caret(h)); return c ? JSON.parse(c) : null },   // (the edit's, [x, y, w, h] as the last frame placed it)
         hit: (x, y) => taken(M._oo_hit(h, x, y)),
         state: () => JSON.parse(get(0)),
         commands: () => JSON.parse(get(1)),

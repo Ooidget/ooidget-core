@@ -61,24 +61,40 @@ function cutFrames (root) {
 }
 
 // --- what the page shows beside the drawing ----------------------------------------------------------------------------
+const faceFiles = new Map()
+export function faceFile (address) {   // (a face's file, read once a page: a promise of its bytes; one that cannot be had is asked again)
+  if (!faceFiles.has(address)) {
+    const read = fetch(address).then(r => { if (!r.ok) throw new Error(`${address}: ${r.status}`); return r.arrayBuffer() })
+    faceFiles.set(address, read)
+    read.catch(() => faceFiles.delete(address))
+  }
+  return faceFiles.get(address)
+}
+export function namedFaces (core, bundle, assetBase) {   // (the faces a bundle names, its fonts and any fontFile its layers name: where each file is, and how it is described)
+  const declared = bundle.fonts || []
+  return core.faces(bundle).map(({ family, src }) => {
+    const d = declared.find(x => x && x.family === family && x.src === src) || {}
+    return { family, address: bundle.assets?.[src] || assetBase + src, descriptors: { weight: String(d.weight ?? 400), style: d.style || 'normal', stretch: d.stretch || 'normal' } }
+  })
+}
+export const mountedFaces = []   // (those the page's mountings have given it: { family, bytes, descriptors })
 const loadedFaces = new Map()
-function loadFace (core, url, family, descriptors) {   // (resolves once usable - drawn by the browser, measured by the core from its outlines; a face that fails is the fallback's)
-  const key = family + '|' + url
+function loadFace (core, { family, address, descriptors }) {   // (resolves once usable - drawn by the browser, measured by the core from its outlines; a face that fails is the fallback's)
+  const key = JSON.stringify([family, address, descriptors])
   if (!loadedFaces.has(key)) {
-    loadedFaces.set(key, fetch(url).then(r => r.arrayBuffer()).then(bytes => {
+    loadedFaces.set(key, faceFile(address).then(bytes => {
       core.addFont(family, bytes)
-      return new FontFace(family, bytes, descriptors).load().then(f => { document.fonts.add(f) })
+      return new FontFace(family, bytes, descriptors).load().then(f => { document.fonts.add(f); mountedFaces.push({ family, bytes, descriptors }) })
     }).catch(() => {}))
   }
   return loadedFaces.get(key)
 }
 // (document.md's Fonts: no text seen in a fallback face. Drawn hidden until its faces are usable, a second at most, then laid out in them)
 function loadFonts (core, bundle, assetBase, svg, then) {
-  const named = typeof FontFace === 'function' ? core.faces(bundle) : []   // (its fonts, and any fontFile its layers name)
+  const named = typeof FontFace === 'function' ? namedFaces(core, bundle, assetBase) : []
   if (!named.length) return Promise.resolve()
   svg.style.visibility = 'hidden'
-  const declared = bundle.fonts || []
-  const faces = Promise.all(named.map(f => { const d = declared.find(x => x && x.family === f.family && x.src === f.src) || {}; return loadFace(core, bundle.assets?.[f.src] || assetBase + f.src, f.family, { weight: String(d.weight ?? 400), style: d.style || 'normal', stretch: d.stretch || 'normal' }) }))
+  const faces = Promise.all(named.map(face => loadFace(core, face)))
   return Promise.race([faces, new Promise(r => setTimeout(r, 1000))]).then(() => { svg.style.visibility = ''; then() })
 }
 
@@ -193,45 +209,90 @@ function tooltips (svg, w) {
   }
 }
 
-// The keyboard a touch screen brings up: an input of its own, invisible; it always holds one character, so its delete has something to delete
+// The page's text entry: an input of its own, invisible, which holds the page's focus while something is edited - what an input
+// method composes into (an SVG takes none), and what brings up a touch screen's keyboard. It always holds one character, so its
+// delete has something to delete. While a composition is under way it is shown at the caret, with what is composed; what is
+// committed is typed into the field, once.
+// keyed(e): a key down or up, as the drawing's; away(e): the focus left the input (not a touch screen's) for something else
 const SENTINEL = '\u200b'
-function touchKeyboard (element, svg, w, then) {
-  const keys = document.createElement('input'); let touch = false, started = 0
-  keys.setAttribute('aria-label', 'Value'); keys.autocomplete = 'off'; keys.tabIndex = -1   // (no stop in the page's Tab order: the core's focus goes on past it)
-  Object.assign(keys.style, { position: 'absolute', opacity: '0', width: '1px', height: '1px', fontSize: '16px', pointerEvents: 'none', left: '0', top: '0' })   // (16px: iOS zooms into a smaller one)
+const focusAround = node => node.getRootNode().activeElement   // (the focused element as the node's tree has it: in a shadow root, the document's is the root's host)
+const deepFocus = () => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; return e }
+// (the name of the part the core has focused, the innermost: what its text entry is called)
+const focusedName = part => part && (part.children?.map(focusedName).find(Boolean) || (part.focused ? part.name : undefined))
+const COMPOSING_STYLE = { opacity: '1', background: 'Canvas', color: 'CanvasText', borderBottom: '1px solid CanvasText', zIndex: '1000' }
+const HIDDEN_STYLE = { opacity: '0', background: 'transparent', color: 'inherit', borderBottom: '0', zIndex: '', width: '1px', height: '1px', fontSize: '16px' }   // (16px: iOS zooms into a smaller one)
+function textEntry (element, svg, w, { keyed, away, own, then }) {
+  const keys = document.createElement('input'); let touch = false, started = 0, composing = false
+  keys.autocomplete = 'off'; keys.autocapitalize = 'off'; keys.spellcheck = false; keys.tabIndex = -1   // (no stop in the page's Tab order: the core's focus goes on past it)
+  Object.assign(keys.style, { position: 'absolute', margin: '0', padding: '0', border: '0', outline: 'none', pointerEvents: 'none', left: '0', top: '0' }, HIDDEN_STYLE)
   if (getComputedStyle(element).position === 'static') element.style.position = 'relative'
   element.append(keys)
-  const type = ch => w.character((ch === ',' && !w.editingFree() ? '.' : ch).charCodeAt(0))
+  const typed = text => { for (let i = 0; i < text.length; ++i) { const ch = text[i]; w.character((ch === ',' && !w.editingFree() ? '.' : ch).charCodeAt(0)) } }   // (a UTF-16 unit at a time)
   const keyOf = (key, vk) => w.key(vk, { key, code: key })
   keys.addEventListener('focus', () => { if (!touch) return; const fit = () => svg.scrollIntoView({ block: 'center', behavior: 'smooth' }); window.visualViewport?.addEventListener('resize', fit, { once: true }); setTimeout(fit, 300) })
-  keys.addEventListener('keydown', e => { const vk = vkOf(e.key); if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter', 'Escape'].includes(e.key) && w.editing()) { keyOf(e.key, vk); e.preventDefault(); then() } })
+  keys.addEventListener('keydown', keyed)
+  keys.addEventListener('keyup', keyed)
   keys.addEventListener('beforeinput', e => {
-    if (!w.editing()) return
+    if (!w.editing() || e.isComposing || /Composition/.test(e.inputType)) return   // (a composition's: typed as it ends)
     if (e.inputType === 'deleteContentBackward') keyOf('Backspace', 0x08)
     else if (e.inputType === 'deleteContentForward') keyOf('Delete', 0x2E)
     else if (e.inputType === 'insertLineBreak') keyOf('Enter', 0x0D)
-    else if (e.data) for (const ch of e.data) type(ch)
+    else if (e.data) typed(e.data)
     e.preventDefault(); then()
   })
-  keys.addEventListener('input', () => {   // (where beforeinput is not sent: what was typed read back)
-    if (!w.editing()) return
+  keys.addEventListener('input', e => {   // (where beforeinput is not sent: what was typed read back)
+    if (!w.editing() || composing || e.isComposing || /Composition/.test(e.inputType)) return
     if (!keys.value.includes(SENTINEL)) keyOf('Backspace', 0x08)
-    for (const ch of keys.value.replace(SENTINEL, '')) type(ch)
+    typed(keys.value.replace(SENTINEL, ''))
     keys.value = SENTINEL; then()
   })
-  keys.addEventListener('blur', () => {
-    if (!w.editing() || !touch) return
+  // (the input over the caret, as the last frame placed it: where an input method puts its candidates, and shows what it composes)
+  const place = () => {
+    const caret = w.editing() && w.caret(); if (!caret) return
+    const b = svg.getBoundingClientRect(), o = element.getBoundingClientRect(), [x, y, , h] = caret
+    const scale = b.width / (svg.viewBox.baseVal.width || b.width)   // (a drawing the page shows smaller than its frame)
+    if (composing) Object.assign(keys.style, { height: `${h * scale}px`, fontSize: `${h * scale * 0.8}px`, fontFamily: 'Inter, system-ui, sans-serif', maxWidth: '100%' })
+    // (kept inside the element: past its edge, the browser would scroll it to show what is composed, and the drawing with it)
+    const within = (at, from, room, size) => Math.max(from, Math.min(at, from + room - size))
+    Object.assign(keys.style, {
+      left: `${within(b.left - o.left - element.clientLeft + element.scrollLeft + x * scale, element.scrollLeft, element.clientWidth, keys.offsetWidth)}px`,
+      top: `${within(b.top - o.top - element.clientTop + element.scrollTop + y * scale, element.scrollTop, element.clientHeight, keys.offsetHeight)}px`
+    })
+  }
+  const widen = text => { keys.style.width = `${text.length + 1}em` }
+  keys.addEventListener('compositionstart', () => { composing = true; Object.assign(keys.style, COMPOSING_STYLE); widen(''); place() })
+  keys.addEventListener('compositionupdate', e => { widen(e.data); place() })
+  keys.addEventListener('compositionend', e => {
+    composing = false; Object.assign(keys.style, HIDDEN_STYLE)
+    if (w.editing()) typed(e.data)
+    keys.value = SENTINEL; then()
+  })
+  keys.addEventListener('blur', e => {
+    if (!touch) { if (e.relatedTarget !== svg) away(e); return }
+    if (!w.editing()) return
     if (Date.now() - started < 800) { setTimeout(() => keys.focus({ preventScroll: true }), 0); return }   // (the tap's own aftermath: still editing)
     keyOf('Enter', 0x0D); then()
   })
+  const take = () => {
+    keys.setAttribute('aria-label', focusedName(w.accessibility()) || 'Value')   // (a screen reader's, while the edit lasts)
+    keys.value = SENTINEL; place(); keys.focus({ preventScroll: true })
+  }
+  const giveBack = () => own(() => svg.focus({ preventScroll: true }))
   let was = false
   return {
     keys,
     pointer (type) { touch = type === 'touch' },
+    finish () { if (composing) giveBack() },   // (before what ends the edit: what is composed goes to the field it was composed in)
+    drawn: place,
+    // (a key that is not the drawing's here: the input method's, or a touch keyboard's character, which comes as input)
+    leaves: e => e.isComposing || e.keyCode === 229 || (touch && e.target === keys && e.key.length === 1),
     update () {
       const now = w.editing()
-      if (now && !was) { started = Date.now(); if (touch) { keys.setAttribute('inputmode', w.editingFree() ? 'text' : 'decimal'); keys.value = SENTINEL; keys.focus({ preventScroll: true }) } }
+      if (now && !was) { started = Date.now(); if (touch) { keys.setAttribute('inputmode', w.editingFree() ? 'text' : 'decimal'); take() } }
       was = now
+      if (touch) return
+      if (now && focusAround(svg) === svg) take()
+      else if (!now && focusAround(svg) === keys) giveBack()
     },
     destroy () { keys.remove() }
   }
@@ -298,6 +359,28 @@ function menuLayer (element, core, bundle, w, name, svg, onMenu, then) {
   return { show, close, destroy () { gone = true; close() }, get open () { return open } }
 }
 
+// --- a widget's keys -------------------------------------------------------------------------------------------------------
+// (a key that types its character, with nothing but Shift held)
+const types = e => e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey
+const asksPaste = e => (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v'
+const keyOf = e => ({ key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey })
+// down and up, the drawing's and its text entry's alike. paste(e): the page's clipboard asked - false when it takes the key
+function keyListeners (svg, w, { entry, paste, own, then, after }) {
+  const down = e => {
+    if (entry.leaves(e)) return
+    if (asksPaste(e) && w.editing() && !paste(e)) return
+    let used = w.key(vkOf(e.key), keyOf(e))
+    const typing = types(e) && w.editing()
+    if (typing) used = w.character(e.key.charCodeAt(0)) || used
+    const left = used && w.focusLeft(), inEntry = e.target !== svg
+    // (out of the widget: the browser's Tab goes on to the page's next - from the drawing, the text entry being after it)
+    if (left && inEntry) own(() => svg.focus({ preventScroll: true }))
+    if ((used && !left) || (typing && inEntry)) e.preventDefault()   // (typed here: not into the text entry too)
+    then()   // (now, not at the next frame: what it opened hears shown, its focus taken, before the next key)
+  }
+  return { keydown: down, keyup: e => { if (w.keyUp(vkOf(e.key), keyOf(e))) e.preventDefault(); after() } }
+}
+
 // --- a widget in an element: the core, this renderer, the browser's input and frames ---------------------------------------
 let nextMount = 0
 export function mount (element, core, bundle, { fit = false, size, scale = 1, occlusion = true, state: initial, onChange, onCommand, onMenu, tokens: hostTokens, themes, fontBase, slotFallbacks, ...host } = {}) {
@@ -337,6 +420,7 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
     // pixels by the engine, wherever the page puts it, so its origin needs no fraction)
     const frame = w.frame(W, H, { zoom: zoomOf(), now, device: globalThis.devicePixelRatio || 1 })
     r.draw(frame)
+    entry.drawn()
     const ms = performance.now() - t0; stats.renders++; stats.ms += ms; stats.max = Math.max(stats.max, ms); stats.records += r.stats.records
     if (frame.changes) syncAria()
     settle()
@@ -346,15 +430,17 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
   const request = () => { if (!queued && alive) queued = requestAnimationFrame(t => draw(t)) }
   // (a behaviour's $focus, a frame's overlay hearing shown: the page's focus follows it, and returns to where it was)
   const returns = []
+  const focused = () => [svg, entry.keys].includes(focusAround(svg))   // (the page's focus in the widget: its drawing, or its text entry)
   const pageFocus = () => { const asked = w.focusRequest(); if (asked == null) return
-    if (returns.length && returns.at(-1).owner !== asked) { const { dom } = returns.pop(); if (dom?.isConnected) dom.focus({ preventScroll: true }); else if (dom === null) svg.blur(); return }
+    if (returns.length && returns.at(-1).owner !== asked) { const { dom } = returns.pop(); if (dom?.isConnected) dom.focus({ preventScroll: true }); else if (dom === null && focused()) focusAround(svg).blur(); return }
     if (!asked) return
-    if (document.activeElement !== svg) { returns.push({ owner: asked, dom: document.activeElement === document.body ? null : document.activeElement }); own(() => svg.focus({ preventScroll: true })) }
+    if (!focused()) { const was = deepFocus(); returns.push({ owner: asked, dom: was === document.body ? null : was }); own(() => svg.focus({ preventScroll: true })) }
   }
   let ownFocus = false
   const own = act => { ownFocus = true; try { act() } finally { ownFocus = false } }   // (the host's, or $focus's: no entering by Tab)
   const settle = () => { pageFocus(); let told = false; for (const c of w.commands()) { told = true; handled(c) } if (told) after() }
-  const touch = touchKeyboard(element, svg, w, () => after())
+  // (its keys are the drawing's; the focus gone from it, as from the drawing)
+  const entry = textEntry(element, svg, w, { keyed: e => listeners[e.type](e), away: e => listeners.blur(e), own, then: () => after() })
   const handled = c => {
     if (c.method === '$menu') { menu.show(c); return }
     if (c.method === 'input.menu') { menuPending = true; c.params.paste = true }   // (the page's clipboard answers only when asked: always offered, as @ooidget/web's)
@@ -365,7 +451,7 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
     for (const c of w.commands()) handled(c)
     pageFocus()
     if (onChange) { const t = JSON.stringify(w.state()); if (t !== last) { last = t; onChange(JSON.parse(t)) } }
-    tips.update(); touch.update(); syncAria()
+    tips.update(); entry.update(); syncAria()
     request()
   }
   svg.setAttribute('tabindex', '0'); svg.style.outline = 'none'; svg.style.touchAction = 'none'
@@ -383,22 +469,15 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
       const held = modifiers(e), moved = w.pointerMove(...point(e))
       if (held || moved) after(); else tips.update()
     },
-    pointerdown: e => { touch.pointer(e.pointerType); if (e.button === 2) return; try { svg.setPointerCapture?.(e.pointerId) } catch {} w.modifiers(e.shiftKey, e.ctrlKey, e.altKey); w.button(e.button); w.pointerDown(...point(e)); after() },
+    pointerdown: e => { entry.pointer(e.pointerType); entry.finish(); if (e.button === 2) return; try { svg.setPointerCapture?.(e.pointerId) } catch {} w.modifiers(e.shiftKey, e.ctrlKey, e.altKey); w.button(e.button); w.pointerDown(...point(e)); after() },
     pointerup: e => { if (e.button === 2) return; w.pointerUp(...point(e)); after() },
     pointerleave: () => { w.pointerMove(-1e6, -1e6); after() },
     pointercancel: () => { w.pointerCancel(); after() },   // (a touch taken by the page - a scroll, a gesture: released, nowhere, so nothing is clicked)
     contextmenu: e => { if (w.contextMenu(...point(e))) e.preventDefault(); after() },   // (the browser's own menu stays where nothing here used the click)
     wheel: e => { e.preventDefault(); w.modifiers(e.shiftKey, e.ctrlKey, e.altKey); w.wheel(...point(e), -e.deltaY / 100); after() },
-    keydown: e => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v' && w.editing() && !paste(e)) return
-      let used = w.key(vkOf(e.key), { key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey })
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && w.editing()) for (let i = 0; i < e.key.length; ++i) used = w.character(e.key.charCodeAt(i)) || used
-      if (used && !w.focusLeft()) e.preventDefault()   // (out of the widget: the browser's Tab goes on to the page's next)
-      after(); draw()   // (now, not at the next frame: what it opened hears shown, its focus taken, before the next key)
-    },
-    keyup: e => { if (w.keyUp(vkOf(e.key), { key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey })) e.preventDefault(); after() },
+    ...keyListeners(svg, w, { entry, paste, own, then: () => { after(); draw() }, after: () => after() }),
     focus: () => { if (!pressing && !ownFocus && w.focusIn(tabBack)) after() },   // (the page's Tab, into it: its first, or its last coming back)
-    blur: e => { if (e.relatedTarget === touch.keys || menuPending) return; w.focusOut(); after() }   // (its menu open, the app's, elsewhere: the edit kept for its pick)
+    blur: e => { if (!alive || e.relatedTarget === entry.keys || menuPending) return; w.focusOut(); after() }   // (its menu open, the app's, elsewhere: the edit kept for its pick)
   }
   let tabBack = false, pressing = false
   const onTab = e => { if (e.key === 'Tab') tabBack = e.shiftKey }
@@ -424,6 +503,7 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
     get state () { return stateOf() },
     get editing () { return w.editing() },
     focus () { own(() => svg.focus({ preventScroll: true })) },   // (the page's focus, nothing in it focused yet: the host's call, not a Tab)
+    get focused () { return focused() }, finishComposition: () => entry.finish(),   // (finish: for a host about to end the edit itself)
     takes: (x, y) => w.takes(x, y),
     setState (partial, { silent = false, glide = false } = {}) {
       const now = stateOf(); if (!Object.entries(partial || {}).some(([k, v]) => JSON.stringify(now[k]) !== JSON.stringify(v))) return
@@ -444,12 +524,12 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
       else if (what === 'paste') { navigator.clipboard?.readText().then(t => { if (alive && t && w.editing()) { w.paste(t); after() } }).catch(() => {}); done = true } else done = w.editCommand(what)
       if (w.editing()) svg.focus(); after(); return done
     },
-    menuClosed () { if (!menuPending) return; menuPending = false; if (w.editing()) svg.focus() },
+    menuClosed () { if (!menuPending) return; menuPending = false; if (w.editing()) { svg.focus(); after() } },
     slots: () => w.slots(),   // (each slot's box, in design units)
     destroy () {
       if (!alive) return
-      alive = false; w.focusOut(); for (const c of w.commands()) handled(c); unlanded?.(); cancelAnimationFrame(queued); clearTimeout(ariaTimer); document.removeEventListener('keydown', onTab, true); resized?.disconnect(); for (const q of [motionQuery, darkQuery, hoverQuery]) q?.removeEventListener('change', onMotion)
-      menu.destroy(); tips.destroy(); touch.destroy(); aria.destroy(); svg.remove(); w.destroy()
+      entry.finish(); alive = false; w.focusOut(); for (const c of w.commands()) handled(c); unlanded?.(); cancelAnimationFrame(queued); clearTimeout(ariaTimer); document.removeEventListener('keydown', onTab, true); resized?.disconnect(); for (const q of [motionQuery, darkQuery, hoverQuery]) q?.removeEventListener('change', onMotion)
+      menu.destroy(); tips.destroy(); entry.destroy(); aria.destroy(); svg.remove(); w.destroy()
     }
   }
 }

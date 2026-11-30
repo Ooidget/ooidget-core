@@ -6784,6 +6784,15 @@ bool Core::caretShown()
     return ((long long)(now_ - edit_.since) / b) % 2 == 0;
 }
 
+Rect Core::caretBoxAt(const RunsPass& p, float x, float top, float height) const { return { x - .5f * p.n.z, top, 1.f * p.n.z, height }; }
+
+// (1 wide - the system's caret width -, kept for caretRect while it blinks off too)
+void Core::drawCaret(RunsPass& p, float x, float top, float height)
+{
+    edit_.caretBox = caretBoxAt(p, x, top, height);
+    if (caretShown()) p.op.fills.push_back({ *edit_.caretBox, p.caretInk, 1, 0 });
+}
+
 // (a line's baseline in its box as aligned: centred, the capitals' middle on the box's)
 static float baselineIn(const Rect& in, float cap, const std::string& valign) { return valign == "top" ? in.y + cap : valign == "bottom" ? in.y + in.h : in.y + (in.h + cap) / 2; }
 
@@ -6804,7 +6813,7 @@ void Core::emptyFieldCaret(RunsPass& p)
     edit_.emptyX = cx;
     const bool line = l["input"].value("selectionBox", std::string()) == "line" && !p.runs.empty();   // (a text box's: the line's whole height)
     const float ct = line ? base - p.runs.front().m.baseline : base - p.cap * 1.25f, ch = line ? std::ceil(p.runs.front().m.height) : p.cap * 1.5f;
-    if (caretShown()) p.op.fills.push_back({ { cx - .5f * p.n.z, ct, 1.f * p.n.z, ch }, p.caretInk, 1, 0 });   // (1 wide: the system's caret width)
+    drawCaret(p, cx, ct, ch);
 }
 
 // (how far the glyphs move to sit in the padded box as aligned: their ink - or, "alignBy": "advance" - a text box's - their
@@ -6885,6 +6894,7 @@ void Core::editFills(RunsPass& p)
                 bottom = line ? top + std::ceil(p.runs.front().m.height) : p.base + p.cap * .25f;   // (the line box, as layout rounds it)
     const int a = std::min(edit_.caret, edit_.anchor), b2 = std::max(edit_.caret, edit_.anchor);
     if (a != b2) {
+        edit_.caretBox = caretBoxAt(p, caretXAt(p, edit_.caret, line), top, bottom - top);
         p.op.fills.push_back({ { caretXAt(p, a, line), top, caretXAt(p, b2, line) - caretXAt(p, a, line), bottom - top },
                                colourOf(in2.value("selection", json(kSelectionColour)), kSelectionRgb),
                                in2.value("selectionAlpha", kSelectionAlpha),
@@ -6898,7 +6908,7 @@ void Core::editFills(RunsPass& p)
                                colourOf(in2.value("selection", json(kSelectionColour)), kSelectionRgb),
                                .3f,
                                1 * p.n.z });
-    if (caretShown()) p.op.fills.push_back({ { caretXAt(p, edit_.caret, line) - .5f * p.n.z, top, 1.f * p.n.z, bottom - top }, p.caretInk, 1, 0 });   // (1 wide, as the web draws it)
+    drawCaret(p, caretXAt(p, edit_.caret, line), top, bottom - top);
 }
 
 // (each place's glyph across - for the caret, the selection, the pointer - and the line; a click's place, now its glyphs
@@ -7385,14 +7395,16 @@ void Core::wrappedFills(RunsPass& p, const Wrapped& w)
 // ascent and descent)
 void Core::wrappedCaret(RunsPass& p, const Wrapped& w)
 {
-    if (edit_.caret != edit_.anchor) return;
     const size_t li = w.layout.lineOf(caretOf());
     const wrap::Line& l = w.layout.lines()[li];
     const float h = std::ceil(l.ascent + l.descent), top = w.lineTop(li) + (l.height - h) / 2;
     const Rect& clip = p.op.clipBox;
-    if (top + h <= clip.y || top >= clip.y + clip.h || !caretShown()) return;
     const float x = w.lineLeft(l) + w.layout.xOf(l, (uint32_t)edit_.caret);
-    p.op.fills.push_back({ { x - .5f * p.n.z, top, 1.f * p.n.z, h }, p.caretInk, 1, 0 });   // (1 wide: the system's caret width)
+    if (edit_.caret != edit_.anchor || top + h <= clip.y || top >= clip.y + clip.h) {
+        edit_.caretBox = caretBoxAt(p, x, top, h);
+        return;
+    }
+    drawCaret(p, x, top, h);
 }
 
 // --- a paragraph (layers.md: "Paragraph layout"): its runs prepared - each unit measured once, in its run's style - and

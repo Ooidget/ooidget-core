@@ -15,6 +15,7 @@ namespace ooidget {
 struct Bundle {
     using json = nlohmann::json;
     json components = json::object(), modules = json::object(), styles = json::object(), plainTokens = json::object(), tokenFile;
+    json assets = json::object();   // (document.md: asset contents by name, as data: URLs)
     std::vector<std::string> tokenSetsWritten;   // (the token file's sets in the order its text has them: json sorts members by name)
     std::map<std::string, json> runtime;
 
@@ -26,6 +27,7 @@ struct Bundle {
             if (const auto v = in.find(key); v != in.end()) to = std::move(*v);
         };
         take("modules", modules);
+        take("assets", assets);
         take("styles", styles);
         take("tokens", plainTokens);
         take("tokenFile", tokenFile);

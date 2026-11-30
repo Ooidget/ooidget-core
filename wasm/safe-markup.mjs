@@ -17,7 +17,9 @@ export function safeAttribute (name, value, element = '') {
   const address = String(value).replace(/[\u0000- ]/g, '').toLowerCase()
   const scheme = /^[a-z][a-z0-9+.-]*:/.exec(address)?.[0]
   if (on === 'use' || on === 'feimage') return address.startsWith('#')
-  return !scheme || scheme === 'http:' || scheme === 'https:' || scheme === 'blob:' || /^data:image\/(png|jpeg|webp|gif)[;,]/.test(address)
+  // (an SVG as a picture alone - an image's, a bundle's asset among them: there the browser runs and loads nothing of it)
+  return !scheme || scheme === 'http:' || scheme === 'https:' || scheme === 'blob:' || /^data:image\/(png|jpeg|webp|gif)[;,]/.test(address) ||
+    (on === 'image' && address.startsWith('data:image/svg+xml'))
 }
 
 export function setAttribute (element, name, value) {

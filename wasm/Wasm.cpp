@@ -2,6 +2,8 @@
 // as text (SvgWrite.h). Numbers cross as numbers, so an event costs no text at all. Ports go to Module.ooidgetPorts, set by core.mjs.
 #include "ComponentResolve.h"
 #include "Embed.h"
+#include "JsonDepth.h"
+#include "ModuleCalls.h"
 #include "PaintScript.h"
 #include "Plugins.h"
 #include "SvgWrite.h"
@@ -134,8 +136,11 @@ struct Instance final : Embed {
         const json* def = widget(root);
         if (!def) return "0";
         const Frame f = frame(*def, { 0, 0, w, h }, resolver(), zoom, devicePixels(scale), now);
+        // (the drawing as large as the root reaches; an application's window, its area filled, as large as that area: what
+        // the root draws past itself - a menu - shows there)
         const Rect b = bounds();
-        return (f.animating ? "1" : "0") + diff.update(f, b.x + b.w, b.y + b.h, writer, scale);
+        const bool window = fillArea && !fitArea && zoom <= 0;
+        return (f.animating ? "1" : "0") + diff.update(f, window ? w : b.x + b.w, window ? h : b.y + b.h, writer, scale);
     }
 };
 
@@ -146,6 +151,7 @@ const char* give(std::string s)
     return result.c_str();
 }
 Instance* of(int h) { return reinterpret_cast<Instance*>(h); }
+std::unique_ptr<ooidget::ModuleCalls> modules;   // (the application's, apart from every widget's scripts)
 std::string textOf(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
 }
 
@@ -206,7 +212,36 @@ OO_API int oo_bundle(const char* text)
     }
 }
 OO_API void oo_bundle_free(int b) { delete reinterpret_cast<std::shared_ptr<Bundle>*>(b); }
-OO_API void oo_adopt(int h, int b, const char* root) { of(h)->adopt(*reinterpret_cast<std::shared_ptr<Bundle>*>(b), root); }
+OO_API void oo_adopt(int h, int b, const char* root)
+{
+    of(h)->adopt(*reinterpret_cast<std::shared_ptr<Bundle>*>(b), root);
+    of(h)->writer.assets = &of(h)->bundle->assets;
+}
+// ---- an application's module calls (ModuleCalls.h): 1 with the answer in oo_result, 0 with why there
+OO_API int oo_modules_add(const char* text)
+{   // (a bundle's, in place of any added before)
+    try {
+        if (ooidget::jsonDeeperThan(text, ooidget::kJsonDepthLimit)) throw std::invalid_argument("JSON nested too deeply");
+        modules = std::make_unique<ooidget::ModuleCalls>(json::parse(text));
+        give("");
+        return 1;
+    } catch (const std::exception& e) {
+        give(e.what());
+        return 0;
+    }
+}
+OO_API void oo_modules_free() { modules.reset(); }
+OO_API int oo_module_call(const char* module, const char* fn, const char* argument)
+{
+    try {
+        if (!modules) throw std::invalid_argument("no modules: add them first");
+        give(modules->call(module, fn, argument));
+        return 1;
+    } catch (const std::exception& e) {
+        give(e.what());
+        return 0;
+    }
+}
 OO_API const char* oo_result() { return result.c_str(); }
 OO_API const char* oo_frame(int h, float w, float ht, float zoom, float scale, double now)
 {
@@ -276,6 +311,11 @@ OO_API int oo_paste(int h, const char* text, double t) { return of(h)->paste(tex
 OO_API int oo_editing_free(int h) { return of(h)->editingFree(); }
 OO_API int oo_animating(int h) { return of(h)->animating(); }
 OO_API int oo_editing(int h) { return of(h)->editing(); }
+OO_API const char* oo_caret(int h)
+{   // (the edit's caret as the last frame placed it, [x, y, w, h]; "" none)
+    const auto c = of(h)->caretRect();
+    return give(c ? textOf({ c->x, c->y, c->w, c->h }) : std::string());
+}
 OO_API const char* oo_hit(int h, float x, float y)
 {
     std::string p;

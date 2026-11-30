@@ -32,7 +32,7 @@ if (!levels[variant]) throw new Error(`no variant ${variant}`)
 if (Object.hasOwn(levels, tag) && (tag !== variant || extra)) throw new Error(`${tag}/ is the plain ${tag} build's: give this one another --tag`)
 const level = [...levels[variant], ...(extra ? extra.split(' ') : [])]
 const sources = {
-  cxx: ['Core.cpp', 'ContextMenu.cpp', 'Decorate.cpp', 'EditWrap.cpp', 'TextLayout.cpp', 'Extensions.cpp', 'Layout.cpp', 'Arrange.cpp', 'OoidgetExpr.cpp', 'Motion.cpp', 'SvgWrite.cpp', 'WidgetScript.cpp', 'GlyphInk.cpp', 'plugin/Plugins.cpp'].map(f => path.join(core, f)),
+  cxx: ['Core.cpp', 'ContextMenu.cpp', 'Decorate.cpp', 'EditWrap.cpp', 'TextLayout.cpp', 'Extensions.cpp', 'Layout.cpp', 'Arrange.cpp', 'OoidgetExpr.cpp', 'Motion.cpp', 'SvgWrite.cpp', 'WidgetScript.cpp', 'ModuleCalls.cpp', 'GlyphInk.cpp', 'plugin/Plugins.cpp'].map(f => path.join(core, f)),
   hb: [path.join(harfbuzz, 'src', 'harfbuzz.cc')],   // (HarfBuzz, as CMakeLists.txt builds it: a glyph's ink from its outlines)
   qjs: [...['dtoa.c', 'libregexp.c', 'libunicode.c'].map(f => path.join(quickjs, f)), patchedQuickjs]
 }
@@ -40,7 +40,9 @@ const main = target === 'conformance' ? [path.join(here, 'Conformance.cpp')] : [
 const includes = [core, path.join(core, 'plugin'), path.join(jsonDir, 'single_include'), quickjs, path.join(harfbuzz, 'src')].flatMap(i => ['-I', i])
 const cxxFlags = [...level, '-std=c++20', '-fno-rtti', '-fwasm-exceptions', '-DNOMINMAX', '-DUNICODE', '-D_UNICODE', ...includes]
 const hbFlags = [...level, '-std=c++17', '-fno-rtti', '-fno-exceptions', '-DHB_NO_MT', ...includes]   // (one thread on the page; HarfBuzz uses no exceptions)
-const cFlags = [...level, '-Os', '-fwasm-exceptions', '-D_GNU_SOURCE', '-w', ...includes]
+// (QuickJS without its assertions, as a native release builds it: one that fails after a call ran out of memory - a leak
+// of its own - would end the whole module, every widget with it)
+const cFlags = [...level, '-Os', '-fwasm-exceptions', '-D_GNU_SOURCE', '-DNDEBUG', '-w', ...includes]
 const run = (tool, args) => new Promise((resolve, reject) => execFile(emTool(tool, arg('emsdk')), args, { maxBuffer: 1 << 26 }, (e, so, se) => e ? reject(new Error(`${tool} ${args.at(-1)}\n${se}`)) : resolve(so)))
 
 async function pool (jobs, width = 2) {   // (the brief's -j2)
