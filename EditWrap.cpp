@@ -45,6 +45,7 @@ void Layout::assemble(const Source& source)
         const Block& b = blockOf(source, l.para);
         line.left = b.left;
         line.right = b.right;
+        line.whole = b.whole;
         measureLine(line, source);
         lines_.push_back(line);
     }
@@ -57,15 +58,20 @@ void Layout::measureLine(Line& l, const Source& source) const
     const typeset::Paragraph& p = para(l);
     const uint32_t from = p.bytes[l.g0], to = p.bytes[l.g1];
     const auto first = std::partition_point(p.pieces.begin(), p.pieces.end(), [&](const typeset::Paragraph::Piece& piece) { return piece.end <= from; });
+    bool boxed = false;
     const auto each = [&](bool hiddenToo) {
         uint32_t at = first == p.pieces.begin() ? 0 : std::prev(first)->end;
         for (auto piece = first; piece != p.pieces.end() && at < to; at = piece++->end)
-            if (piece->run < source.boxes.size() && (hiddenToo || !source.boxes[piece->run].hidden)) grow(l, source.boxes[piece->run]);
+            if (piece->run < source.boxes.size() && (hiddenToo || !source.boxes[piece->run].hidden)) {
+                grow(l, source.boxes[piece->run]);
+                boxed |= source.boxes[piece->run].boxed;
+            }
     };
     each(false);
     if (l.height == 0) each(true);
     const uint32_t empty = blockOf(source, l.para).empty;
     if (l.height == 0 && empty < source.boxes.size()) grow(l, source.boxes[empty]);
+    if (boxed) l.height = std::max(l.height, l.ascent + l.descent);   // (a box and a deeper face beside it)
 }
 
 // (each line's top: the lines one under the other, a paragraph's spaces around it, a panel's pad above its first line and

@@ -26,13 +26,14 @@ struct Line {
     End end = End::Paragraph;
     float hyphen = 0;
     float top = 0, height = 0, ascent = 0, descent = 0, left = 0, right = 0, lead = 0;
+    bool whole = false;   // (its paragraph's one unit, entered at its start from above and at its end from below)
 };
 
 // What a run adds to its lines: their height it asks (its size times the line height), its face's ascent and descent;
-// a hidden run's counts only on a line with no visible one
+// a hidden run's counts only on a line with no visible one. A line with a box is at least its ascent and descent high
 struct RunBox {
     float pitch = 0, ascent = 0, descent = 0;
-    bool hidden = false;
+    bool hidden = false, boxed = false;
 };
 
 // A paragraph's block: its lines' insets from the box's sides, the space above and below it, and the panel it is in -
@@ -41,6 +42,7 @@ struct RunBox {
 struct Block {
     float left = 0, right = 0, before = 0, after = 0, pad = 0;
     uint32_t panel = 0, empty = 0;
+    bool whole = false;   // (Line::whole)
 };
 
 // A panel as laid out: its top and bottom from the text's top, and its panel (Block's)

@@ -143,7 +143,10 @@ public:
     // unreported is named in missedChanges (and taken as changed). On with OOIDGET_VERIFY_CHANGES set, or by a test.
     bool verifyChanges = std::getenv("OOIDGET_VERIFY_CHANGES") != nullptr;
     std::vector<std::string> missedChanges;
-    void applyPatch(const json& patch);   // a state patch from the host, into the root's state
+    void applyPatch(const json& patch);   // a state patch from the host, into the root's state - its "#boxes" to setBoxes
+    // the host's drawings, which decorated inputs draw by name (layers.md's "Boxes"): each member given under its name,
+    // null removing it. Kept apart from the state - across roots too - until the host removes them
+    void setBoxes(const json& patch);
     void reset();   // its state as the definition starts it
     void forget();   // (the definitions replaced: its tree dropped - nothing picked or hit until laid out again)
     // (what was laid out and kept of its drawing, all to be made again by the next frame - a face arrived, a picture was
@@ -968,7 +971,19 @@ protected:
         float size = 12;
         bool bold = false;
         TextMeasure::Line metrics;
+        uint32_t look = 0;   // (the decoration's look it is)
     };
+    // (a stretch drawn as one of the host's drawings: the face it is in, the drawing, and its size here - scaled to the
+    // room of the line it is on)
+    struct BoxFace {
+        uint32_t face = 0;
+        std::shared_ptr<const decor::HostBox> box;
+        float width = 0, ascent = 0, descent = 0;
+    };
+    // (a run's number from here on is a box's, by its slot: its face's below)
+    static constexpr uint32_t kBoxRun = 4096;
+    // (the places a decorated input's boxes and folds are decided by: the caret and the anchor it is decorated with)
+    struct Ends { std::optional<size_t> caret, anchor; };
     // A multi-line input's text in lines (EditWrap.h) as last laid out, in the style it is measured in - its first run's:
     // the layer's, the run's own over it -, its box, line pitch and scroll, and the state keys its scroll and content height
     // are written to. Kept by its node's path and layer: a click places the caret by it, keys move the caret along it
@@ -985,7 +1000,14 @@ protected:
         float placedScroll = 0;   // (the scroll when its place was last looked at)
         std::string path;   // (its node's, and its layer's index: kept while that is a multi-line input in the tree)
         size_t layer = 0;
-        std::vector<Face> faces;   // (by look number: the first the input's own, the only one of an undecorated input's)
+        std::vector<Face> faces;   // (by look number: the first the input's own, the only one of an undecorated input's;
+        // after the looks', those in a failed box's colour)
+        // (the boxes by their slots, each name's in a face - and room, scaled - kept its slot while the slots are few,
+        // so that a paragraph measured with it stays as it was)
+        std::vector<BoxFace> boxes;
+        std::unordered_map<std::string, uint32_t> boxSlots;
+        // (a run number's face; its box, null: text)
+        const Face& faceOf(uint32_t run) const { return faces[run < kBoxRun ? run : boxes[run - kBoxRun].face]; }
         // a decorated input's ("decorate"): its decorations, kept while what its function reads is the same - its
         // definition, the tokens, the env: decorKey -, the script it is in, the caret they were last asked with, and
         // whether the lines must be laid out again though text, width and style are the same
@@ -993,14 +1015,17 @@ protected:
         std::string script;
         uint64_t decorKey = 0, envDef = 0;   // (envDef: the definition namesEnv - whether its function may read env - is of)
         bool namesEnv = false;
-        std::optional<size_t> caret;
+        std::optional<size_t> caret, anchor;
+        uint64_t boxesSeen = 0;   // (the host's drawings' version its lines were laid out with)
         bool stale = true;
         float lineLeft(const wrap::Line& l) const;   // (where a line starts across the box, as inset and aligned)
+        bool centredBox(const wrap::Line& l) const;   // (whether a line holds only a box that asks to be centred)
         float lineTop(size_t i) const { return in.y + layout.lines()[i].top - scroll; }
         float baseline(size_t i) const;   // (a line's: its ascent and descent centred in its height)
         size_t pageLines(size_t from, bool down) const;   // (the lines a page up or down from a line goes: the box's height)
     };
     std::unordered_map<std::string, Wrapped> wrapped_;
+    decor::HostBoxes boxes_;   // (the host's drawings, for every decorated input)
     std::vector<std::pair<std::string, json>> viewWrites_;   // (what the frame's multi-line inputs write to their state after it)
     // (a "goTo" a frame's multi-line input was given: taken after the frame, as its edit begins)
     struct GoTo {
@@ -1017,13 +1042,15 @@ protected:
     bool wheelEdit(float x, float y, float notches);
     std::optional<bool> wheelToHandler(const Node* n, float x, float y, float notches);
     bool wheelToScroll(const Node* n, float notches);
-    void layOutWrapped(Wrapped& w, std::string_view text, std::optional<size_t> caret);
+    void layOutWrapped(Wrapped& w, std::string_view text, Ends ends);
     wrap::Source wrappedSource(Wrapped& w, std::string_view text, TextMeasure& measure);
+    wrap::Source decoratedSource(Wrapped& w, std::string_view text);
+    struct Decorating;
     void measureFaces(Wrapped& w, TextMeasure& measure) const;
     // (the caret a decorated input is decorated with while edited: its own; during a drag the one it was last decorated
     // with, so that what is pointed at stays where it is seen; none while a click's place is still to be found - the input
     // as the click saw it)
-    std::optional<size_t> decorCaret(const Wrapped& w) const;
+    Ends decorEnds(const Wrapped& w) const;
     // evalRuns' multi-line stages (Core.cpp): the style, the text in lines, the view scrolled, each line's glyphs in sight,
     // an edit's selection and caret
     RunsOp evalWrapped(RunsPass& p, const json& texts);
@@ -1038,7 +1065,11 @@ protected:
     void wrapScroll(Wrapped& w, const RunsPass& p);
     void wrapPlace(Wrapped& w, const RunsPass& p, const std::string& text);
     static float scrollOf(const Wrapped& w, const json& view);   // (its scroll as the view has it now, else its own)
+    struct GlyphInks;
     void wrappedGlyphs(RunsPass& p, const Wrapped& w);
+    void wrappedLine(RunsPass& p, const Wrapped& w, size_t line, const GlyphInks& inks);
+    void clipDrawing(RunsPass& p);
+    static void dropTextsOutside(SvgOp& op, const Node& n, const Rect& box);
     static std::vector<uint32_t> lookInks(const RunsPass& p, const Wrapped& w);
     void wrappedFills(RunsPass& p, const Wrapped& w);
     void wrappedCaret(RunsPass& p, const Wrapped& w);
@@ -1069,7 +1100,9 @@ protected:
     void paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const typeset::Line& l, float x, float base, uint32_t unit);
     static float paragraphTop(const RunsPass& p, size_t lines, float pitch, float height, float over);
     static std::vector<float> lineTops(const RunsPass& p, const typeset::Prepared& prepared, float pitch, std::vector<float>& over);
-    void drawBox(RunsPass& p, uint32_t run, float x, float base);
+    struct InlineBox;
+    struct BoxPlace { float x = 0, baseline = 0; };
+    void drawBox(RunsPass& p, const InlineBox& box, const json& style, BoxPlace at);
     float lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, const typeset::Line& l);
     void keepPlacement(RunsPass& p, PreparedText& t);
     void selectionFills(RunsPass& p, const PreparedText& t);
@@ -1100,7 +1133,7 @@ protected:
     bool menuPressed_ = false;
     bool menuAnswers_ = false;   // (the open menu is a part's $menu: a pick is its menu(s, id), not a command)
     Rect area_;   // (the window the last frame was laid out in: the menu kept inside it)
-    std::set<std::pair<std::string, size_t>> decorating_;   // (the decorated inputs - node's path, layer - with a state change still to carry)
+    std::set<std::pair<std::string, size_t>> decorating_;   // (the decorated inputs - node's path, layer - to draw live: a state change still to carry, or the host's drawings changed)
     bool decorating(const std::string& path) const
     {
         const auto it = decorating_.lower_bound({ path, 0 });

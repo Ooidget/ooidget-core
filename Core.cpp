@@ -94,7 +94,19 @@ Core::~Core() = default;
 void Core::applyPatch(const json& patch)
 {
     if (patch.is_object())
-        for (const auto& [k, v] : patch.items()) setState(k, v);
+        for (const auto& [k, v] : patch.items())
+            if (k == "#boxes") setBoxes(v);
+            else setState(k, v);
+}
+
+void Core::setBoxes(const json& patch)
+{
+    const uint64_t before = boxes_.version();
+    if (!boxes_.merge(patch)) error = "boxes: more than " + std::to_string(decor::kMostBoxes) + " are given";
+    if (boxes_.version() == before) return;
+    // (each decorated input's part drawn live at the next frame, its lines laid out again: nothing else shows a box)
+    for (const auto& [key, w] : wrapped_)
+        if (w.decorations) decorating_.insert({ w.path, w.layer });
 }
 
 bool Core::setState(const std::string& key, json value)
@@ -4038,6 +4050,9 @@ bool wrapsInput(const json& l)
     const auto in = l.find("input");
     return in != l.end() && in->is_object() && flag(*in, "text") && flag(*in, "multiline");
 }
+
+// (a multi-line input that decorates its text)
+static bool decoratedLayer(const json& l) { return wrapsInput(l) && l["input"].contains("decorate"); }
 // (a text or runs layer whose text can be selected - layers.md's "Text selection": "selectable", and no input, whose
 // edit has a selection of its own)
 bool selectableLayer(const json& l) { return !l.contains("input") && flag(l, "selectable"); }
@@ -4235,11 +4250,11 @@ int Core::placeAt(float x) const
     return edit_.free ? bestByte : best;
 }
 
-std::optional<size_t> Core::decorCaret(const Wrapped& w) const
+Core::Ends Core::decorEnds(const Wrapped& w) const
 {
-    if (edit_.placeX >= 0) return std::nullopt;
-    if (edit_.selecting) return w.caret;
-    return (size_t)edit_.caret;
+    if (edit_.placeX >= 0) return {};
+    if (edit_.selecting) return { w.caret, w.anchor };
+    return { (size_t)edit_.caret, (size_t)edit_.anchor };
 }
 
 void Core::placeCaret(float x, float y)
@@ -4280,7 +4295,7 @@ void Core::placePendingClick(Wrapped& w)
     placeCaret(edit_.placeX, edit_.placeY);
     edit_.anchor = edit_.caret;
     edit_.placeX = edit_.placeY = -1;
-    layOutWrapped(w, edit_.text, decorCaret(w));
+    layOutWrapped(w, edit_.text, decorEnds(w));
 }
 
 void Core::clearSelection()
@@ -4772,6 +4787,7 @@ int Core::verticalTarget(Wrapped& w, int by)
     if (to < 0) return 0;
     if (to >= (long)lines.size()) return (int)edit_.text.size();
     const wrap::Line& l = lines[(size_t)to];
+    if (l.whole) return (int)(by > 0 ? l.byte0 : w.layout.byteOf(l, w.layout.lastStop(l)));   // (a fold: into it where it is reached)
     const wrap::Caret c = w.layout.nearest(l, edit_.goalX - w.lineLeft(l));
     edit_.upstream = c.upstream;
     return (int)c.byte;
@@ -5885,6 +5901,7 @@ uint64_t Core::retentionKey(const NodeEval& e, bool keepable)
             hk = hashMix(hk, it != n.keyHash->end() ? it->second : 0);
         }
     if (envHash_) hk = hashMix(hk, envHash_);
+    if (std::any_of(e.layers.begin(), e.layers.end(), decoratedLayer)) hk = hashMix(hk, boxes_.version());   // (the host's drawings it may show)
     hk = hashMix(hk, n.defKey);   // (what it is - its own definition, not the whole widget's: another definition at the same path never takes this picture, a change elsewhere in the widget leaves it)
     hk = hashMix(hk, tokensHash_);   // (and the tokens it may be drawn with: a theme swapped, made again)
     hk = hashMix(hk, frameHash_);   // (how the host has the core draw: styles, text, contours)
@@ -6747,6 +6764,14 @@ void Core::evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
     pushDrawing(p.e, i, l, std::move(drawing), ops);
 }
 
+// (a decorated input's drawing's texts - which the renderers draw themselves, past the drawing's clip - kept only where
+// their places are in the input's box: its layer's, in the node's units)
+void Core::dropTextsOutside(SvgOp& op, const Node& n, const Rect& box)
+{
+    const float left = (box.x - n.r.x) / n.z, top = (box.y - n.r.y) / n.z, right = left + box.w / n.z, bottom = top + box.h / n.z;
+    std::erase_if(op.texts, [&](const SvgOp::Text& t) { return t.x < left || t.x > right || t.y < top || t.y > bottom; });
+}
+
 // (a paragraph's inline boxes: one drawing over its runs, a document of the node's size, its texts taken out for the
 // canvas as a computed fragment's are)
 void Core::pushDrawing(const NodeEval& e, size_t i, const json& l, std::string drawing, DrawOps& ops)
@@ -6765,6 +6790,7 @@ void Core::pushDrawing(const NodeEval& e, size_t i, const json& l, std::string d
     o.layerIndex = i;
     o.rect = e.drawn;
     o.layer = l;
+    if (wrapsInput(l)) dropTextsOutside(op, e.n, ops.back().rect);
     o.as = std::move(op);
     ops.push_back(std::move(o));
 }
@@ -6826,12 +6852,21 @@ void Core::evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, Draw
     if (selectableLayer(l) && !runs.contains("alignBy")) runs["alignBy"] = "advance";   // (a text is placed by its advances, a line of runs by its ink)
     const json texts = json::array({ i < p.text.size() && p.text[i].is_string() ? p.text[i] : json("") });
     head.rect = box;
-    std::string drawing;   // (a text's one run is the layer's style: no inline box)
+    std::string drawing;   // (a decorated input's boxes')
     head.as = evalRuns(p.e.n, i, runs, box, texts, drawing);
     head.layer = std::move(runs);
     ops.push_back(std::move(head));
+    pushDrawing(p.e, i, l, std::move(drawing), ops);
     drawn_.push_back({ p.e.n.path, (int)i, box, "text '" + textLabel(wide(texts[0].get<std::string>())) + "'" });
 }
+
+// An inline box - a paragraph run's (layers.md's "Inline boxes"), or one of the host's drawn in a decorated input -: its
+// size in device units (none: width below 0), and what it is drawn as, which outlives the pass
+struct Core::InlineBox {
+    float width = -1, ascent = 0, descent = 0;
+    const json* given = nullptr;
+    static InlineBox of(const json& run, float z);
+};
 
 namespace {
 // evalRuns' runs and glyphs: each run's style as measured, each glyph's ink and its place along the line
@@ -6848,17 +6883,12 @@ struct RunGlyph {
     TextMeasure::Ink ink;
     float x = 0;
 };
-// A paragraph run's inline box (layers.md's "Inline boxes"): its size in device units (none: width below 0), and what it
-// is drawn as - the run's, which outlives the pass
-struct InlineBox {
-    float width = -1, ascent = 0, descent = 0;
-    const json* given = nullptr;
-};
 constexpr float kBoxBaseline = .3f;   // (a line holds a box this many of its size below its pitch's middle: where its baseline is taken to be)
 constexpr double kMostBoxSide = 1e5;   // (design units: a box's width, ascent and descent at most, as a decorated span's sizes)
+}
 
 // (a run's "inlineBox" at zoom z; none when it is not one: no object, a side missing, not finite or below 0, or no room)
-InlineBox inlineBoxOf(const json& run, float z)
+Core::InlineBox Core::InlineBox::of(const json& run, float z)
 {
     const auto it = run.is_object() ? run.find("inlineBox") : run.end();
     if (it == run.end() || !it->is_object()) return {};
@@ -6870,7 +6900,6 @@ InlineBox inlineBoxOf(const json& run, float z)
     const float width = side("width"), ascent = side("ascent"), descent = side("descent");
     if (width < 0 || ascent < 0 || descent < 0 || ascent + descent <= 0) return {};
     return { width * z, ascent * z, descent * z, &*it };
-}
 }
 
 // evalRuns' shared state: the layer, its op as it is made, its runs and glyphs, where the line sits
@@ -7151,7 +7180,11 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
     p.op.opacity = layerOpacity(l);
     p.op.clipBox = box;
     p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
-    if (wrapsInput(l)) return evalWrapped(p, texts);
+    if (wrapsInput(l)) {
+        RunsOp op = evalWrapped(p, texts);
+        drawing = std::move(p.drawing);
+        return op;
+    }
     if (paragraphLayer(l)) {
         RunsOp op = evalParagraph(p, texts);
         drawing = std::move(p.drawing);
@@ -7186,7 +7219,7 @@ RunsOp Core::evalWrapped(RunsPass& p, const json& texts)
         for (const auto& t : texts)
             if (t.is_string()) joined += t.get_ref<const std::string&>();
     const std::string& text = p.editing ? edit_.text : joined;
-    layOutWrapped(w, text, p.editing ? decorCaret(w) : std::nullopt);
+    layOutWrapped(w, text, p.editing ? decorEnds(w) : Ends{});
     if (p.editing) {
         edit_.line = p.box;
         if (edit_.placeX >= 0) placePendingClick(w);   // (an edit begun by a click before its text was laid out)
@@ -7300,7 +7333,21 @@ void Core::wrapDecorations(Wrapped& w, const RunsPass& p)
 float Core::Wrapped::lineLeft(const wrap::Line& l) const
 {
     const float room = in.w - l.left - l.right - layout.extent(l);
-    return in.x + l.left + (align == "center" ? room / 2 : align == "right" ? room : 0);
+    return in.x + l.left + (align == "center" || centredBox(l) ? room / 2 : align == "right" ? room : 0);
+}
+
+bool Core::Wrapped::centredBox(const wrap::Line& l) const
+{
+    if (!decorations) return false;
+    const typeset::Paragraph& p = layout.para(l);
+    bool found = false;
+    for (uint32_t g = l.g0; g < l.g1; ++g) {
+        const typeset::Glyph& q = p.glyphs[g];
+        if (q.hidden || q.inner || (!q.boxed && (q.ch == L' ' || q.ch == L'\t'))) continue;
+        if (!q.boxed || found || !boxes[q.run - kBoxRun].box->center) return false;
+        found = true;
+    }
+    return found;
 }
 
 float Core::Wrapped::baseline(size_t i) const
@@ -7330,6 +7377,7 @@ void Core::measureFaces(Wrapped& w, TextMeasure& M) const
     for (size_t k = 1; k < w.decorations->looks().size(); ++k) {
         const json& over = w.decorations->looks()[k].style;
         Face f = own;
+        f.look = (uint32_t)k;
         f.style = w.style;
         f.style.update(over);
         if (over.contains("size")) f.size = over["size"].get<float>() * w.zoom;
@@ -7340,8 +7388,133 @@ void Core::measureFaces(Wrapped& w, TextMeasure& M) const
     }
 }
 
+// A decorated input's layout in the making: its paragraphs' blocks as decorated, which paragraphs a fold takes (by its
+// first one: its last), the colour of a failed fold's paragraphs, the coloured faces made past the looks', and the runs'
+// styles and line boxes by their numbers
+struct Core::Decorating {
+    Wrapped& w;
+    const decor::HostBoxes& boxes;
+    std::vector<wrap::Block> blocks;
+    std::vector<size_t> foldedTo;
+    std::vector<const json*> failed;
+    std::map<std::pair<uint32_t, std::string>, uint32_t> coloureds;
+    wrap::Source source;
+    std::vector<typeset::Style> styles, boxStyles;   // (by face, by box slot)
+    std::vector<wrap::RunBox> boxLines;   // (by box slot)
+    bool full = false;   // (a box found no slot left: it is text)
+
+    // (the slots start again once most are of boxes no longer asked for)
+    void keepSlots(size_t asked)
+    {
+        constexpr size_t kSlack = 64;
+        if (w.boxSlots.size() > kSlack + 2 * asked) w.boxSlots.clear();
+        w.boxes.assign(w.boxSlots.size(), BoxFace{});
+    }
+    // (a face as TextLayout.h places its units and EditWrap.h sizes its lines)
+    typeset::Style styleOf(const Face& f, wrap::RunBox& line) const
+    {
+        const decor::Look& look = w.decorations->looks()[f.look];
+        uint64_t key = hashMix(w.styleKey, hashText(look.key));
+        if (f.style.contains("color")) key = hashMix(key, hashJson(f.style["color"]));
+        line = { f.size * w.lineHeight, f.metrics.baseline, f.metrics.height - f.metrics.baseline, look.hidden };
+        return { key, w.spacing, w.gap, w.optical, 0, look.hidden };
+    }
+    void addFaces()
+    {
+        for (const Face& f : w.faces) {
+            wrap::RunBox line;
+            styles.push_back(styleOf(f, line));
+            source.boxes.push_back(line);
+        }
+    }
+    // (a box one unit, its line as much higher as it needs, with the leading the text's lines have)
+    void setBox(uint32_t slot, const BoxFace& b)
+    {
+        const Face& f = w.faces[b.face];
+        wrap::RunBox line;
+        typeset::Style style = styleOf(f, line);
+        style.boxed = true;
+        style.boxWidth = b.width;
+        for (const float v : { b.width, b.ascent, b.descent }) style.key = hashMix(style.key, hashFloat(v));
+        if (slot >= boxStyles.size()) {
+            boxStyles.resize(slot + 1);
+            boxLines.resize(slot + 1);
+        }
+        boxStyles[slot] = style;
+        boxLines[slot] = { std::max(line.pitch, b.ascent + b.descent + (w.lineHeight - 1) * f.size), b.ascent, b.descent, false, true };
+    }
+    bool strictlyInside(const std::optional<size_t>& at, size_t from, size_t to) const { return at && *at > from && *at < to; }
+    // (a fold is taken while its drawing can be shown, the caret is nowhere in it and the anchor not strictly inside - its
+    // run's number then, else 0; one whose drawing failed colours its paragraphs)
+    uint32_t fold(const decor::Stretch& s)
+    {
+        const auto box = boxes.find(s.box->name);
+        if (box && box->error && !s.box->error.is_null())
+            for (size_t i = s.first; i <= s.last; ++i) failed[i] = &s.box->error;
+        const bool in = w.caret && *w.caret >= s.from && *w.caret <= s.to;
+        if (!box || !box->sized() || in || strictlyInside(w.anchor, s.from, s.to)) return 0;
+        // (one block: the last's inset, the first's space above and the last's below, no panel - what the box has room in)
+        const wrap::Block& end = blocks[s.last];
+        const wrap::Block one{ end.left - end.pad, 0, blocks[s.first].before, end.after, 0, 0, end.empty, true };
+        const uint32_t run = boxed(s.look, s.box->name, box, w.in.w - one.left);
+        if (!run) return 0;
+        foldedTo[s.first] = s.last;
+        blocks[s.first] = one;
+        return run;
+    }
+    // (a box span's run number where it can be shown - not with an end of the selection strictly inside it -, else 0)
+    uint32_t span(const decor::Stretch& s)
+    {
+        const auto box = boxes.find(s.box->name);
+        if (!box || !box->sized() || strictlyInside(w.caret, s.from, s.to) || strictlyInside(w.anchor, s.from, s.to)) return 0;
+        const uint32_t face = failed[s.first] ? coloured(s.look, *failed[s.first]) : s.look;
+        return boxed(face, s.box->name, box, w.in.w - blocks[s.first].left - blocks[s.first].right);
+    }
+    // (the face of `base` in another colour; none left below the boxes' numbers, base)
+    uint32_t coloured(uint32_t base, const json& colour)
+    {
+        if (w.faces.size() >= kBoxRun) return base;
+        const auto [it, added] = coloureds.try_emplace({ base, colour.dump() }, (uint32_t)w.faces.size());
+        if (added) {
+            Face f = w.faces[base];
+            f.style["color"] = colour;
+            w.faces.push_back(std::move(f));
+        }
+        return it->second;
+    }
+    // (the run number of a box drawn in `face` on a line `room` wide - one wider scaled to fit it; 0: no slot is left)
+    uint32_t boxed(uint32_t face, const std::string& name, std::shared_ptr<const decor::HostBox> box, float room)
+    {
+        const float size = w.faces[face].size, width = box->width * size;
+        const float k = width > room && room > 0 ? room / width : 1;
+        const std::string key = std::to_string(face) + ' ' + (k < 1 ? std::to_string(room) : std::string()) + ' ' + name;
+        auto it = w.boxSlots.find(key);
+        if (it == w.boxSlots.end()) {
+            full |= w.boxSlots.size() >= decor::kMostBoxes;
+            if (w.boxSlots.size() >= decor::kMostBoxes) return 0;
+            it = w.boxSlots.emplace(key, (uint32_t)w.boxSlots.size()).first;
+        }
+        const uint32_t slot = it->second;
+        if (slot >= w.boxes.size()) w.boxes.resize(slot + 1);
+        BoxFace& b = w.boxes[slot];
+        b = { face, std::move(box), width * k, 0, 0 };
+        b.ascent = b.box->ascent * size * k;
+        b.descent = b.box->descent * size * k;
+        setBox(slot, b);
+        return kBoxRun + slot;
+    }
+    // (a stretch of text's face: its look's, in its error's colour where it - or its paragraphs' fold - failed)
+    uint32_t text(const decor::Stretch& s)
+    {
+        const uint32_t face = failed[s.first] ? coloured(s.look, *failed[s.first]) : s.look;
+        if (!s.box || s.box->error.is_null()) return face;
+        const auto box = boxes.find(s.box->name);
+        return box && box->error ? coloured(face, s.box->error) : face;
+    }
+};
+
 // (what TextLayout.h and EditWrap.h lay out: the text as one run in the input's style, or - decorated, asked of its
-// function now - as its looks' runs, each look's line box and each paragraph's block)
+// function now - decoratedSource's)
 wrap::Source Core::wrappedSource(Wrapped& w, std::string_view text, TextMeasure& M)
 {
     if (w.decorations) {
@@ -7357,34 +7530,66 @@ wrap::Source Core::wrappedSource(Wrapped& w, std::string_view text, TextMeasure&
         if (!w.decorations->problem().empty()) error = w.decorations->problem();
     }
     measureFaces(w, M);
-    const auto lineBox = [&](const Face& f, bool hidden) { return wrap::RunBox{ f.size * w.lineHeight, f.metrics.baseline, f.metrics.height - f.metrics.baseline, hidden }; };
-    const auto style = [&](uint64_t key, bool hidden) { return typeset::Style{ key, w.spacing, w.gap, w.optical, 0, hidden }; };
-    if (!w.decorations) return { { { text, style(w.styleKey, false) } }, { lineBox(w.faces[0], false) }, {} };
-    wrap::Source s;
-    std::vector<typeset::Style> styles;
-    for (size_t k = 0; k < w.faces.size(); ++k) {
-        const decor::Look& look = w.decorations->looks()[k];
-        styles.push_back(style(hashMix(w.styleKey, hashText(look.key)), look.hidden));
-        s.boxes.push_back(lineBox(w.faces[k], look.hidden));
+    if (w.decorations) return decoratedSource(w, text);
+    const Face& own = w.faces.front();
+    return { { { text, { w.styleKey, w.spacing, w.gap, w.optical } } }, { { own.size * w.lineHeight, own.metrics.baseline, own.metrics.height - own.metrics.baseline } }, {} };
+}
+
+// (a paragraph's block as decorated, in device units)
+static wrap::Block blockOf(const decor::Paragraph& p, const std::vector<decor::Panel>& panels, float z)
+{
+    const decor::Block& b = p.block;
+    const float pad = b.panel ? panels[b.panel - 1].pad * z : 0;
+    return { b.indent * z + pad, pad, b.before * z, b.after * z, pad, b.panel, p.empty };
+}
+
+// (a decorated input's text as its stretches' runs, each in its face - a look's, a box's -, and each paragraph's block, a
+// fold's paragraphs one: the last's, with the first's space above and no panel)
+wrap::Source Core::decoratedSource(Wrapped& w, std::string_view text)
+{
+    const auto& paragraphs = w.decorations->paragraphs();
+    Decorating d{ w, boxes_, {}, std::vector<size_t>(paragraphs.size(), SIZE_MAX), std::vector<const json*>(paragraphs.size()), {}, {}, {}, {}, {} };
+    size_t asked = 0;
+    for (const decor::Paragraph* p : paragraphs) {
+        d.blocks.push_back(blockOf(*p, w.decorations->panels(), w.zoom));
+        asked += p->boxes.size() + !p->fold.box.name.empty();
     }
-    s.runs = w.decorations->runs(text, styles);
-    const float z = w.zoom;
-    for (const decor::Paragraph* p : w.decorations->paragraphs()) {
-        const decor::Block& b = p->block;
-        const float pad = b.panel ? w.decorations->panels()[b.panel - 1].pad * z : 0;
-        s.blocks.push_back({ b.indent * z + pad, pad, b.before * z, b.after * z, pad, b.panel, p->empty });
+    d.keepSlots(asked);
+    // (the folds asked first, then each paragraph's spans: a failed fold's colour is on its spans)
+    const std::vector<decor::Stretch> stretches = w.decorations->stretches(text, [&](const decor::Stretch& s) { return s.fold ? d.fold(s) : d.span(s); });
+    if (d.full) error = "decorate: more than " + std::to_string(decor::kMostBoxes) + " boxes drawn";
+    std::vector<uint32_t> numbers;
+    numbers.reserve(stretches.size());
+    for (const decor::Stretch& s : stretches) numbers.push_back(s.run ? s.run : d.text(s));
+    d.addFaces();
+    wrap::Source& source = d.source;
+    if (!w.boxes.empty()) {   // (the boxes' runs numbered past the faces')
+        source.boxes.resize(kBoxRun);
+        source.boxes.insert(source.boxes.end(), d.boxLines.begin(), d.boxLines.end());
     }
-    return s;
+    source.runs.reserve(stretches.size());
+    for (size_t k = 0; k < stretches.size(); ++k) {
+        const uint32_t n = numbers[k];
+        source.runs.push_back({ text.substr(stretches[k].from, stretches[k].to - stretches[k].from), n < kBoxRun ? d.styles[n] : d.boxStyles[n - kBoxRun], n });
+    }
+    for (size_t i = 0; i < paragraphs.size(); ++i) {
+        source.blocks.push_back(d.blocks[i]);
+        if (d.foldedTo[i] != SIZE_MAX) i = d.foldedTo[i];
+    }
+    return std::move(source);
 }
 
 // (its lines for text: laid out again only when its text, width, style or - decorated - caret changed - and then only its
 // changed paragraphs, each UTF-16 unit - as the core draws text - measured in its look's face and placed by TextLayout.h)
-void Core::layOutWrapped(Wrapped& w, std::string_view text, std::optional<size_t> caret)
+void Core::layOutWrapped(Wrapped& w, std::string_view text, Ends ends)
 {
-    if (!w.decorations) caret.reset();
-    if (!w.stale && w.caret == caret && w.layout.current(hashText(text), w.in.w, w.styleKey)) return;
+    if (!w.decorations) ends = {};
+    const uint64_t boxes = w.decorations ? boxes_.version() : 0;
+    if (!w.stale && w.caret == ends.caret && w.anchor == ends.anchor && w.boxesSeen == boxes && w.layout.current(hashText(text), w.in.w, w.styleKey)) return;
     w.stale = false;
-    w.caret = caret;
+    w.caret = ends.caret;
+    w.anchor = ends.anchor;
+    w.boxesSeen = boxes;
     FallbackMeasure fallback;
     OutlineMeasure M(measure ? *measure : fallback, outlines.get());
     const wrap::Source source = wrappedSource(w, text, M);
@@ -7408,7 +7613,7 @@ Core::Wrapped* Core::editWrap()
     if (!edit_.active || !edit_.multiline) return nullptr;
     const auto it = wrapped_.find(wrapKey(edit_.path, edit_.layer));
     if (it == wrapped_.end() || it->second.pitch <= 0) return nullptr;
-    layOutWrapped(it->second, edit_.text, decorCaret(it->second));
+    layOutWrapped(it->second, edit_.text, decorEnds(it->second));
     return it->second.layout.lines().empty() ? nullptr : &it->second;
 }
 
@@ -7563,7 +7768,7 @@ void Core::wrappedBackgrounds(RunsPass& p, const Wrapped& w)
         for (const typeset::Paragraph::Piece& piece : para.pieces) {
             const uint32_t from = std::max(at, para.bytes[l.g0]), to = std::min(piece.end, para.bytes[l.g1]);
             at = piece.end;
-            const decor::Look& look = w.decorations->looks()[piece.run];
+            const decor::Look& look = w.decorations->looks()[w.faceOf(piece.run).look];
             if (from >= to || look.hidden) continue;   // (a hidden stretch breaks none)
             if (look.background.is_null()) {
                 close();
@@ -7571,7 +7776,7 @@ void Core::wrappedBackgrounds(RunsPass& p, const Wrapped& w)
             }
             const uint32_t start = w.layout.byteOf(l, l.g0) - para.bytes[l.g0];   // (the paragraph's first byte in the text)
             const float x0 = x + w.layout.xOf(l, start + from), x1 = x + w.layout.xOf(l, start + to);
-            const TextMeasure::Line& m = w.faces[piece.run].metrics;
+            const TextMeasure::Line& m = w.faceOf(piece.run).metrics;
             const float top = base - m.baseline, bottom = top + m.height;
             if (open && open->background == look.background && open->radius == look.radius) {
                 const float high = std::min(fill.r.y, top), low = std::max(fill.r.y + fill.r.h, bottom);
@@ -7598,32 +7803,63 @@ std::vector<uint32_t> Core::lookInks(const RunsPass& p, const Wrapped& w)
     return inks;
 }
 
-// (each line in sight's glyphs, on its baseline, in their looks' faces and colours - hidden ones none; a selected one's
-// colour its own)
+// (a multi-line input's glyphs' colours: each face's, and a selected one's own - between bytes a and b - when it has one)
+struct Core::GlyphInks {
+    std::vector<uint32_t> faces;
+    bool recoloured = false;
+    uint32_t picked = 0, a = 0, b = 0;
+};
+
+// (each line in sight's glyphs, on its baseline, in their faces and colours - hidden ones none - and its boxes' drawing)
 void Core::wrappedGlyphs(RunsPass& p, const Wrapped& w)
 {
-    const auto& lines = w.layout.lines();
     const json& in = p.l["input"];
-    const std::vector<uint32_t> inks = lookInks(p, w);
-    const bool recoloured = in.contains("selectionText");
-    const uint32_t picked = recoloured ? colourOf(in["selectionText"], 0xffffff) : 0;
-    const uint32_t a = p.editing ? (uint32_t)std::min(edit_.caret, edit_.anchor) : 0, b = p.editing ? (uint32_t)std::max(edit_.caret, edit_.anchor) : 0;
-    const auto [first, last] = linesInSight(p.op.clipBox, lines, w.lineTop(0));
-    for (size_t li = first; li < last; ++li) {
-        const wrap::Line& l = lines[li];
-        const typeset::Paragraph& para = w.layout.para(l);
-        const float base = w.baseline(li), x = w.lineLeft(l) - para.origin(l.g0);
-        for (uint32_t g = l.g0; g < l.g1; ++g) {
-            const typeset::Glyph& q = para.glyphs[g];
-            const bool hyphen = typeset::unbrokenHidden(q.ch);   // (shown only where its line breaks, as a hyphen-minus)
-            if (q.hidden || (hyphen && !(g + 1 == l.g1 && l.hyphen > 0))) continue;
-            const uint32_t at = w.layout.byteOf(l, g);
-            const float advance = hyphen ? l.hyphen : q.advance;
-            const Face& f = w.faces[q.run];
-            p.op.glyphs.push_back(
-                { hyphen ? L'-' : q.ch, { x + q.x, base - f.metrics.baseline, advance + 2, f.metrics.height }, f.size, f.bold, recoloured && at >= a && at < b ? picked : inks[q.run], q.run, base });
-        }
+    GlyphInks inks{ lookInks(p, w), in.contains("selectionText") };
+    inks.picked = inks.recoloured ? colourOf(in["selectionText"], 0xffffff) : 0;
+    if (p.editing) {
+        inks.a = (uint32_t)std::min(edit_.caret, edit_.anchor);
+        inks.b = (uint32_t)std::max(edit_.caret, edit_.anchor);
     }
+    const auto [first, last] = linesInSight(p.op.clipBox, w.layout.lines(), w.lineTop(0));
+    for (size_t li = first; li < last; ++li) wrappedLine(p, w, li, inks);
+    clipDrawing(p);
+}
+
+void Core::wrappedLine(RunsPass& p, const Wrapped& w, size_t li, const GlyphInks& inks)
+{
+    const wrap::Line& l = w.layout.lines()[li];
+    const typeset::Paragraph& para = w.layout.para(l);
+    const float base = w.baseline(li), x = w.lineLeft(l) - para.origin(l.g0);
+    for (uint32_t g = l.g0; g < l.g1; ++g) {
+        const typeset::Glyph& q = para.glyphs[g];
+        if (q.boxed) {   // (no unit of a box is drawn as text)
+            const BoxFace& b = w.boxes[q.run - kBoxRun];
+            if (!q.inner) drawBox(p, { b.width, b.ascent, b.descent, &b.box->given }, p.op.styles[b.face], { x + q.x, base });
+            continue;
+        }
+        const bool hyphen = typeset::unbrokenHidden(q.ch);   // (shown only where its line breaks, as a hyphen-minus)
+        if (q.hidden || (hyphen && !(g + 1 == l.g1 && l.hyphen > 0))) continue;
+        const uint32_t at = w.layout.byteOf(l, g);
+        const float advance = hyphen ? l.hyphen : q.advance;
+        const Face& f = w.faces[q.run];
+        p.op.glyphs.push_back({ hyphen ? L'-' : q.ch,
+                                { x + q.x, base - f.metrics.baseline, advance + 2, f.metrics.height },
+                                f.size,
+                                f.bold,
+                                inks.recoloured && at >= inks.a && at < inks.b ? inks.picked : inks.faces[q.run],
+                                q.run,
+                                base });
+    }
+}
+
+// (the boxes' drawing held to the input's box, as its glyphs are: a viewport of its own, in the node's design units)
+void Core::clipDrawing(RunsPass& p)
+{
+    if (p.drawing.empty()) return;
+    const float z = p.n.z;
+    const Rect& c = p.op.clipBox;
+    const std::string x = svgNum((c.x - p.n.r.x) / z), y = svgNum((c.y - p.n.r.y) / z), w = svgNum(std::max(0.f, c.w) / z), h = svgNum(std::max(0.f, c.h) / z);
+    p.drawing = "<svg x=\"" + x + "\" y=\"" + y + "\" width=\"" + w + "\" height=\"" + h + "\" viewBox=\"" + x + " " + y + " " + w + " " + h + "\" overflow=\"hidden\">" + p.drawing + "</svg>";
 }
 
 // (the selection, line by line in sight: from its start - or the line's - to its end - or the line's, a line break
@@ -7760,7 +7996,7 @@ void Core::prepareParagraph(RunsPass& p, const json& texts, typeset::Prepared& p
     for (size_t k = 0; k < p.runs.size(); ++k) {
         const RunStyle& r = p.runs[k];
         p.op.texts.push_back(k < texts.size() && texts[k].is_string() ? texts[k].get<std::string>() : std::string());
-        p.boxes.push_back(inlineBoxOf(p.l["runs"][k], p.n.z));
+        p.boxes.push_back(InlineBox::of(p.l["runs"][k], p.n.z));
         // (the op's style says the box's size; what draws it goes in the layer's drawing, once)
         if (p.boxes[k].given) p.op.styles[k]["inlineBox"].erase("svg");
         else p.op.styles[k].erase("inlineBox");
@@ -7888,9 +8124,9 @@ float Core::lineOfRunsX(const RunsPass& p, const typeset::Prepared& prepared, co
 // (a box's drawing at x on a line's baseline, added to the layer's: its fragment held to the SVG subset, its
 // currentColor the run's ink; its viewBox mapped onto the box, else its units the design's from the box's start on the
 // baseline)
-void Core::drawBox(RunsPass& p, uint32_t run, float x, float base)
+void Core::drawBox(RunsPass& p, const InlineBox& box, const json& style, BoxPlace at)
 {
-    const InlineBox& box = p.boxes[run];
+    const float x = at.x, base = at.baseline;
     const auto svg = box.given->find("svg");
     if (svg == box.given->end() || !svg->is_string()) return;
     const float z = p.n.z, left = (x - p.n.r.x) / z, baseline = (base - p.n.r.y) / z;
@@ -7906,7 +8142,7 @@ void Core::drawBox(RunsPass& p, uint32_t run, float x, float base)
         place = "translate(" + svgNum(left) + " " + svgNum(baseline - box.ascent / z) + ") scale(" + scales + ") translate(" + svgNum(-vx) + " " + svgNum(-vy) + ")";
     }
     char ink[8];
-    std::snprintf(ink, sizeof ink, "#%06x", (unsigned)(colourOf(p.op.styles[run].value("color", json()), defaultTextInk) & 0xffffff));
+    std::snprintf(ink, sizeof ink, "#%06x", (unsigned)(colourOf(style.value("color", json()), defaultTextInk) & 0xffffff));
     std::string body = svg->get<std::string>();
     for (size_t k = body.find("currentColor"); k != std::string::npos; k = body.find("currentColor", k + 7)) body.replace(k, 12, ink);
     p.drawing += "<g transform=\"" + place + "\" fill=\"" + ink + "\">" + svgSubset(body) + "</g>";
@@ -7928,7 +8164,7 @@ void Core::paragraphGlyphs(RunsPass& p, const typeset::Paragraph& para, const ty
     for (uint32_t g = g0; g < g1; ++g) {
         const typeset::Glyph& q = para.glyphs[g];
         if (q.boxed) {   // (no unit of a box is drawn as text, nor a space of it justified)
-            if (!q.inner) drawBox(p, q.run, x0 + q.x + shift, base);
+            if (!q.inner) drawBox(p, p.boxes[q.run], p.op.styles[q.run], { x0 + q.x + shift, base });
             continue;
         }
         if (typeset::unbrokenHidden(q.ch)) continue;

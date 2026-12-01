@@ -62,8 +62,8 @@ places in that text. Nothing of any markup language is in the core.
 | `caret` | the caret's offset in it, in UTF-16 units (0 to `text.length`, a JavaScript index); `null` when the caret is in another paragraph, or the input is not edited |
 | `state` | what the paragraph before returned as its `state`; `null` for the first |
 
-It returns an array of spans, or `{ "spans": [...], "state": any JSON }` - `state` is handed to the next paragraph (a
-fence open, a list's depth); left out, `null`.
+It returns an array of spans, or `{ "spans": [...], "state": any JSON, "fold": ... }` - `state` is handed to the next
+paragraph (a fence open, a list's depth); left out, `null`; `fold`: below, "Boxes and folds".
 
 A span is `{ "from": n, "to": n, "style": {...} }`, `from` and `to` UTF-16 offsets in the paragraph (clamped to it).
 Spans may overlap: each stretch's style is the styles of the spans over it laid one on the other, in the array's order,
@@ -80,6 +80,8 @@ member by member. Every member is optional:
 | `radius` | the background's corner radius, design units |
 | `hidden` | `true`: no room, not drawn, not a break opportunity, and no caret stop between two hidden units - the stretch's two edges are stops |
 | `block` | the paragraph's block (below): of any span in it, whatever its stretch; later spans over earlier, member by member |
+| `box` | the name of one of the host's drawings, drawn in the stretch's place (below) |
+| `boxError` | a colour or `"$key"`: the stretch's text while that drawing says it failed |
 
 | `block` member | |
 |---|---|
@@ -88,6 +90,24 @@ member by member. Every member is optional:
 | `panel` | `{ "color": c, "radius": r, "pad": p }`: a fill across the padded box behind the paragraph; paragraphs one after another with an equal panel share one. `pad` is the room above the first line, below the last, and left and right of the text (added to `indent`) |
 
 An empty paragraph's line takes the style of all its spans (`{ "from": 0, "to": 0, "style": ... }`).
+
+**Boxes and folds** (the spec's "Boxes" and "Folds"). The function reads no state, so it names a drawing and the host
+gives them: a state patch's `#boxes` (`Core::setBoxes`; `HostBoxes` in Decorate.h), merged by name, `null` removing one,
+held apart from the state - no view is copied or converted for them - and across roots (`forget`). A box is
+`{ width, ascent, descent` (ems of the stretch's size) `, svg, viewBox, center, error }`. The stretch is one boxed run
+(TextLayout.h) while the box has a size and neither the caret nor the anchor is strictly inside it - held, like the rest
+of the decorations, while the button is -, scaled down when wider than its line; its line as high as it needs. A
+result's `fold: { lines, box, error }` makes that paragraph and the `lines` before it one boxed run (its line feeds
+inside it, so one paragraph of the layout) while the box has a size, the caret is in none of them and the anchor not
+strictly inside; Up and Down enter it at the end they come from (`wrap::Line::whole`). The boxes in sight are one SVG op
+after the runs op, in a viewport clipped to the input's box; a drawing's `<text>`, which the renderers draw themselves,
+past that clip, is kept only where its place is in the box. A box span cut by other spans is one stretch while it is
+drawn, its cuts' own looks while it is text (`Decorations::stretches`); a decoration kept from another incoming state,
+while a change is carried, loses its boxes and fold. A change of `#boxes` draws the decorated inputs' parts
+live at the next frame and lays their lines out again - nothing is asked of the function.
+
+Box runs are numbered from `Core::kBoxRun`, past the looks' faces, by a slot each name in a face keeps while the slots
+are few, so that a paragraph measured with a box is kept while another comes into the text or leaves it.
 
 **Limits.** A paragraph takes 2000 spans (more are passed over), and of those over one place the last 32 apply. At most
 1024 looks and 256 panels are kept (past them, plain); those no paragraph uses any more are dropped. Sizes and a block's
@@ -138,8 +158,8 @@ width), `Core.cpp` (`wrappedSource`, `wrappedPanels`, `wrappedBackgrounds`). The
 multi-line input's: panels and backgrounds are its `fills` (panels, then backgrounds, then the selection and the caret),
 each look one of its `runs`. Conformance cases: `tests/conformance/decorate.json`.
 
-Not in this version: a hanging indent, tables, images and boxes in place of text, a panel inset with its block's indent,
-and the state the function reads.
+Not in this version: a hanging indent, tables, a panel inset with its block's indent, and the
+state the function reads.
 
 ## Cost
 
@@ -169,3 +189,8 @@ closed at the top of a decorated 50 KB chapter`, medians of 9 runs, the key and 
 1.9 ms; opening it 4.0 ms, the change carried to the end in 4 more frames of at most 1.6 ms (205 paragraphs asked);
 closing it 3.3 ms and opening it again 3.6 ms, one paragraph asked, every changed paragraph measured again in that
 frame (a key typed with the fence open, most of the chapter then small code, 3.4 ms).
+
+Boxes (1 Dec 2026, Linux Release, the app's editor area typed into, a 50 KB chapter with 66 formulas): a keystroke 1.82 ms
+without formulas, 1.88 with their source, 1.94 with them drawn. Their 380 KB of drawings kept in a state member bound
+down to the input cost 2.9 ms a keystroke more - copied, hashed and converted for every script call -, which is why
+they are no state.

@@ -98,7 +98,7 @@ if(OOIDGET_CORE_TESTS AND OOIDGET_CORE_SCRIPT)
     # The core alone, nothing drawn
     add_executable(ooidget_core_tests tests/Authoring_test.cpp tests/AuthoringSvg_test.cpp tests/Core_test.cpp tests/WidgetScriptValues_test.cpp tests/SvgSubset_test.cpp
         tests/DitherStopBorrow_test.cpp tests/ScriptScope_test.cpp tests/Arrange_test.cpp tests/Conformance_test.cpp tests/Extensions_test.cpp
-        tests/Plugins_test.cpp tests/ComponentResolve_test.cpp tests/Script_test.cpp tests/VectorPath_test.cpp tests/VectorPathSet_test.cpp tests/SpscLatestValue_test.cpp tests/Multiline_test.cpp tests/EditWrap_test.cpp tests/TextLayout_test.cpp tests/Selection_test.cpp tests/Decorate_test.cpp)
+        tests/Plugins_test.cpp tests/ComponentResolve_test.cpp tests/Script_test.cpp tests/VectorPath_test.cpp tests/VectorPathSet_test.cpp tests/SpscLatestValue_test.cpp tests/Multiline_test.cpp tests/EditWrap_test.cpp tests/TextLayout_test.cpp tests/Selection_test.cpp tests/Decorate_test.cpp tests/DecorateBoxes_test.cpp)
     ooidget_link_libraries(ooidget_core_tests PRIVATE ooidget_core ooidget_plugins Catch2::Catch2WithMain)
     # Small cross-runtime geometry probe: no window or application dependency.
     add_executable(ooidget_core_phase_probe tests/CorePhaseTrace_probe.cpp tests/CountingAlloc.cpp)

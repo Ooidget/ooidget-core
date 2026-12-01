@@ -34,9 +34,10 @@ struct Placer {
     std::optional<Glyph> last;   // (the last unit placed that moves the next, its ink and its letterSpacing)
     Ink before;
     float spacing = 0;
-    void place(wchar_t ch, uint32_t run, const Style& s, uint32_t byte)
+    // (inner: not the first unit of its run's piece - a box's are one unit)
+    void place(wchar_t ch, uint32_t run, const Style& s, uint32_t byte, bool within)
     {
-        const bool inner = s.boxed && !p.glyphs.empty() && p.glyphs.back().boxed && p.glyphs.back().run == run;
+        const bool inner = s.boxed && within;
         p.bytes.push_back(byte);
         if (s.hidden || inner || (!s.boxed && unbrokenHidden(ch))) {
             p.glyphs.push_back({ ch, run, s.hidden, s.boxed, inner, last ? last->x + last->advance : 0, 0 });
@@ -567,7 +568,7 @@ void Prepared::placeUnits(Paragraph& p, size_t para, const Measure& measure) con
     Placer placer{ measure, p };
     p.glyphs.reserve(p.text.size());
     p.bytes.reserve(p.text.size() + 1);
-    size_t piece = 0;
+    size_t piece = 0, placed = SIZE_MAX;   // (the piece of the unit before)
     for (size_t i = 0; i < p.text.size();) {
         while (i >= p.pieces[piece].end) ++piece;
         uint32_t cp = 0;
@@ -576,7 +577,7 @@ void Prepared::placeUnits(Paragraph& p, size_t para, const Measure& measure) con
         if (n < 0) units += (wchar_t)(unsigned char)p.text[i];
         else render::appendUtf16(units, cp);
         const Style& style = *spans_[firsts_[para] + piece].style;
-        for (const wchar_t ch : units) placer.place(ch, p.pieces[piece].run, style, (uint32_t)i);
+        for (const wchar_t ch : units) placer.place(ch, p.pieces[piece].run, style, (uint32_t)i, std::exchange(placed, piece) == piece);
         i += n < 0 ? 1 : (size_t)n + 1;
     }
     p.bytes.push_back((uint32_t)p.text.size());

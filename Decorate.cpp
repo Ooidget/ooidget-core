@@ -106,6 +106,15 @@ Look lookOf(const json& style)
     return look;
 }
 
+// (a box as a name and its error's colour; no name, or an empty one: none)
+BoxName boxName(const json& of, const char* name, const char* error)
+{
+    BoxName box;
+    if (const auto n = of.find(name); n != of.end() && n->is_string()) box.name = n->get<std::string>();
+    if (const auto e = of.find(error); e != of.end() && e->is_string() && !box.name.empty()) box.error = *e;
+    return box;
+}
+
 // (the spans over one place after another: those begun at or before it and not ended, in the array's order - found by
 // the spans' starts and ends in turn, not by asking each span at each place)
 class Over {
@@ -133,18 +142,48 @@ private:
     std::set<size_t> on_;
 };
 
-// (the segments of a text the spans lie over: cut at every span's ends, each cut's style the styles of the spans over it
-// - the last kMostOverlap of them, more a problem - laid one on the other, in order)
-std::vector<std::pair<uint32_t, json>> cutsOf(const std::vector<Span>& spans, uint32_t size, std::string& problem)
+// (a stretch of a text the spans lie over, to byte `end`: its style, and the box span it is in, 0: none)
+struct Cut {
+    uint32_t end = 0, box = 0;
+    json style;
+};
+
+// (the last of the spans over a place - from `first` of those on it - that names a box, numbered from 1; none: 0)
+uint32_t boxOver(const std::vector<bool>& named, std::set<size_t>::const_iterator first, const std::set<size_t>& on)
+{
+    for (auto it = on.end(); it != first;)
+        if (named[*--it]) return (uint32_t)*it + 1;
+    return 0;
+}
+
+// (a box span another lies over, in whole or part, has no box: its cuts are not the whole of it)
+void dropOverlaid(std::vector<Cut>& cuts, const std::vector<Span>& spans)
+{
+    std::vector<uint32_t> covered(spans.size(), 0);
+    uint32_t from = 0;
+    for (const Cut& c : cuts) {
+        if (c.box) covered[c.box - 1] += c.end - from;
+        from = c.end;
+    }
+    for (Cut& c : cuts)
+        if (c.box && covered[c.box - 1] != spans[c.box - 1].to - spans[c.box - 1].from) c.box = 0;
+}
+
+// (the cuts of a text the spans lie over: at every span's ends, each cut's style the styles of the spans over it - the
+// last kMostOverlap of them, more a problem - laid one on the other, in order; each told the box span it is in)
+std::vector<Cut> cutsOf(const std::vector<Span>& spans, uint32_t size, std::string& problem)
 {
     std::vector<uint32_t> at{ 0, size };
+    std::vector<bool> named;
+    named.reserve(spans.size());
     for (const Span& s : spans) {
         at.push_back(s.from);
         at.push_back(s.to);
+        named.push_back(!boxName(*s.style, "box", "boxError").name.empty());
     }
     std::sort(at.begin(), at.end());
     at.erase(std::unique(at.begin(), at.end()), at.end());
-    std::vector<std::pair<uint32_t, json>> cuts;
+    std::vector<Cut> cuts;
     Over over(spans);
     for (size_t k = 1; k < at.size(); ++k) {
         const std::set<size_t>& on = over.from(at[k - 1]);
@@ -155,10 +194,62 @@ std::vector<std::pair<uint32_t, json>> cutsOf(const std::vector<Span>& spans, ui
         }
         json style = json::object();
         for (auto it = first; it != on.end(); ++it) overlay(style, *spans[*it].style);
-        cuts.emplace_back(at[k], std::move(style));
+        cuts.push_back({ at[k], boxOver(named, first, on), std::move(style) });
     }
+    dropOverlaid(cuts, spans);
     return cuts;
 }
+}
+
+namespace {
+// (a host's box as its patch gives it: no size unless its three sides are numbers of 0 or more, not all flat; without a
+// viewBox, its drawing's units its ems from its start on the baseline)
+std::shared_ptr<const HostBox> hostBox(const json& v)
+{
+    auto box = std::make_shared<HostBox>();
+    const auto side = [&](const char* key) {
+        const auto s = v.find(key);
+        const double d = s != v.end() && s->is_number() ? s->get<double>() : -1;
+        return std::isfinite(d) && d >= 0 ? (float)std::min(d, kMostEms) : -1.f;
+    };
+    const float width = side("width"), ascent = side("ascent"), descent = side("descent");
+    if (width >= 0 && ascent >= 0 && descent >= 0 && ascent + descent > 0) *box = { width, ascent, descent, false, false, {} };
+    const auto flagged = [&](const char* key) { return v.contains(key) && v[key].is_boolean() && v[key].get<bool>(); };
+    box->center = flagged("center");
+    box->error = flagged("error");
+    box->given = v;
+    if (!box->given.contains("viewBox") && box->width > 0) box->given["viewBox"] = { 0, -box->ascent, box->width, box->ascent + box->descent };
+    return box;
+}
+}
+
+bool HostBoxes::merge(const json& patch)
+{
+    if (!patch.is_object()) return true;
+    bool all = true;
+    for (const auto& [name, v] : patch.items()) {
+        if (v.is_null()) {
+            if (boxes_.erase(name)) ++version_;
+            continue;
+        }
+        if (!v.is_object()) continue;
+        const auto held = boxes_.find(name);
+        if (held == boxes_.end() && boxes_.size() >= kMostBoxes) {
+            all = false;
+            continue;
+        }
+        auto box = hostBox(v);
+        if (held != boxes_.end() && held->second->given == box->given) continue;   // (the same again: nothing changed)
+        boxes_[name] = std::move(box);
+        ++version_;
+    }
+    return all;
+}
+
+std::shared_ptr<const HostBox> HostBoxes::find(const std::string& name) const
+{
+    const auto it = boxes_.find(name);
+    return it == boxes_.end() ? nullptr : it->second;
 }
 
 struct Decorations::Pass {
@@ -280,7 +371,42 @@ std::vector<Span> Decorations::returnedSpans(const json& r, const std::string& t
         return {};
     }
     if (r.contains("state")) out.state = r["state"].dump(-1, ' ', false, json::error_handler_t::replace);
+    out.fold = foldOf(r);
     return spansOf(r.contains("spans") ? r["spans"] : none, text, problem_);
+}
+
+// (what was returned's "fold": { lines, box, error }; none, or one that is no fold - a problem -: no fold)
+Fold Decorations::foldOf(const json& returned)
+{
+    const auto it = returned.find("fold");
+    if (it == returned.end()) return {};
+    const json& f = *it;
+    const bool whole = f.is_object() && f.contains("lines") && f["lines"].is_number() && f["lines"].get<double>() >= 0 && f.contains("box") && f["box"].is_string();
+    if (!whole) {
+        problem_ = "decorate: a fold is { lines, box }, not " + f.dump(-1, ' ', false, json::error_handler_t::replace);
+        return {};
+    }
+    return { (uint32_t)std::min(f["lines"].get<double>(), kMostUnits), boxName(f, "box", "error") };
+}
+
+// (a paragraph's segments, and its boxes: a box span's cuts share its box - but one hidden at its start has none -,
+// cuts of one look and no box are one segment)
+void Decorations::readSegments(const std::string& text, const std::vector<Span>& spans, Paragraph& out)
+{
+    uint32_t span = 0, box = 0;   // (the box span of the cut before, and its box's number: 0, none)
+    for (const Cut& cut : cutsOf(spans, (uint32_t)text.size(), problem_)) {
+        const uint32_t look = intern(cut.style);
+        if (cut.box != span) {
+            span = cut.box;
+            box = 0;
+            if (span && !looks_[look].hidden) {
+                out.boxes.push_back(boxName(*spans[span - 1].style, "box", "boxError"));
+                box = (uint32_t)out.boxes.size();
+            }
+        }
+        if (!out.segments.empty() && out.segments.back().look == look && out.segments.back().box == box) out.segments.back().end = cut.end;
+        else out.segments.push_back({ cut.end, look, box });
+    }
 }
 
 // What the function returned for a paragraph as its segments, block and state: every span's block laid on the block, an
@@ -301,11 +427,7 @@ Paragraph Decorations::read(const std::string& text, const std::string& returned
     }
     out.block = { numberAt(block, "indent"), numberAt(block, "before"), numberAt(block, "after"), panelOf(block.value("panel", json())) };
     if (text.empty()) out.empty = intern(whole);
-    for (const auto& [end, style] : cutsOf(spans, (uint32_t)text.size(), problem_)) {
-        const uint32_t look = intern(style);
-        if (!out.segments.empty() && out.segments.back().look == look) out.segments.back().end = end;
-        else out.segments.push_back({ end, look });
-    }
+    readSegments(text, spans, out);
     return out;
 }
 
@@ -357,7 +479,20 @@ const Paragraph& Decorations::decorated(std::string_view line, Pass& pass)
     } else pending_ = true;   // (a call before it ran out of its budget: another update goes on, one such call an update)
     if (!last) return plain(line.size(), pass.state);
     last->used = update_;
-    return last->paragraph;
+    return stale(last->paragraph);
+}
+
+// (a decoration kept from another state, as it is shown until asked again: without its boxes and fold, whose names - and
+// whose paragraphs - that state gave; this update's alone)
+const Paragraph& Decorations::stale(const Paragraph& kept)
+{
+    if (kept.boxes.empty() && kept.fold.box.name.empty()) return kept;
+    auto p = std::make_unique<Paragraph>(kept);
+    p->boxes.clear();
+    p->fold = {};
+    for (Segment& s : p->segments) s.box = 0;
+    plain_.push_back(std::move(p));
+    return *plain_.back();
 }
 
 // (what this update did not have goes: a text no longer there, and of a paragraph's other states all but the last)
@@ -396,24 +531,67 @@ const std::vector<const Paragraph*>& Decorations::update(std::string_view text, 
     return paragraphs_;
 }
 
-std::vector<typeset::Run> Decorations::runs(std::string_view text, const std::vector<typeset::Style>& looks) const
+namespace {
+// (each fold taken, by its first paragraph: asked of each that reaches neither before the text nor into a fold before
+// it; `starts`: each paragraph's first byte, and past the last one's line feed)
+std::vector<Stretch> takenFolds(const std::vector<const Paragraph*>& paragraphs, const std::vector<size_t>& starts, const Decorations::Shown& shown)
 {
-    std::vector<typeset::Run> runs;
-    runs.reserve(paragraphs_.size() * 2);
-    size_t from = 0;
-    for (size_t i = 0; i < paragraphs_.size(); ++i) {
-        const Paragraph& p = *paragraphs_[i];
-        const size_t feed = i + 1 < paragraphs_.size() ? 1 : 0;
-        size_t at = 0;
-        for (const Segment& s : p.segments) {
-            const size_t more = &s == &p.segments.back() ? feed : 0;
-            runs.push_back({ text.substr(from + at, s.end - at + more), looks[s.look], s.look });
-            at = s.end;
-        }
-        if (p.segments.empty() && feed) runs.push_back({ text.substr(from, 1), looks[0], 0 });
-        from += at + feed;
+    std::vector<Stretch> taken(paragraphs.size());
+    size_t free = 0;   // (the first paragraph no fold before reaches)
+    for (size_t i = 0; i < paragraphs.size(); ++i) {
+        const Fold& f = paragraphs[i]->fold;
+        if (f.box.name.empty() || f.lines > i - std::min(i, free)) continue;
+        const size_t first = i - f.lines;
+        free = i + 1;
+        Stretch s{ first, i, starts[first], starts[i + 1] - 1, 0, &f.box };
+        s.fold = true;
+        s.run = shown(s);
+        if (s.run) taken[first] = s;
     }
-    return runs;
+    return taken;
+}
+
+// (paragraph i's stretches, from its first byte: its segments, those of a box one stretch when it is shown)
+void segmentStretches(const Paragraph& p, size_t i, size_t from, const Decorations::Shown& shown, std::vector<Stretch>& out)
+{
+    for (size_t k = 0, at = from; k < p.segments.size();) {
+        const Segment& s = p.segments[k];
+        size_t end = k + 1;
+        while (s.box && end < p.segments.size() && p.segments[end].box == s.box) ++end;
+        const BoxName* box = s.box ? &p.boxes[s.box - 1] : nullptr;
+        Stretch whole{ i, i, at, from + p.segments[end - 1].end, s.look, box };
+        if (box) whole.run = shown(whole);
+        if (whole.run) out.push_back(whole);
+        else
+            for (size_t j = k, begin = at; j < end; begin = from + p.segments[j++].end) out.push_back({ i, i, begin, from + p.segments[j].end, p.segments[j].look, box });
+        at = whole.to;
+        k = end;
+    }
+}
+}
+
+std::vector<Stretch> Decorations::stretches(std::string_view text, const Shown& shown) const
+{
+    const size_t n = paragraphs_.size();
+    std::vector<size_t> starts{ 0 };   // (each paragraph's first byte, and past the last one's line feed)
+    for (size_t at = 0; starts.size() <= n; at = starts.back()) starts.push_back(std::min(text.find('\n', at), text.size()) + 1);
+    const std::vector<Stretch> folds = takenFolds(paragraphs_, starts, shown);
+    std::vector<Stretch> out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        bool joins = false;   // (a line feed goes with the segment before it - not a box's, which it would be part of)
+        if (folds[i].run) {
+            out.push_back(folds[i]);
+            i = folds[i].last;
+        } else {
+            segmentStretches(*paragraphs_[i], i, starts[i], shown, out);
+            joins = !paragraphs_[i]->segments.empty() && !paragraphs_[i]->segments.back().box;
+        }
+        if (i + 1 >= n) continue;
+        if (joins) ++out.back().to;
+        else out.push_back({ i, i, starts[i + 1] - 1, starts[i + 1] });
+    }
+    return out;
 }
 
 }
