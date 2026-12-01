@@ -6,6 +6,7 @@
 #include "DrawList.h"
 #include "RenderValues.h"
 #include "SvgUses.h"
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -178,11 +179,12 @@ inline void applySvgTextStyle(SvgTextStyle& y, const std::string& tag)
     if (const std::string v = svgAttr(tag, "font-family"); !v.empty()) st.family = v;
     svgFontAxes(st, svgAttr(tag, "style"));
 }
-// whether a tag (from its "<", its ">" left off) opens element `name`
+// whether a tag (from its "<", its ">" left off) opens element `name`, with attributes or none
 inline bool svgOpens(const std::string& tag, const char* name)
 {
     const size_t n = std::strlen(name);
-    return tag.compare(1, n, name) == 0 && tag.size() > n + 1 && (tag[n + 1] == ' ' || tag[n + 1] == '>' || tag[n + 1] == '/');
+    if (tag.compare(1, n, name) != 0) return false;
+    return tag.size() == n + 1 || tag[n + 1] == '/' || std::isspace((unsigned char)tag[n + 1]);
 }
 // what a text sits in: each open <g> and <svg> above it, its styles inherited and its place in the fragment's coordinates
 struct SvgTextFrame {

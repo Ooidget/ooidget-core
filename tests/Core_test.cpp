@@ -1766,6 +1766,28 @@ TEST_CASE("resize glide: each part eased from where it was over 220 ms, ease-out
     CHECK_FALSE(t.core.animating());
 }
 
+TEST_CASE("core: a frame only the script can evaluate takes its scope as values, not text, fresh at each call", "[core][script]")
+{
+    // (a repeated child placed by an expression of all it binds, which changes it: each call has its own copy)
+    const json root = json::parse(
+        R"J({"size":[200,100],"state":{"words":[]},"children":[{"use":"row","each":"words","bind":{"words":"words"},"frameItem":{"l":0,"t":"s.index * 10","w":"(s.words.push(''), s.words.filter(Boolean).length + s.words.length)","h":10}}]})J");
+    const json row = json::parse(R"J({"size":[200,10]})J");
+    const auto resolve = [&](const std::string& name) -> const json* { return name == "row" ? &row : nullptr; };
+    Core core;
+    core.fillArea = true;
+    json words = json::array();
+    for (int i = 0; i < 20; ++i) words.push_back(std::string(1000, 'w'));
+    core.state = { { "words", words } };
+    core.frame(root, { 0, 0, 200, 300 }, resolve, 1, 1, 16);
+    core.frame(root, { 0, 0, 220, 300 }, resolve, 1, 1, 32);
+    const auto boxes = core.kidBoxes(0);
+    REQUIRE(boxes.size() == 20);
+    for (const auto& box : boxes) CHECK(box.w == 41);   // (20 words, and one more of its own)
+    CHECK(core.state["words"].size() == 20);
+    CHECK(core.error.empty());
+    CHECK(core.work()["jsBytes"].get<size_t>() < 20000);   // (a call's scope as text alone is more)
+}
+
 TEST_CASE("core: a click with no drawing: state, command and focus request come out", "[core]")
 {
     Core c;

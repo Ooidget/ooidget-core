@@ -3,6 +3,7 @@
 #include "Embed.h"
 #include "SvgWrite.h"
 #include "SvgSubset.h"
+#include "SvgTexts.h"
 #include "SvgUses.h"
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
@@ -138,4 +139,18 @@ TEST_CASE("SVG subset: a wrapped text's own colour and alignment stay in their a
     CHECK(has(page, "hi"));
     CHECK_FALSE(has(page, "<image"));
     CHECK_FALSE(has(page, "<script"));
+}
+
+TEST_CASE("SVG texts: a group or a text with no attributes is one: what follows keeps its place", "[svg]")
+{
+    std::string doc = R"x(<g transform="translate(100 50)"><g transform="scale(2)"><g><g><path d="M0 0H1"/></g></g></g><text x="1" y="2">a</text><text>b</text></g><text x="3" y="4">c</text>)x";
+    const auto texts = ooidget::render::takeTexts(doc);
+    REQUIRE(texts.size() == 3);
+    CHECK(texts[0].x == 101);
+    CHECK(texts[0].y == 52);
+    CHECK(texts[1].x == 100);
+    CHECK(texts[1].y == 50);
+    CHECK(texts[2].x == 3);
+    CHECK(texts[2].y == 4);
+    CHECK_FALSE(has(doc, "<text"));
 }

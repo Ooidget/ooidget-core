@@ -52,6 +52,9 @@ public:
     // as call, the first argument src compiled here as function(params, src) - kept for the next call - before argsJson's: what
     // a script compiles itself, now that its sandbox has no Function to do it with
     std::string callWith(const std::string& key, const char* fn, const std::string& params, const std::string& src, const std::string& argsJson);
+    // as callWith, the arguments after src fresh values as callValues passes them: no JSON text where the key's fn is its own
+    std::string callWithValues(const std::string& key, const char* fn, const std::string& params, const std::string& src, std::initializer_list<const nlohmann::json*> values,
+                               size_t* serializedBytes = nullptr);
     // an outline's points through key's __edges with no text for them: rows of 4 numbers in, one number a row out (what is no finite
     // number: 0), what it read as JSON text in deps. restJson: the arguments after the rows, a JSON array. False when the call failed
     bool callEdges(const std::string& key, int index, const std::vector<double>& rows, const std::string& restJson, std::vector<double>& out, std::string& deps);
@@ -96,6 +99,7 @@ private:
     void end();
     static int interrupt(JSRuntime*, void* self);
     std::string exception();
+    uint64_t heldFunction(const std::string& params, const std::string& src);   // (callWith's function compiled, kept; 0: it does not compile, lastError why)
     bool compiles(const std::string& source, std::string* error = nullptr);
     std::string invoke(const std::string& key, const char* fn, uint64_t first, const std::string& argsJson, const std::initializer_list<const nlohmann::json*>* values = nullptr,
                        size_t* serializedBytes = nullptr);

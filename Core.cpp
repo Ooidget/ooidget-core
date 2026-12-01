@@ -903,25 +903,24 @@ static const json* layoutReads(const std::string& source, json& computed)
 
 // Reduce transport only for plainly named state/motion reads. Evaluation still
 // happens on every call; unknown JavaScript receives the original complete scope.
-static json layoutScriptArguments(const std::string& source, const json& state, const json& ui, const json* motion)
+// (the members of state and motion source names, copied into the two: false - nothing to leave out, or no telling)
+static bool layoutProjection(const std::string& source, const json& state, const json& motion, json& projectedState, json& projectedMotion)
 {
     json computed;
     const json* reads = layoutReads(source, computed);
-    static const json empty = json::object();
-    const json& m = motion ? *motion : empty;
-    if (!reads->is_array() || !state.is_object() || !m.is_object()) return json::array({ state, ui, m });
-    json projectedState = json::object(), projectedMotion = json::object();
+    if (!reads->is_array() || !state.is_object() || !motion.is_object()) return false;
+    projectedState = projectedMotion = json::object();
     for (const auto& value : *reads) {
         const std::string key = value.get<std::string>();
-        const json& from = key[0] == 's' ? state : m;
+        const json& from = key[0] == 's' ? state : motion;
         json& into = key[0] == 's' ? projectedState : projectedMotion;
         const std::string member = key.substr(2);
         const auto found = from.find(member);
         // A missing own member may resolve through a user-defined prototype getter.
-        if (found == from.end()) return json::array({ state, ui, m });
+        if (found == from.end()) return false;
         into[member] = *found;
     }
-    return json::array({ std::move(projectedState), ui, std::move(projectedMotion) });
+    return true;
 }
 
 namespace {
@@ -1053,7 +1052,7 @@ double Core::num(const json& v, const json& s, const json& u, double fallback, c
     const std::string src = v.get<std::string>();
     if (evalNum(src, s, u, out, m)) return out;
     // (an expression the evaluator does not know: the root's script evaluates it)
-    const std::string r = js(root_.scriptKey, "__ev", layoutScriptArguments(src, s, u, m).dump(), { "s, ui, m", src });
+    const std::string r = scriptExpression("__ev", src, s, u, m);
     const json a = json::parse(r.empty() ? "null" : r, nullptr, false);
     return a.is_number() ? a.get<double>() : fallback;
 }
@@ -1064,7 +1063,7 @@ bool Core::condition(const json& v, const json& s, const json& u, const json* m)
     if (v.is_string()) {
         const auto src = v.get<std::string>();
         if (const auto f = wexpr::cached(src)) return (*f)(wexpr::Scope{ &s, &u, m }).truthy();
-        const auto r = js(root_.scriptKey, "__condition", layoutScriptArguments(src, s, u, m).dump(), { "s, ui, m", src });
+        const auto r = scriptExpression("__condition", src, s, u, m);
         result = json::parse(r.empty() ? "null" : r, nullptr, false);
     }
     return !result.is_discarded() && !result.is_null() && !(result.is_boolean() && !result.get<bool>()) && !(result.is_number() && result.get<double>() == 0) &&
@@ -2698,6 +2697,7 @@ const Core::Node* Core::at(float x, float y, bool pointer) const
 
 std::string Core::regionAt(float x, float y) const
 {
+    if (menu_.isOpen()) return {};   // (every press is the menu's: on it, its row's; elsewhere it closes it, and moves or sizes no window)
     const Node* n = at(x, y);
     return n && n->def ? regionOf(*n, x, y) : std::string();
 }
@@ -2872,6 +2872,24 @@ std::string Core::js(const std::string& key, const char* fn, const std::string& 
     jsMs += (float)(clockMs() - t0);
     jsCalls[fn]++;
     jsBytes += args.size() + r.size();
+    return r;
+}
+
+// (the scope's values cross as they are, with no JSON text: a view that binds what a whole page holds is not written out
+// and read again for each frame of each of its parts)
+std::string Core::scriptExpression(const char* fn, const std::string& src, const json& s, const json& u, const json* m)
+{
+    if (!script_->has(root_.scriptKey, fn)) return std::string();
+    static const json none = json::object();
+    const json& motion = m ? *m : none;
+    json state, moved;
+    const bool projected = layoutProjection(src, s, motion, state, moved);
+    const double t0 = clockMs();
+    size_t text = 0;
+    std::string r = script_->callWithValues(root_.scriptKey, fn, "s, ui, m", src, { projected ? &state : &s, &u, projected ? &moved : &motion }, &text);
+    jsMs += (float)(clockMs() - t0);
+    ++jsCalls[fn];
+    jsBytes += text + r.size();
     return r;
 }
 

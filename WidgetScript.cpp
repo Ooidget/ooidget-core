@@ -509,6 +509,21 @@ std::string Script::callValues(const std::string& key, const char* fn, std::init
 std::string Script::callWith(const std::string& key, const char* fn, const std::string& params, const std::string& src, const std::string& argsJson)
 {
     if (!objects.contains(key)) return {};
+    const uint64_t held = heldFunction(params, src);
+    return held ? invoke(key, fn, held, argsJson) : std::string();
+}
+
+std::string Script::callWithValues(const std::string& key, const char* fn, const std::string& params, const std::string& src, std::initializer_list<const nlohmann::json*> values,
+                                   size_t* serializedBytes)
+{
+    if (serializedBytes) *serializedBytes = 0;
+    if (!hasOwnDataFunction(key, fn)) return callWith(key, fn, params, src, argumentsText(values, serializedBytes));
+    const uint64_t held = heldFunction(params, src);
+    return held ? invoke(key, fn, held, {}, &values, serializedBytes) : std::string();
+}
+
+uint64_t Script::heldFunction(const std::string& params, const std::string& src)
+{
     const std::string id = params + '\n' + src;
     auto it = functions.find(id);
     if (it == functions.end()) {
@@ -521,11 +536,11 @@ std::string Script::callWith(const std::string& key, const char* fn, const std::
         if (!JS_IsFunction(ctx, f)) {
             if (JS_IsException(f)) lastError = exception();
             JS_FreeValue(ctx, f);
-            return {};
+            return 0;
         }
         it = functions.emplace(id, reinterpret_cast<uint64_t>(JS_VALUE_GET_PTR(f))).first;
     }
-    return invoke(key, fn, it->second, argsJson);
+    return it->second;
 }
 
 // key's fn called with first (a held function, or 0 for none) then the arguments argsJson holds

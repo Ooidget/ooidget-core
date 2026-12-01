@@ -710,6 +710,21 @@ TEST_CASE("selection menu: Shift+F10 or the menu key opens it at the focus; macO
     CHECK(m["box"][1].get<float>() + m["box"][3].get<float>() == Catch::Approx(190));
 }
 
+TEST_CASE("selection menu: while it is open no region is under a point: a press on a title bar closes it, and moves no window", "[core][selection][menu]")
+{
+    Page bar = page({ { "size", { 400, 200 } } });
+    bar.text["regions"] = { { "drag", { 0, 0, 400, 40 } } };
+    Reader r(std::move(bar));
+    CHECK(r.c.regionAt(300, 30) == "drag");
+    REQUIRE(r.c.contextMenu(30, 5, r.now += 1));
+    CHECK(r.c.regionAt(390, 30).empty());   // (off the menu: the press is the core's, to close it)
+    CHECK(r.c.regionAt(40, 15).empty());   // (on it, over the bar: its row's)
+    r.down(390, 30);
+    r.up(390, 30);
+    CHECK(r.c.contextMenuShown().is_null());
+    CHECK(r.c.regionAt(390, 30) == "drag");
+}
+
 // A page's selection and its menu, Copy keyboard-focused, as the page's SVG, light and dark, in Inter: written to
 // OOIDGET_SNAPSHOT_DIR (selection-menu-light.svg, -dark.svg) for a look at 4x (rsvg-convert -z 4). Hidden: run by name
 TEST_CASE("selection menu: a snapshot, light and dark", "[.][snapshot][selection][menu]")

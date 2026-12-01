@@ -576,6 +576,7 @@ protected:
     json viewKey(const Node& n, const json& parentView, const std::string& key) const;   // (one key of it)
     double num(const json& v, const json& s, const json& u, double fallback, const json* m = nullptr);   // (m: its motions, as a layer's frame reads them)
     bool condition(const json& v, const json& s, const json& u, const json* m = nullptr);
+    std::string scriptExpression(const char* fn, const std::string& src, const json& s, const json& u, const json* m);   // (the root's script's fn of src compiled)
     json arrangeEvaluated(const json& L, const json& s, const json& u);   // (layout.arrange's expressions as numbers; L itself when it has none)
     std::vector<Drawn> drawn_;
     std::unordered_map<std::string, const Node*> index_;
