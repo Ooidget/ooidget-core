@@ -287,11 +287,15 @@ public:
         std::string owner, back;
         bool backSet = false;
     };
+    struct ShownOverlay {   // (an overlay shown when last settled, and its box then, in design units)
+        std::string path;
+        float w = 0, h = 0;
+    };
     struct FocusState {
         std::string focus;
         bool set = false, visible = false;
         std::vector<FocusReturn> returns;
-        std::vector<std::string> shown;
+        std::vector<ShownOverlay> shown;
     };
     FocusState focusState() const { return { focus_, focusSet_, focusVisible_, focusReturns_, overlaysShown_ }; }
     void setFocusState(FocusState f)
@@ -462,7 +466,7 @@ protected:
     bool focusVisible_ = false, focusAsked_ = false;
     int focusLeft_ = 0;
     std::vector<FocusReturn> focusReturns_;
-    std::vector<std::string> overlaysShown_;
+    std::vector<ShownOverlay> overlaysShown_;
     std::vector<json> commands_;
     void emitCommand(json cmd);
     std::unique_ptr<ooidget_ui::Script> script_;
@@ -867,7 +871,7 @@ protected:
     void forcedUi(const Node& n, bool& h, bool& d, bool& f) const;   // (uiOf's: its states as force has them)
     uint64_t uiHashGeometry(const Node& n, const UiOf& u, uint32_t reads, uint64_t k) const;   // (uiHash's sizes, pointer, root box, item)
 
-    // settleFocus's stages (Core.cpp): overlays shown, focus given back, a focus gone dropped
+    // settleFocus's stages (Core.cpp): overlays shown or resized, focus given back, a focus gone dropped
     bool focusThere(const std::string& path) const;
     bool callShown();
     void returnFocus();

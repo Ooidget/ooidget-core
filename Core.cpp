@@ -2983,17 +2983,22 @@ bool Core::focusThere(const std::string& path) const
     }
 }
 
-// (each overlay shown since last settled: its "shown" called - whether any ran - and the overlays shown kept)
+// (each overlay shown since last settled: its "shown" called; each one shown then too whose box has another size: its
+// "resized" - whether any ran - and the overlays shown kept, with their sizes)
 bool Core::callShown()
 {
-    std::vector<std::string> now;
-    for (const Node* o : overlays_) now.push_back(o->path);
+    std::vector<ShownOverlay> now;
+    for (const Node* o : overlays_) now.push_back({ o->path, o->r.w / o->z, o->r.h / o->z });
     bool ran = false;
-    for (const std::string& p : now)
-        if (std::find(overlaysShown_.begin(), overlaysShown_.end(), p) == overlaysShown_.end()) {
-            const Node* n = find(p);
-            if (n && script_->has(n->scriptKey, "shown")) ran = call(*n, "shown", json::array({ viewOf(*n), ui(*n) })) || ran;
-        }
+    for (const ShownOverlay& o : now) {
+        const auto was = std::find_if(overlaysShown_.begin(), overlaysShown_.end(), [&](const ShownOverlay& s) { return s.path == o.path; });
+        // (a size scaled and back differs by its rounding alone: not another size)
+        const auto differs = [](float a, float b) { return std::abs(a - b) > .01f; };
+        const char* handler = was == overlaysShown_.end() ? "shown" : differs(was->w, o.w) || differs(was->h, o.h) ? "resized" : nullptr;
+        if (!handler) continue;
+        const Node* n = find(o.path);
+        if (n && script_->has(n->scriptKey, handler)) ran = call(*n, handler, json::array({ viewOf(*n), ui(*n) })) || ran;
+    }
     overlaysShown_ = std::move(now);
     return ran;
 }

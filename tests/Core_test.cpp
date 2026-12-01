@@ -2461,6 +2461,47 @@ TEST_CASE("modal overlay consumes outside presses and restores focus without cli
     CHECK(core.focusState().focus == focus.focus);
 }
 
+TEST_CASE("an overlay shown is told when its box changes size", "[core][overlays]")
+{
+    const json root = json::parse(R"J({"size":[240,160],"minSize":[100,100],"state":{"open":false},"children":[{"use":"sheet","when":"s.open","overlay":true,"frame":{"l":0,"t":0,"r":0,"b":0}}]})J");
+    // (it closes itself once too narrow, by its own command)
+    const json sheet = json::parse(
+        R"J({"size":[100,100],"state":{"shows":0,"sizes":""},"interaction":"({shown(s){return {shows:s.shows+1}},resized(s,ui){return ui.w<200?{$cmd:\"close\",$args:{w:ui.w,h:ui.h}}:{sizes:s.sizes+ui.w+\"x\"+ui.h+\";\"}}})"})J");
+    const auto resolve = [&](const std::string& name) -> const json* { return name == "sheet" ? &sheet : nullptr; };
+    Core core;
+    core.fillArea = true;
+    float w = 240, h = 160;
+    double now = 0;
+    const auto frame = [&] { core.frame(root, { 0, 0, w, h }, resolve, 0, 1, now += 1000); };
+    const auto state = [&] { return core.findAll("sizes").front().first; };
+    frame();
+    w = 300;   // (not shown: no one to tell)
+    frame();
+    core.state["open"] = true;
+    frame();
+    frame();
+    CHECK(state()["shows"] == 1);
+    CHECK(state()["sizes"] == "");
+    w = 260;
+    frame();
+    frame();
+    h = 150;
+    frame();
+    frame();
+    CHECK(state()["shows"] == 1);
+    CHECK(state()["sizes"] == "260x160;260x150;");
+    CHECK(core.takeCommands().empty());
+    w = 190;
+    frame();
+    const auto commands = core.takeCommands();
+    REQUIRE(commands.size() == 1);
+    CHECK(commands[0]["method"] == "close");
+    CHECK(commands[0]["params"]["w"] == 190);
+    // (its size the same: nothing again)
+    frame();
+    CHECK(core.takeCommands().empty());
+}
+
 TEST_CASE("layout regions: generic strips share auto tracks and keep a flat child tree", "[core][regions]")
 {
     json def = json::parse(
