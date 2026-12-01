@@ -7,18 +7,22 @@
 #include "Rect.h"
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace ooidget::menu {
 
-// An item: its label, its shortcut's label, the command choosing it gives, whether it can be chosen; or a separator
+// An item: its label, its shortcut's label, the command choosing it gives, whether it can be chosen; or a separator.
+// With a swatch - a colour - it is a dot in a row it shares with the swatch items next to it, its label the dot's name
 struct Item {
     std::string label, shortcut, command;
     bool enabled = true, separator = false;
+    std::string swatch;
 };
-// (a component's contextItems: each { label, shortcut?, command, enabled?, separator? } - a separator needs nothing else,
-// an item a label and a command; anything else is left out. A part's $menu names its command "id": commandKey)
+// (a component's contextItems: each { label, shortcut?, command, enabled?, separator?, swatch? } - a separator needs
+// nothing else, an item a label and a command; anything else is left out. A part's $menu names its command "id":
+// commandKey)
 std::vector<Item> itemsOf(const nlohmann::json& list, const char* commandKey = "command");
 // (a shortcut's label for a key with Ctrl or Command, on env.platform's system: "⌘C" on macOS and iOS, "Ctrl+C" elsewhere)
 std::string shortcutLabel(char key, const std::string& platform);
@@ -47,8 +51,10 @@ public:
     const std::string& from() const { return from_; }   // (the instance whose text it was opened on)
     int rowAt(float x, float y) const;   // (the item that can be chosen under a point; -1: none)
     bool hover(float x, float y);   // (the pointer's item highlighted - none off it, or on a separator or a disabled one: whether that changed)
-    bool step(int by);   // (the keyboard's: the next item that can be chosen down - or up -, round; whether there is one)
+    bool step(int by);   // (the keyboard's: the next item that can be chosen down - or up -, round, a row of swatches one stop; whether there is one)
+    bool along(int by);   // (the keyboard's Left and Right along the active item's row of swatches, stopping at its ends; false: it is in none)
     const Item* active() const { return active_ < 0 ? nullptr : &items_[(size_t)active_]; }
+    std::optional<Rect> activeSwatch() const;   // (the active item's cell in the window, when it is a swatch)
     // its drawing: each layer in its box's design units, a text layer's text beside it
     struct Layer {
         nlohmann::json layer;
@@ -59,8 +65,16 @@ public:
 
 private:
     bool chosenAt(int i) const { return i >= 0 && i < (int)items_.size() && items_[(size_t)i].enabled && !items_[(size_t)i].separator; }
+    bool swatchAt(int i) const { return i >= 0 && i < (int)items_.size() && !items_[(size_t)i].swatch.empty(); }
+    int rowStart(int i) const;   // (the first item of the row i is in: itself, but in a row of swatches)
+    int stopAt(int i) const;   // (where a step down or up lands on the row beginning at i: its first item that can be chosen; -1: none)
+    Rect cellOf(int i) const;   // (an item's room from the box's corner, in design units)
+    void place(float k, const Width& width);   // (each item's room, and the panel's size)
+    void swatchLayers(size_t i, std::vector<Layer>& out) const;
     std::vector<Item> items_;
     std::vector<float> tops_;   // (each item's top, from the box's, in design units)
+    std::vector<float> lefts_;   // (each swatch's, from the box's)
+    float h_ = 0;
     Look look_;
     Rect box_;
     float z_ = 1, w_ = 0;

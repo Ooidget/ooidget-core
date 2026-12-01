@@ -73,6 +73,9 @@ struct Paragraph {
     Fold fold;
     uint32_t empty = 0;
     std::string state = "null";
+    // whether it is of one block with the paragraph before ("joins"), and whether it looks another way while the caret
+    // is in its block ("watches")
+    bool joins = false, watches = false;
 };
 
 // One of the host's drawings ("#boxes"): its size in ems of the stretch it stands for (width below 0: none), whether a
@@ -119,8 +122,9 @@ struct Answer {
     std::string returned;
     bool overBudget = false;
 };
-// The decorate function: a paragraph's text, the caret in it (a UTF-16 offset; null: elsewhere) and the state before it
-using Decorate = std::function<Answer(const std::string& text, const nlohmann::json& caret, const nlohmann::json& state)>;
+// The decorate function: a paragraph's text, the caret in it (a UTF-16 offset; null: elsewhere), the state before it,
+// and whether the caret is in its block - said only to a paragraph that watches it
+using Decorate = std::function<Answer(const std::string& text, const nlohmann::json& caret, const nlohmann::json& state, bool within)>;
 
 // The most paragraphs one update asks again only because the state handed to them changed; the most spans a paragraph
 // takes, and of those over one place; the most looks and panels kept
@@ -136,9 +140,9 @@ size_t byteAtUnit(const std::string& text, double units);
 class Decorations {
 public:
     Decorations() { clear(); }
-    // text's paragraphs (split at its line feeds) decorated, the caret a byte in it (none: nowhere). A paragraph the last
-    // update had with the same text, caret and incoming state - or had under it before its last state - is not asked for
-    // again. Past kStateAsks paragraphs whose incoming state alone changed, the rest keep their decoration for now; once
+    // text's paragraphs (split at its line feeds) decorated, the caret a byte in it (none: nowhere), those that watch
+    // the caret's block asked again as within it. A paragraph the last update had with the same text, caret, incoming
+    // state and place within - or had under it before its last state - is not asked for again. Past kStateAsks paragraphs whose incoming state alone changed, the rest keep their decoration for now; once
     // a call has run out of its budget, no more are made: the rest as they were, a new one plain. Either way pending()
     const std::vector<const Paragraph*>& update(std::string_view text, std::optional<size_t> caret, const Decorate& ask);
     bool pending() const { return pending_; }   // (paragraphs not yet asked that should be: another update goes on)
@@ -167,6 +171,9 @@ private:
     // has run out of its budget
     struct Pass;
     const Paragraph& decorated(std::string_view line, Pass& pass);
+    // (the paragraphs of the block the caret's is in - one after another that join - that watch it, asked again as within
+    // it, each under the state it was first given; the state handed on stays the first answer's)
+    void watched(std::string_view text, const std::vector<size_t>& starts, std::optional<size_t> caret, Pass& pass);
     const Paragraph& ask(Variants& variants, std::string_view line, Pass& pass);
     const Paragraph& plain(size_t size, const std::string& state);
     void prune();

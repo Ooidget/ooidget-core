@@ -685,6 +685,67 @@ TEST_CASE("selection menu: hover highlights, Escape or a press outside closes it
     CHECK(r.c.contextMenuShown().is_null());
 }
 
+TEST_CASE("selection menu: items with a swatch, one after another, are one row of dots: a click, the pointer and the arrows take one", "[core][selection][menu]")
+{
+    json items = json::array();
+    for (const char* name : { "yellow", "green", "blue" }) items.push_back({ { "label", name }, { "command", name }, { "swatch", std::string("{dot.") + name + "}" } });
+    items.push_back({ { "label", "After" }, { "command", "after" } });
+    Reader r(page({ { "size", { 400, 200 } }, { "contextItems", items } }));
+    r.c.tokens = { { "dot.yellow", "#ffee00" }, { "dot.green", "#00ee00" }, { "dot.blue", "#0000ee" } };
+    r.drag(21, 8, 61, 8);
+    REQUIRE(r.c.contextMenu(30, 5, r.now += 1));
+    json m = r.c.contextMenuShown();
+    REQUIRE(m["items"].size() == 8);   // (Copy, a separator, Select All, a separator, the three, After)
+    CHECK(m["items"][4]["swatch"] == "#ffee00");
+    const float left = m["box"][0].get<float>(), top = m["box"][1].get<float>(), row = top + 5 + 26 + 9 + 26 + 9;
+    CHECK(m["box"][3] == 5 + 26 + 9 + 26 + 9 + 30 + 26 + 5);   // (one row for the three)
+    const auto dot = [&](int i) { return left + 15 + 28 * i + 14; };
+    r.move(dot(1), row + 15);
+    CHECK(r.c.contextMenuShown()["active"] == 5);
+    std::string tip;
+    ooidget::Rect under;
+    REQUIRE(r.c.tooltip(tip, under));   // (a swatch has no words: its label is its tooltip)
+    CHECK(tip == "green");
+    CHECK(under.x == Catch::Approx(left + 15 + 28));
+    CHECK(under.w == 28);
+    r.move(dot(3), row + 15);   // (past the last dot: nothing)
+    CHECK(r.c.contextMenuShown()["active"] == -1);
+    CHECK_FALSE(r.c.tooltip(tip, under));
+    bool drawn = false;
+    const json menu = r.list()["ops"].back()["ops"];
+    for (const json& op : menu) drawn = drawn || op.dump().find("#00ee00") != std::string::npos;
+    INFO(menu.dump());
+    CHECK(drawn);
+    // (the keyboard: the row is one stop going down or up, Left and Right move along it, stopping at its ends)
+    constexpr int kLeft = 0x25, kRight = 0x27;
+    r.move(left + 20, top + 5 + 26 + 9 + 13);   // (Select All)
+    const auto active = [&](int vk) {
+        r.key(vk);
+        return r.c.contextMenuShown().value("active", -2);
+    };
+    CHECK(active(kDown) == 4);
+    CHECK(active(kRight) == 5);
+    CHECK(active(kRight) == 6);
+    CHECK(active(kRight) == 6);
+    CHECK(active(kLeft) == 5);
+    CHECK(active(kDown) == 7);
+    CHECK(active(kUp) == 4);
+    CHECK(active(kUp) == 2);
+    r.key(kDown);
+    r.key(kRight);
+    r.key(kEnter);
+    CHECK(r.c.contextMenuShown().is_null());
+    CHECK(json(r.c.takeCommands()).at(0)["method"] == "green");
+    r.c.contextMenu(30, 5, r.now += 1);
+    r.click(dot(2), row + 15);
+    CHECK(json(r.c.takeCommands()).at(0)["method"] == "blue");
+    // (Left on a row of words is no key of the menu's: it closes, as any other)
+    r.c.contextMenu(30, 5, r.now += 1);
+    r.key(kDown);
+    r.key(kLeft);
+    CHECK(r.c.contextMenuShown().is_null());
+}
+
 TEST_CASE("selection menu: Shift+F10 or the menu key opens it at the focus; macOS's shortcuts are Command's; it flips at the edges", "[core][selection][menu]")
 {
     Reader r(page({ { "size", { 400, 200 } }, { "layers", json::array({ text("hello world", 0, 0, 200, 20), text("abcdefghijklmnopqrst", 200, 180, 200, 20) }) } }));

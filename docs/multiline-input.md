@@ -53,14 +53,21 @@ places in that text. Nothing of any markup language is in the core.
            "decorate": { "fn": "markdown#decorate" } }
 ```
 
-`decorate` is an expression with `text`, `caret` and `state`, or `{ "fn": ... }`, a module's function called
-`f(text, caret, state)`. It is asked for **one paragraph at a time** (the text between two line feeds):
+`decorate` is an expression with `text`, `caret`, `state`, `within` and `data`, or `{ "fn": ... }`, a module's
+function called `f(text, caret, state, within, data)`. It is asked for **one paragraph at a time** (the text between
+two line feeds):
 
 | argument | |
 |---|---|
 | `text` | the paragraph, without its line feed |
 | `caret` | the caret's offset in it, in UTF-16 units (0 to `text.length`, a JavaScript index); `null` when the caret is in another paragraph, or the input is not edited |
 | `state` | what the paragraph before returned as its `state`; `null` for the first |
+| `within` | `true` when a paragraph that watches the caret's block is asked as within it (below) |
+| `data` | the view member `input.decorateData` names; another asks every paragraph again |
+
+**Blocks that watch** (the spec's). A result's `joins` puts its paragraph in one block with the one before, `watches`
+asks for it again, `within` true, while the caret is in that block (`Decorations::watched`): the app's fences, shown
+while the caret is anywhere inside theirs. The state handed on stays the first answer's, so nothing after changes.
 
 It returns an array of spans, or `{ "spans": [...], "state": any JSON, "fold": ... }` - `state` is handed to the next
 paragraph (a fence open, a list's depth); left out, `null`; `fold`: below, "Boxes and folds".

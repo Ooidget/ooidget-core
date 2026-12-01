@@ -259,6 +259,7 @@ struct Decorations::Pass {
     std::string state = "null";
     int stateAsks = kStateAsks;
     bool stopped = false;
+    bool within = false;   // (the paragraph at hand watches the block the caret is in)
 };
 
 void Decorations::clear()
@@ -373,6 +374,9 @@ std::vector<Span> Decorations::returnedSpans(const json& r, const std::string& t
     }
     if (r.contains("state")) out.state = r["state"].dump(-1, ' ', false, json::error_handler_t::replace);
     out.fold = foldOf(r);
+    const auto flagged = [&](const char* key) { return r.contains(key) && r[key].is_boolean() && r[key].get<bool>(); };
+    out.joins = flagged("joins");
+    out.watches = flagged("watches");
     return spansOf(r.contains("spans") ? r["spans"] : none, text, problem_);
 }
 
@@ -450,7 +454,7 @@ const Paragraph& Decorations::ask(Variants& variants, std::string_view line, Pas
 {
     const std::string own(line);
     const json at = pass.caret ? json(unitsBefore(own, *pass.caret)) : json();
-    const Answer answer = pass.call(own, at, json::parse(pass.state));
+    const Answer answer = pass.call(own, at, json::parse(pass.state), pass.within);
     pass.stopped = answer.overBudget;
     auto v = std::make_unique<Variant>(Variant{ pass.state, read(own, answer.returned), update_ });
     if (answer.returned.empty()) v->paragraph.state = pass.state;
@@ -462,7 +466,7 @@ const Paragraph& Decorations::ask(Variants& variants, std::string_view line, Pas
 // budget before it - as it was last decorated, or plain)
 const Paragraph& Decorations::decorated(std::string_view line, Pass& pass)
 {
-    key_.assign(pass.caret ? std::to_string(*pass.caret) : std::string()).append(1, '\n').append(line);   // (the caret holds no line feed)
+    key_.assign(pass.within ? "w" : "").append(pass.caret ? std::to_string(*pass.caret) : std::string()).append(1, '\n').append(line);   // (neither holds a line feed)
     Variants& variants = entries_[key_];
     Variant* last = nullptr;
     for (const auto& v : variants) {
@@ -521,17 +525,36 @@ const std::vector<const Paragraph*>& Decorations::update(std::string_view text, 
     plain_.clear();
     pending_ = false;
     Pass pass{ call, std::nullopt };
+    std::vector<size_t> starts;   // (each paragraph's first byte)
     for (size_t from = 0;;) {
         const size_t nl = text.find('\n', from), end = nl == std::string_view::npos ? text.size() : nl;
         pass.caret = caret && *caret >= from && *caret <= end ? std::optional<size_t>(*caret - from) : std::nullopt;
         const Paragraph& p = decorated(text.substr(from, end - from), pass);
+        starts.push_back(from);
         paragraphs_.push_back(&p);
         pass.state = p.state;
         if (nl == std::string_view::npos) break;
         from = nl + 1;
     }
+    watched(text, starts, caret, pass);
     prune();
     return paragraphs_;
+}
+
+void Decorations::watched(std::string_view text, const std::vector<size_t>& starts, std::optional<size_t> caret, Pass& pass)
+{
+    if (!caret) return;
+    size_t first = (size_t)(std::upper_bound(starts.begin(), starts.end(), *caret) - starts.begin()) - 1, end = first + 1;
+    while (first > 0 && paragraphs_[first]->joins) --first;
+    while (end < paragraphs_.size() && paragraphs_[end]->joins) ++end;
+    pass.within = true;
+    for (size_t i = first; i < end; ++i) {
+        if (!paragraphs_[i]->watches) continue;
+        const size_t from = starts[i], to = i + 1 < starts.size() ? starts[i + 1] - 1 : text.size();
+        pass.caret = *caret >= from && *caret <= to ? std::optional<size_t>(*caret - from) : std::nullopt;
+        pass.state = i ? paragraphs_[i - 1]->state : "null";
+        paragraphs_[i] = &decorated(text.substr(from, to - from), pass);
+    }
 }
 
 namespace {

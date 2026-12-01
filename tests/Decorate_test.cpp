@@ -314,6 +314,44 @@ TEST_CASE("decorate: hidden units after a line's last space add no line", "[core
     }
 }
 
+TEST_CASE("decorate: a paragraph that watches its block is asked within while the caret is anywhere in it", "[core][decorate]")
+{
+    // ("#" opens and closes a block: its marks hidden unless the caret is in the block)
+    const char* fenced = "(text === '#' ? { spans: within || caret !== null ? [] : [{ from: 0, to: 1, style: { hidden: true } }], "
+                         "state: !state, joins: !!state, watches: true } : { spans: [], state, joins: !!state })";
+    Area a(area("a\n#\nb\n#\nc\n#\nd", fenced));
+    using Lines = std::vector<std::string>;
+    CHECK(a.lines() == Lines{ "a", "b", "c", "d" });
+    a.click(5, kPitch / 2);   // (in "a": outside both blocks)
+    CHECK(a.lines() == Lines{ "a", "b", "c", "d" });
+    a.key(kDown);   // (on the opening mark: its closing one shows too)
+    CHECK(a.lines() == Lines{ "a", "#", "b", "#", "c", "d" });
+    a.key(kDown);   // (in the block's middle)
+    CHECK(a.lines() == Lines{ "a", "#", "b", "#", "c", "d" });
+    a.key(kDown);
+    a.key(kDown);   // (past it)
+    CHECK(a.lines() == Lines{ "a", "b", "c", "d" });
+    a.key(kDown);
+    a.key(kDown);   // (in the block left open: it runs to the end)
+    CHECK(a.lines() == Lines{ "a", "b", "c", "#", "d" });
+    const int asked = a.asked();
+    a.frame();
+    CHECK(a.asked() == asked);   // (nothing asked again while nothing changes)
+}
+
+TEST_CASE("decorate: decorateData names the state member the function is given; another asks every paragraph again", "[core][decorate]")
+{
+    json def = area("ab\ncd", "[{ from: 0, to: text.length, style: { size: data || 12 } }]");
+    def["layers"][0]["input"]["decorateData"] = "big";
+    def["state"]["big"] = 12;
+    Area a(def);
+    CHECK(a.c.state.value("high", 0.0) == Approx(2 * kPitch));
+    a.c.applyPatch({ { "big", 24 } });
+    a.frame();
+    a.frame();
+    CHECK(a.c.state.value("high", 0.0) == Approx(2 * kHeading));
+}
+
 TEST_CASE("decorate: spans count UTF-16 units, the caret too", "[core][decorate]")
 {
     // (é: one unit, two bytes; an emoji: two units, four bytes - the span hides the "b" after them)

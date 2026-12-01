@@ -65,7 +65,9 @@ and where:
   the keys are its (`menuPointerDown`, `menuPointerUp`, `menuKey`); a chosen item copies, selects all, or emits its
   command with the selected text. Its look: `menu.*` tokens over light or dark defaults (`env.dark`), shortcut labels by
   `env.platform`. No region is under any point meanwhile (`regionAt`): a press a host would otherwise give the window -
-  on a title bar, an edge - is the menu's, and only closes it.
+  on a title bar, an edge - is the menu's, and only closes it. Items with a `swatch` (a colour, or `"{a.b}"` read from
+  the tokens as the menu opens) next to each other are one row of dots (`Menu::place`; `step` takes the row as one
+  stop, `along` is Left and Right); `Core::tooltip` gives the highlighted dot's label.
 - **A part's menu** (`openPartMenu`): with `drawsMenus` (native's host), a part's `$menu` - `[{ id, label, … }]`, a
   secondary click's `context` result - opens this same menu (`openMenu`, which the text menu uses too) at the pointer, or
   at the part's centre when the pointer is outside the window (a key's); a pick is the part's `menu(s, id)`

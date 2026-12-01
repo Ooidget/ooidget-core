@@ -9,6 +9,8 @@ using json = nlohmann::json;
 // its measures, in design units, at a label size of 13 (scaled with menu.size): the panel's inset, a row's height and
 // its label's inset, the room between a label and its shortcut, a separator's height, the least width, a row's corners
 constexpr float kInset = 5, kRow = 26, kLabelInset = 10, kGap = 32, kSeparator = 9, kMinWidth = 180, kRowRadius = 5, kBaseSize = 13;
+// (a row of swatches: its height, each one's width, its dot's and the ring's round the active one)
+constexpr float kSwatchRow = 30, kSwatch = 28, kDot = 16, kRing = 24;
 constexpr float kDisabled = .4f;   // (a disabled item's labels: this faint)
 
 std::string tokenText(const json& tokens, const char* name, const char* fallback)
@@ -38,7 +40,8 @@ std::vector<Item> itemsOf(const json& list, const char* commandKey)
         }
         const std::string label = i.value("label", std::string()), command = i.value(commandKey, std::string());
         if (label.empty() || command.empty()) continue;
-        items.push_back({ label, i.value("shortcut", std::string()), command, i.value("enabled", true), false });
+        const auto swatch = i.find("swatch");
+        items.push_back({ label, i.value("shortcut", std::string()), command, i.value("enabled", true), false, swatch != i.end() && swatch->is_string() ? swatch->get<std::string>() : std::string() });
     }
     return items;
 }
@@ -68,28 +71,58 @@ void Menu::open(std::vector<Item> items, float x, float y, const Rect& area, flo
     from_ = std::move(from);
     active_ = -1;
     open_ = !items_.empty();
-    const float k = look.size / kBaseSize;
-    float widest = kMinWidth * k, h = kInset * k;
-    tops_.clear();
-    for (const Item& i : items_) {
-        tops_.push_back(h);
-        h += (i.separator ? kSeparator : kRow) * k;
-        if (!i.separator) widest = std::max(widest, width(i.label, look.size) + (i.shortcut.empty() ? 0 : kGap * k + width(i.shortcut, look.size)) + 2 * (kInset + kLabelInset) * k);
-    }
-    h += kInset * k;
-    w_ = widest;
-    const float W = widest * z, H = h * z;
+    place(look.size / kBaseSize, width);
+    const float W = w_ * z, H = h_ * z;
     const float left = x + W > area.x + area.w ? x - W : x, top = y + H > area.y + area.h ? y - H : y;   // (flipped at the window's edges)
     box_ = { std::clamp(left, area.x, std::max(area.x, area.x + area.w - W)), std::clamp(top, area.y, std::max(area.y, area.y + area.h - H)), W, H };
+}
+
+void Menu::place(float k, const Width& width)
+{
+    w_ = kMinWidth * k;
+    float h = kInset * k, left = 0;
+    tops_.clear();
+    lefts_.assign(items_.size(), 0);
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Item& it = items_[i];
+        if (!it.swatch.empty()) {
+            const bool first = !swatchAt((int)i - 1);
+            if (first) left = (kInset + kLabelInset) * k;
+            tops_.push_back(first ? h : tops_.back());
+            if (first) h += kSwatchRow * k;
+            lefts_[i] = left;
+            left += kSwatch * k;
+            w_ = std::max(w_, left + (kInset + kLabelInset) * k);
+            continue;
+        }
+        tops_.push_back(h);
+        h += (it.separator ? kSeparator : kRow) * k;
+        if (!it.separator) w_ = std::max(w_, width(it.label, look_.size) + (it.shortcut.empty() ? 0 : kGap * k + width(it.shortcut, look_.size)) + 2 * (kInset + kLabelInset) * k);
+    }
+    h_ = h + kInset * k;
+}
+
+Rect Menu::cellOf(int i) const
+{
+    const float k = look_.size / kBaseSize;
+    if (swatchAt(i)) return { lefts_[(size_t)i], tops_[(size_t)i], kSwatch * k, kSwatchRow * k };
+    return { 0, tops_[(size_t)i], w_, (items_[(size_t)i].separator ? kSeparator : kRow) * k };
 }
 
 int Menu::rowAt(float x, float y) const
 {
     if (!open_ || !box_.contains(x, y)) return -1;
-    const float k = look_.size / kBaseSize, at = (y - box_.y) / z_;
+    const float atX = (x - box_.x) / z_, atY = (y - box_.y) / z_;
     for (size_t i = 0; i < items_.size(); ++i)
-        if (at >= tops_[i] && at < tops_[i] + (items_[i].separator ? kSeparator : kRow) * k) return chosenAt((int)i) ? (int)i : -1;
+        if (cellOf((int)i).contains(atX, atY)) return chosenAt((int)i) ? (int)i : -1;
     return -1;
+}
+
+std::optional<Rect> Menu::activeSwatch() const
+{
+    if (!open_ || !swatchAt(active_)) return std::nullopt;
+    const Rect c = cellOf(active_);
+    return Rect{ box_.x + c.x * z_, box_.y + c.y * z_, c.w * z_, c.h * z_ };
 }
 
 bool Menu::hover(float x, float y)
@@ -102,14 +135,40 @@ bool Menu::hover(float x, float y)
 bool Menu::step(int by)
 {
     const int n = (int)items_.size();
-    for (int k = 1, from = active_ < 0 ? (by > 0 ? -1 : n) : active_; k <= n; ++k) {
+    const int from = active_ < 0 ? (by > 0 ? -1 : n) : rowStart(active_);
+    for (int k = 1; k <= n; ++k) {
         const int i = ((from + by * k) % n + n) % n;
-        if (chosenAt(i)) {
-            active_ = i;
+        if (rowStart(i) != i) continue;   // (further along a row of swatches: its first item stood for it)
+        if (const int stop = stopAt(i); stop >= 0) {
+            active_ = stop;
             return true;
         }
     }
     return false;
+}
+
+int Menu::rowStart(int i) const
+{
+    while (swatchAt(i) && swatchAt(i - 1)) --i;
+    return i;
+}
+
+int Menu::stopAt(int i) const
+{
+    if (!swatchAt(i)) return chosenAt(i) ? i : -1;
+    while (swatchAt(i) && !chosenAt(i)) ++i;
+    return swatchAt(i) ? i : -1;
+}
+
+bool Menu::along(int by)
+{
+    if (!swatchAt(active_)) return false;
+    for (int i = active_ + by; swatchAt(i); i += by)
+        if (chosenAt(i)) {
+            active_ = i;
+            break;
+        }
+    return true;
 }
 
 std::vector<Menu::Layer> Menu::layers() const
@@ -128,6 +187,10 @@ std::vector<Menu::Layer> Menu::layers() const
             out.push_back({ rectLayer((kInset + kLabelInset) * k, top + (kSeparator * k - 1) / 2, inner - 2 * kLabelInset * k, 1, 0, json::array({ fill(look_.separator) })), {} });
             continue;
         }
+        if (!it.swatch.empty()) {
+            swatchLayers(i, out);
+            continue;
+        }
         if ((int)i == active_) out.push_back({ rectLayer(kInset * k, top, inner, kRow * k, kRowRadius * k, json::array({ fill(look_.highlight), edge(look_.highlightBorder) })), {} });
         const json text = {
             { "box", { (kInset + kLabelInset) * k, top, inner - 2 * kLabelInset * k, kRow * k } }, { "size", look_.size }, { "valign", "middle" }, { "opacity", it.enabled ? 1 : kDisabled }
@@ -144,12 +207,28 @@ std::vector<Menu::Layer> Menu::layers() const
     return out;
 }
 
+void Menu::swatchLayers(size_t i, std::vector<Layer>& out) const
+{
+    const float k = look_.size / kBaseSize;
+    const Rect c = cellOf((int)i);
+    const auto circle = [&](float size, json effects) {
+        const float d = size * k;
+        out.push_back(
+            { { { "shape", "ellipse" }, { "box", { c.x + (c.w - d) / 2, c.y + (c.h - d) / 2, d, d } }, { "opacity", items_[i].enabled ? 1 : kDisabled }, { "effects", std::move(effects) } }, {} });
+    };
+    if ((int)i == active_) circle(kRing, json::array({ edge(look_.text) }));
+    // (its edge in the labels' faint colour: a pale swatch stands out of its panel)
+    circle(kDot, json::array({ fill(items_[i].swatch), edge(look_.shortcut) }));
+}
+
 json Menu::toJson() const
 {
     if (!open_) return nullptr;
     json items = json::array();
-    for (const Item& i : items_)
+    for (const Item& i : items_) {
         items.push_back(i.separator ? json{ { "separator", true } } : json{ { "label", i.label }, { "shortcut", i.shortcut }, { "command", i.command }, { "enabled", i.enabled } });
+        if (!i.swatch.empty()) items.back()["swatch"] = i.swatch;
+    }
     return { { "items", std::move(items) }, { "active", active_ }, { "box", { box_.x, box_.y, box_.w, box_.h } } };
 }
 

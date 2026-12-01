@@ -141,6 +141,27 @@ TEST_CASE("SVG subset: a wrapped text's own colour and alignment stay in their a
     CHECK_FALSE(has(page, "<script"));
 }
 
+TEST_CASE("SVG: an instance that clips clips its own layers, not only its children", "[svg][clip]")
+{
+    // (a scrolled part: a rectangle below the instance's box)
+    const auto doc = nlohmann::json::parse(R"J({"components":{"a":{"widget":{"size":[100,40],"clip":true,"layers":[
+        {"shape":"rect","box":[0,60,100,20],"effects":[{"type":"fill","color":"#abcdef"}]}]}}}})J");
+    ooidget::Embed w;
+    w.adopt(std::make_shared<ooidget::Bundle>(doc, doc.dump()), "a");
+    ooidget::SvgWriter writer;
+    ooidget::SvgDiff diff("p");
+    const std::string page = diff.update(w.frame(*w.widget("a"), { 0, 0, 100, 40 }, w.resolver(), 1, 1, 0), 100, 40, writer);
+    const size_t clip = page.find("clip-path"), words = page.find("abcdef");
+    REQUIRE(clip != std::string::npos);
+    REQUIRE(words != std::string::npos);
+    ooidget::SvgWriter whole;
+    std::vector<ooidget::SvgWriter::Host> hosts;
+    const ooidget::Frame frame = w.frame(*w.widget("a"), { 0, 0, 100, 40 }, w.resolver(), 1, 1, 16);
+    const std::string markup = whole.nodeMarkup(frame.roots.front(), "n", hosts);
+    CHECK(markup.find("<g clip-path=\"url(#nclip)\">") != std::string::npos);
+    CHECK(markup.find("abcdef") > markup.find("<g clip-path"));
+}
+
 TEST_CASE("SVG texts: a group or a text with no attributes is one: what follows keeps its place", "[svg]")
 {
     std::string doc = R"x(<g transform="translate(100 50)"><g transform="scale(2)"><g><g><path d="M0 0H1"/></g></g></g><text x="1" y="2">a</text><text>b</text></g><text x="3" y="4">c</text>)x";

@@ -292,6 +292,14 @@ Rect Core::tipBox(const Node& n) const
 
 bool Core::tooltip(std::string& text, Rect& under, float* beside) const
 {
+    if (menu_.isOpen()) {   // (over the menu: a swatch's name - it shows no words of its own)
+        const auto cell = menu_.activeSwatch();
+        if (!cell) return false;
+        text = menu_.active()->label;
+        under = *cell;
+        if (beside) *beside = -1;
+        return true;
+    }
     if (!hoverSet_ || downSet_) return false;
     const Node* n = find(hover_);
     if (!n || !n->def->contains("tooltip")) return false;
@@ -705,7 +713,7 @@ std::string fnCall(const std::string& f, const std::string& key)
     if (key == "fn") return f + "(u, s)";
     if (key == "interaction" || key == "behaviour") return "(" + f + ")";
     if (key == "edge") return f + "(t, a, x, y, s, m)";   // (an edge formula: called per point as the web calls it - a knob's knurls)
-    if (key == "decorate") return f + "(text, caret, state)";
+    if (key == "decorate") return f + "(text, caret, state, within, data)";
     return f + "(s, typeof ui === 'undefined' ? {} : ui, typeof m === 'undefined' ? {} : m)";
 }
 // a value { "fn": "name" | "module#name" } as the expression that calls it (inside a gradient's "fn": a function of u, s)
@@ -970,7 +978,7 @@ struct ScriptTables {
             }
             const json& in = l["input"];
             inputs += "{ value: " + fn("s", in.value("value", std::string("''"))) + ", commit: " + fn("s, v", in.value("commit", std::string("undefined")));
-            if (in.contains("decorate")) inputs += ", decorate: " + fn("text, caret, state", in.value("decorate", std::string("[]")));
+            if (in.contains("decorate")) inputs += ", decorate: " + fn("text, caret, state, within, data", in.value("decorate", std::string("[]")));
             inputs += " },";
         }
     }
@@ -1024,7 +1032,7 @@ std::string Core::makeScript(const json& def)
         " __val(f, s, ui) { try { const v = f(s, ui); return v === undefined ? null : v } catch (x) { return null } },"
         " __inputValue(i, s) { try { const v = input[i].value(s); return v == null ? '' : String(v) } catch (e) { return '' } },"
         " __inputCommit(i, s, v) { try { return input[i].commit(s, v) } catch (e) { return undefined } },"
-        " __inputDecorate(i, text, caret, state) { return input[i].decorate(text, caret, state) },"
+        " __inputDecorate(i, text, caret, state, within, data) { return input[i].decorate(text, caret, state, within, data) },"
         " __sample(f, n, s) { const o = []; for (let i = 0; i <= n; ++i) { let v = 0; try { v = +f(i / n, s || {}) || 0 } catch (e) {} o.push(Math.min(1, Math.max(0, v))) } return o },"
         " __light(s, ui) { try { const v = +light(s, ui); return isFinite(v) ? v : 270 } catch (e) { return 270 } },"
         " __motion(s, ui, m) { const o = {}; for (const k in motion) { try { o[k] = +motion[k](s, ui, m) || 0 } catch (e) { o[k] = 0 } } return o },"
@@ -7331,8 +7339,11 @@ void Core::wrapDecorations(Wrapped& w, const RunsPass& p)
         w.decorations.reset();
         return;
     }
+    // (the view member "decorateData" names, given to the function)
+    const auto named = p.l["input"].find("decorateData");
+    const json data = named != p.l["input"].end() && named->is_string() ? p.n.view().value(named->get<std::string>(), json()) : json();
     // (the env - its size changes at every step of a resize - only for a function that names it, in itself or a module)
-    uint64_t key = hashMix(hashMix(p.n.defKey, tokensHash_), hashJson(hostEnv));
+    uint64_t key = hashMix(hashMix(hashMix(p.n.defKey, tokensHash_), hashJson(hostEnv)), hashJson(data));
     if (w.envDef != p.n.defKey) {   // (found once a definition: its modules are long)
         const json& def = *p.n.def;
         w.envDef = p.n.defKey;
@@ -7342,6 +7353,7 @@ void Core::wrapDecorations(Wrapped& w, const RunsPass& p)
     if (w.decorations && w.decorKey == key) return;
     w.decorations = std::make_unique<decor::Decorations>();
     w.decorKey = key;
+    w.data = data;
     w.script = p.n.scriptKey;
     w.stale = true;
 }
@@ -7556,8 +7568,8 @@ struct Core::Decorating {
 wrap::Source Core::wrappedSource(Wrapped& w, std::string_view text, TextMeasure& M)
 {
     if (w.decorations) {
-        w.decorations->update(text, w.caret, [&](const std::string& paragraph, const json& caret, const json& state) {
-            const std::string args = json::array({ (int)w.layer, paragraph, caret, state }).dump(-1, ' ', false, json::error_handler_t::replace);
+        w.decorations->update(text, w.caret, [&](const std::string& paragraph, const json& caret, const json& state, bool within) {
+            const std::string args = json::array({ (int)w.layer, paragraph, caret, state, within, w.data }).dump(-1, ' ', false, json::error_handler_t::replace);
             decor::Answer a{ js(w.script, "__inputDecorate", args) };
             if (a.returned.empty() && !script_->lastError.empty()) {
                 error = script_->lastError;
@@ -8664,6 +8676,10 @@ void Core::openMenu(std::vector<menu::Item> items, float x, float y, const std::
         for (const wchar_t ch : wide(s)) w += M.ink(std::wstring_view(&ch, 1), size, false).advance;
         return w;
     };
+    // (a swatch written as a reference, "{a.b}": that token's colour, the theme's)
+    for (menu::Item& item : items)
+        if (ooidget_ui::isWholeReference(item.swatch))
+            if (const auto t = tokens.find(item.swatch.substr(1, item.swatch.size() - 2)); t != tokens.end() && t->is_string()) item.swatch = t->get<std::string>();
     menu_.open(std::move(items), x, y, area_, root_.z, menu::lookOf(tokens, flag(hostEnv, "dark")), width, path);
     menuPressed_ = false;
     menuAnswers_ = answers;
@@ -8703,6 +8719,7 @@ bool Core::menuKey(const KeyEvent& e)
         if (menu_.active()) chooseMenuItem();
         return true;
     }
+    if ((keyIs(e, 0x25, "ArrowLeft") || keyIs(e, 0x27, "ArrowRight")) && menu_.along(keyIs(e, 0x27, "ArrowRight") ? 1 : -1)) return true;
     menu_.close();
     return keyIs(e, 0x1B, "Escape") || keyIs(e, 0x09, "Tab");
 }

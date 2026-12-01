@@ -1180,10 +1180,11 @@ std::string SvgWriter::nodeMarkup(const DrawNode& n, const std::string& id, std:
     std::string kids;
     int k = 0;
     for (const auto& kid : n.kids) kids += nodeMarkup(kid, id + "k" + std::to_string(k++), hosts);
-    if (n.clip && !kids.empty())
-        out += "<clipPath id=\"" + id + "clip\"><rect x=\"" + svgNum(n.rect.x) + "\" y=\"" + svgNum(n.rect.y) + "\" width=\"" + svgNum(n.rect.w) + "\" height=\"" + svgNum(n.rect.h) +
-               "\"/></clipPath><g clip-path=\"url(#" + id + "clip)\">" + kids + "</g>";
-    else out += kids;
+    out += kids;
+    // (its own layers as much as its children)
+    if (n.clip && !out.empty())
+        out = "<clipPath id=\"" + id + "clip\"><rect x=\"" + svgNum(n.rect.x) + "\" y=\"" + svgNum(n.rect.y) + "\" width=\"" + svgNum(n.rect.w) + "\" height=\"" + svgNum(n.rect.h) +
+              "\"/></clipPath><g clip-path=\"url(#" + id + "clip)\">" + out + "</g>";
     if (const std::string style = svgNodeStyle(n); !style.empty()) out = "<g style=\"" + style + "\">" + out + "</g>";
     return n.opacity < 1 ? "<g opacity=\"" + svgNum(n.opacity) + "\">" + out + "</g>" : out;
 }
@@ -1479,7 +1480,7 @@ std::string SvgDiff::sceneOf(const std::vector<int>& els)
 void SvgDiff::node(NodeEl& e, const DrawNode& n, SvgWriter& writer)
 {
     std::vector<int> order;
-    if (e.clipEl && n.clip) order.push_back(e.clipEl);
+    if (n.clip) nodeClip(e, n, order);
     nodeBody(e, n, writer, order);
     segments(e.text, n.text, n, writer, order);
     nodeAttrs(e, n);
@@ -1521,6 +1522,11 @@ void SvgDiff::nodeAttrs(NodeEl& e, const DrawNode& n)
         setAttr(e.el, "style", style);
         e.style = std::move(style);
     }
+    // (clipped: its layers and its children, as the draw list's group says)
+    if (n.clip != e.clipped) {
+        setAttr(e.el, "clip-path", n.clip ? "url(#" + prefix_ + std::to_string(e.clipEl) + ")" : std::string());
+        e.clipped = n.clip;
+    }
 }
 
 void SvgDiff::nodeKids(NodeEl& e, const DrawNode& n, SvgWriter& writer, std::vector<int>& order)
@@ -1528,11 +1534,6 @@ void SvgDiff::nodeKids(NodeEl& e, const DrawNode& n, SvgWriter& writer, std::vec
     if (!n.kids.empty() && !e.kidsEl) e.kidsEl = make();
     if (!e.kidsEl) return;
     place(e.kidsEl, e.kidOrder, n.kids, e.kids, writer);
-    if (n.clip) nodeClip(e, n, order);
-    if (n.clip != e.clipped) {
-        setAttr(e.kidsEl, "clip-path", n.clip ? "url(#" + prefix_ + std::to_string(e.clipEl) + ")" : std::string());
-        e.clipped = n.clip;
-    }
     order.push_back(e.kidsEl);
 }
 
@@ -1541,8 +1542,8 @@ void SvgDiff::nodeClip(NodeEl& e, const DrawNode& n, std::vector<int>& order)
     if (!e.clipEl) {
         e.clipEl = make("clipPath");
         setAttr(e.clipEl, "id", prefix_ + std::to_string(e.clipEl));
-        order.insert(order.begin(), e.clipEl);
     }
+    order.push_back(e.clipEl);
     const std::string html = "<rect x=\"" + svgNum(n.rect.x) + "\" y=\"" + svgNum(n.rect.y) + "\" width=\"" + svgNum(n.rect.w) + "\" height=\"" + svgNum(n.rect.h) + "\"/>";
     if (html != e.clipHtml) {
         const std::string el = std::to_string(e.clipEl);

@@ -314,6 +314,7 @@ public:
     bool tooltip(std::string& text, Rect& under, float* beside = nullptr) const;   // (beside: its "tooltipBeside", how far past the widget's right edge it sits; negative: under it)
     bool tooltipLive(std::string& text, Rect& under) const;   // (a value's tip, "tooltipLive": shown at once, kept while its part is pressed)
     float pointerX() const { return pointerX_; }
+    float pointerY() const { return pointerY_; }
     std::string cursor() const;   // the "cursor" of the part pressed, else under the pointer, or of the nearest above it with one; empty: the host's own
     bool editingFree() const { return edit_.active && edit_.free; }   // (free text, as against a mask's digits)
 
@@ -1014,6 +1015,7 @@ protected:
         // whether the lines must be laid out again though text, width and style are the same
         std::unique_ptr<decor::Decorations> decorations;
         std::string script;
+        nlohmann::json data;   // (what "decorateData" names: the function's last argument)
         uint64_t decorKey = 0, envDef = 0;   // (envDef: the definition namesEnv - whether its function may read env - is of)
         bool namesEnv = false;
         std::optional<size_t> caret, anchor;

@@ -240,12 +240,12 @@ struct DefCompiler {
         if (l.contains("image") && l.contains("frameBy") && l["frameBy"].is_string()) d.reads.insert(l["frameBy"].get<std::string>());   // (a filmstrip's frame: its key's)
     }
     // the state members an input reads by name, none of them in an expression: its view's scroll and height, a place given
-    // and told - and, a place given, whether it is disabled
+    // and told - and, a place given, whether it is disabled -, and what its decorate function is given
     void inputReads(const json& l)
     {
         const auto in = l.find("input");
         if (in == l.end() || !in->is_object()) return;
-        for (const char* k : { "scroll", "contentHeight", "goTo", "place" })
+        for (const char* k : { "scroll", "contentHeight", "goTo", "place", "decorateData" })
             if (const auto name = in->find(k); name != in->end() && name->is_string()) d.reads.insert(name->get<std::string>());
         if (in->contains("goTo")) d.reads.insert("disabled");
     }
