@@ -169,7 +169,7 @@ std::string trimmed(std::string s)
 }
 }
 
-Script::Script()
+Script::Script() : strings_(std::make_unique<json_values::LongStrings>())
 {
     rt = JS_NewRuntime();
     JS_SetMemoryLimit(rt, 32u << 20);
@@ -266,6 +266,7 @@ Script::~Script()
         for (auto& [k, v] : *held) JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, reinterpret_cast<void*>(v)));
         held->clear();
     }
+    if (ctx) strings_->clear(ctx);
     if (ctx) JS_FreeContext(ctx);
     if (rt) JS_FreeRuntime(rt);
 }
@@ -426,21 +427,21 @@ bool Script::hasOwnDataFunction(const std::string& key, const char* fn)
 namespace {
 using JsonValues = std::initializer_list<const nlohmann::json*>;
 // whether every value converts straight to a JS value (json_values::supported), none missing
-bool convertible(const JsonValues& values)
+bool convertible(const JsonValues& values, const json_values::LongStrings& strings)
 {
     bool supported = true;
     for (const auto* value : values)
-        if (!value || !json_values::supported(*value)) supported = false;
+        if (!value || !json_values::supported(*value, &strings)) supported = false;
     return supported;
 }
 // the values as a JS array, converted one by one; an exception when one fails
-JSValue convertedArguments(JSContext* ctx, const JsonValues& values)
+JSValue convertedArguments(JSContext* ctx, const JsonValues& values, json_values::LongStrings& strings)
 {
     JSValue args = JS_NewArray(ctx);
     if (JS_IsException(args)) return args;
     uint32_t index = 0;
     for (const auto* value : values) {
-        JSValue item = json_values::convert(ctx, *value);
+        JSValue item = json_values::convert(ctx, *value, &strings);
         if (JS_IsException(item)) {
             JS_FreeValue(ctx, args);
             return item;
@@ -561,7 +562,7 @@ std::string Script::invoke(const std::string& key, const char* fn, uint64_t firs
     JSValue args = JS_UNDEFINED;
     if (values) {
         OOIDGET_UI_TRACE("script.arguments.values");
-        if (convertible(*values)) args = convertedArguments(ctx, *values);
+        if (convertible(*values, *strings_)) args = convertedArguments(ctx, *values, *strings_);
         else {
             try {
                 args = textArguments(ctx, *values, serializedBytes);

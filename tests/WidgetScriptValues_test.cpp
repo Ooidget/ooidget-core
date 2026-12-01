@@ -255,3 +255,26 @@ TEST_CASE("Unicode object keys ignore inherited setters and recover after memory
     CHECK(script.callValues("key-oom", "f", { &input }) == "1");
     CHECK(script.lastError.empty());
 }
+
+// A long string is converted once and handed to each call that is given it: the same text, another one after it, more of
+// them than are held, one too long to hold - each call as the text transport has it.
+TEST_CASE("long strings handed to calls again agree with text transport", "[marshal][long-strings]")
+{
+    const std::string source = R"(({inspect(x){return {length:x.t.length,head:x.t.slice(0,8),tail:x.t.slice(-8),same:x.t===x.again}}}))";
+    ooidget_ui::Script text, direct;
+    REQUIRE(text.load("t", source));
+    REQUIRE(direct.load("t", source));
+    const auto agree = [&](const std::string& s) {
+        const json value = { { "t", s }, { "again", s } };
+        for (int call = 0; call < 2; ++call) CHECK(text.call("t", "inspect", json::array({ value }).dump()) == direct.callValues("t", "inspect", { &value }));
+    };
+    std::string typed = "é😀" + std::string(6000, 'a');
+    for (int key = 0; key < 12; ++key) {   // (a text typed into: each key another, the held ones dropped in turn)
+        typed.insert(3000, 1, static_cast<char>('b' + key));
+        agree(typed);
+    }
+    for (int other = 0; other < 8; ++other) agree(std::string(4096 + (size_t)other, 'c'));
+    agree(std::string(600u << 10, 'd'));
+    json invalid = std::string(5000, 'a') + "\xc0\xaf";
+    CHECK_THROWS_AS(direct.callValues("t", "inspect", { &invalid }), json::type_error);
+}

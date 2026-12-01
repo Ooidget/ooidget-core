@@ -51,9 +51,10 @@ struct BoxName {
 // paragraph's boxes it is, numbered from 1 (0: none) - two side by side are two boxes
 struct Segment { uint32_t end = 0, look = 0, box = 0; };
 
-// A paragraph's fold: it and the `lines` paragraphs before it drawn as one box (an empty name: no fold)
+// A paragraph's fold: it and the `lines` paragraphs before it drawn as one box (an empty name: no fold), from the
+// first of them's UTF-16 unit `from` on - what is before it stays that paragraph's, on the box's line
 struct Fold {
-    uint32_t lines = 0;
+    uint32_t lines = 0, from = 0;
     BoxName box;
 };
 
@@ -75,10 +76,12 @@ struct Paragraph {
 };
 
 // One of the host's drawings ("#boxes"): its size in ems of the stretch it stands for (width below 0: none), whether a
-// line holding only it is centred, whether it failed, and what draws it - "svg", "viewBox" -, as given
+// line holding only it is centred, whether it failed, the least it is scaled to where its line is narrower (below it
+// the box is not drawn), and what draws it - "svg", "viewBox" -, as given
 struct HostBox {
     float width = -1, ascent = 0, descent = 0;
     bool center = false, error = false;
+    float minScale = 0;
     nlohmann::json given;
     bool sized() const { return width >= 0 && !error; }
 };
@@ -99,14 +102,16 @@ private:
 };
 
 // A run of the text as laid out: paragraphs [first, last] - more than one: folded - in bytes [from, to) of the text, in
-// the look `look`; the box it asks for (null: none), whether that is a fold's, and, drawn as the box, the number its run
-// is given (0: it is text)
+// the look `look`; the box it asks for (null: none), whether that is a fold's - then `start`, where its first paragraph
+// starts: before `from` where the fold leaves that paragraph's beginning -, and, drawn as the box, the number its run is
+// given (0: it is text)
 struct Stretch {
     size_t first = 0, last = 0, from = 0, to = 0;
     uint32_t look = 0;
     const BoxName* box = nullptr;
     uint32_t run = 0;
     bool fold = false;
+    size_t start = 0;
 };
 
 // What a call of the function gave: what it returned, as JSON text ("": it failed), and whether it ran out of its budget

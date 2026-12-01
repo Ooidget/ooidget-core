@@ -9,6 +9,7 @@
 //      drag(v, dx, dy, w) { return Math.min(1, Math.max(0, v - dy / 200)) } })
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <vector>
@@ -20,6 +21,8 @@ struct JSRuntime;
 struct JSContext;
 
 namespace ooidget_ui {
+
+namespace json_values { class LongStrings; }
 
 // The budget of a call, in QuickJS's interrupts (one each 10000 of its polls, at loops and calls): a count, so the same script
 // stops at the same place on every platform and however busy the machine. Past it: stopped, uncatchably, with this error.
@@ -88,6 +91,7 @@ private:
     JSContext* ctx = nullptr;
     std::unordered_map<std::string, uint64_t> objects;   // key -> its object (a JSValue, held)
     std::unordered_map<std::string, uint64_t> functions;   // callWith's: params and source -> the function compiled (a JSValue, held)
+    std::unique_ptr<json_values::LongStrings> strings_;   // (the long strings handed to calls lately, as ctx holds them)
     bool counting = false;   // (a call running: its interrupts count)
     unsigned interrupts = 0;
     void begin()

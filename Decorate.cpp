@@ -217,6 +217,7 @@ std::shared_ptr<const HostBox> hostBox(const json& v)
     const auto flagged = [&](const char* key) { return v.contains(key) && v[key].is_boolean() && v[key].get<bool>(); };
     box->center = flagged("center");
     box->error = flagged("error");
+    if (const auto least = v.find("minScale"); least != v.end() && least->is_number()) box->minScale = (float)std::clamp(least->get<double>(), 0.0, 1.0);
     box->given = v;
     if (!box->given.contains("viewBox") && box->width > 0) box->given["viewBox"] = { 0, -box->ascent, box->width, box->ascent + box->descent };
     return box;
@@ -386,7 +387,9 @@ Fold Decorations::foldOf(const json& returned)
         problem_ = "decorate: a fold is { lines, box }, not " + f.dump(-1, ' ', false, json::error_handler_t::replace);
         return {};
     }
-    return { (uint32_t)std::min(f["lines"].get<double>(), kMostUnits), boxName(f, "box", "error") };
+    const auto from = f.find("from");
+    const double unit = from != f.end() && from->is_number() ? std::clamp(from->get<double>(), 0.0, kMostUnits) : 0;
+    return { (uint32_t)std::min(f["lines"].get<double>(), kMostUnits), (uint32_t)unit, boxName(f, "box", "error") };
 }
 
 // (a paragraph's segments, and its boxes: a box span's cuts share its box - but one hidden at its start has none -,
@@ -534,7 +537,7 @@ const std::vector<const Paragraph*>& Decorations::update(std::string_view text, 
 namespace {
 // (each fold taken, by its first paragraph: asked of each that reaches neither before the text nor into a fold before
 // it; `starts`: each paragraph's first byte, and past the last one's line feed)
-std::vector<Stretch> takenFolds(const std::vector<const Paragraph*>& paragraphs, const std::vector<size_t>& starts, const Decorations::Shown& shown)
+std::vector<Stretch> takenFolds(std::string_view text, const std::vector<const Paragraph*>& paragraphs, const std::vector<size_t>& starts, const Decorations::Shown& shown)
 {
     std::vector<Stretch> taken(paragraphs.size());
     size_t free = 0;   // (the first paragraph no fold before reaches)
@@ -543,8 +546,11 @@ std::vector<Stretch> takenFolds(const std::vector<const Paragraph*>& paragraphs,
         if (f.box.name.empty() || f.lines > i - std::min(i, free)) continue;
         const size_t first = i - f.lines;
         free = i + 1;
-        Stretch s{ first, i, starts[first], starts[i + 1] - 1, 0, &f.box };
+        size_t from = starts[first];
+        if (f.from) from += byteAtUnit(std::string(text.substr(from, starts[first + 1] - 1 - from)), f.from);
+        Stretch s{ first, i, from, starts[i + 1] - 1, 0, &f.box };
         s.fold = true;
+        s.start = starts[first];
         s.run = shown(s);
         if (s.run) taken[first] = s;
     }
@@ -568,6 +574,16 @@ void segmentStretches(const Paragraph& p, size_t i, size_t from, const Decoratio
         k = end;
     }
 }
+
+// (what a taken fold leaves of its first paragraph: its stretches up to the fold; a box the fold cuts into, or past it,
+// is not asked for - left as text, each of its parts in its own look)
+void leadStretches(const Paragraph& p, const Stretch& fold, const Decorations::Shown& shown, std::vector<Stretch>& out)
+{
+    const size_t before = out.size();
+    segmentStretches(p, fold.first, fold.start, [&](const Stretch& s) { return s.to > fold.from ? 0u : shown(s); }, out);
+    while (out.size() > before && out.back().from >= fold.from) out.pop_back();
+    if (out.size() > before) out.back().to = std::min(out.back().to, fold.from);
+}
 }
 
 std::vector<Stretch> Decorations::stretches(std::string_view text, const Shown& shown) const
@@ -575,12 +591,13 @@ std::vector<Stretch> Decorations::stretches(std::string_view text, const Shown& 
     const size_t n = paragraphs_.size();
     std::vector<size_t> starts{ 0 };   // (each paragraph's first byte, and past the last one's line feed)
     for (size_t at = 0; starts.size() <= n; at = starts.back()) starts.push_back(std::min(text.find('\n', at), text.size()) + 1);
-    const std::vector<Stretch> folds = takenFolds(paragraphs_, starts, shown);
+    const std::vector<Stretch> folds = takenFolds(text, paragraphs_, starts, shown);
     std::vector<Stretch> out;
     out.reserve(n * 2);
     for (size_t i = 0; i < n; ++i) {
         bool joins = false;   // (a line feed goes with the segment before it - not a box's, which it would be part of)
         if (folds[i].run) {
+            if (folds[i].from > folds[i].start) leadStretches(*paragraphs_[i], folds[i], shown, out);
             out.push_back(folds[i]);
             i = folds[i].last;
         } else {

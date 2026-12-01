@@ -2887,6 +2887,22 @@ std::string Core::js(const std::string& key, const char* fn, const std::string& 
     return r;
 }
 
+// an input's "commit" asked of its node's script, the state it would set as JSON text: its values cross as they are - a
+// live text area asks at every key, its text twice over in them
+std::string Core::inputCommit(const Node& n, int layer, const json& value)
+{
+    const char* fn = "__inputCommit";
+    if (!script_->has(n.scriptKey, fn)) return std::string();
+    const double t0 = clockMs();
+    const json index = layer, view = viewOf(n);
+    size_t text = 0;
+    std::string r = script_->callValues(n.scriptKey, fn, { &index, &view, &value }, &text);
+    jsMs += (float)(clockMs() - t0);
+    ++jsCalls[fn];
+    jsBytes += text + r.size();
+    return r;
+}
+
 // (the scope's values cross as they are, with no JSON text: a view that binds what a whole page holds is not written out
 // and read again for each frame of each of its parts)
 std::string Core::scriptExpression(const char* fn, const std::string& src, const json& s, const json& u, const json* m)
@@ -4221,7 +4237,7 @@ void Core::endEdit(bool commit)
     std::string v;
     for (size_t i = 0; i < e.text.size(); ++i)
         if (e.free || e.text[i] != ' ') v += e.text[i];   // (its digits and literals; free text as typed)
-    const std::string r = js(n->scriptKey, "__inputCommit", json::array({ (int)e.layer, viewOf(*n), v }).dump());
+    const std::string r = inputCommit(*n, e.layer, v);
     const json j = json::parse(r.empty() ? "null" : r, nullptr, false);
     if (j.is_object()) applyResult(*n, j);
     else if (r.empty() && !script_->lastError.empty()) error = script_->lastError;   // (a command too: { $cmd })
@@ -5040,7 +5056,7 @@ void Core::liveCommit()
     if (!n) return;
     const json& l = (*n->def)["layers"][edit_.layer];
     if (!flag(l["input"], "live")) return;
-    const std::string r = js(n->scriptKey, "__inputCommit", json::array({ (int)edit_.layer, viewOf(*n), edit_.text }).dump());
+    const std::string r = inputCommit(*n, edit_.layer, edit_.text);
     const json j = json::parse(r.empty() ? "null" : r, nullptr, false);
     if (j.is_object()) applyResult(*n, j);
 }
@@ -7394,6 +7410,8 @@ void Core::measureFaces(Wrapped& w, TextMeasure& M) const
 struct Core::Decorating {
     Wrapped& w;
     const decor::HostBoxes& boxes;
+    TextMeasure& measure;
+    std::string_view value;   // (the input's text)
     std::vector<wrap::Block> blocks;
     std::vector<size_t> foldedTo;
     std::vector<const json*> failed;
@@ -7444,6 +7462,24 @@ struct Core::Decorating {
         boxLines[slot] = { std::max(line.pitch, b.ascent + b.descent + (w.lineHeight - 1) * f.size), b.ascent, b.descent, false, true };
     }
     bool strictlyInside(const std::optional<size_t>& at, size_t from, size_t to) const { return at && *at > from && *at < to; }
+    // (how wide the text a fold leaves of its first paragraph is, on the box's line: each shown unit's advance in its
+    // look's face, as the lines are measured)
+    float leadWidth(const decor::Stretch& s) const
+    {
+        float total = 0;
+        size_t at = s.start;
+        for (const decor::Segment& part : w.decorations->paragraphs()[s.first]->segments) {
+            const size_t to = std::min(s.start + part.end, s.from);
+            if (to > at && !w.decorations->looks()[part.look].hidden) {
+                const Face& f = w.faces[part.look];
+                measure.style(part.look ? &f.style : &w.style);
+                for (const wchar_t unit : wide(std::string(value.substr(at, to - at)))) total += measure.ink(std::wstring_view(&unit, 1), f.size, f.bold).advance + w.spacing;
+            }
+            at = std::max(at, to);
+        }
+        measure.style(nullptr);
+        return total;
+    }
     // (a fold is taken while its drawing can be shown, the caret is nowhere in it and the anchor not strictly inside - its
     // run's number then, else 0; one whose drawing failed colours its paragraphs)
     uint32_t fold(const decor::Stretch& s)
@@ -7451,12 +7487,13 @@ struct Core::Decorating {
         const auto box = boxes.find(s.box->name);
         if (box && box->error && !s.box->error.is_null())
             for (size_t i = s.first; i <= s.last; ++i) failed[i] = &s.box->error;
-        const bool in = w.caret && *w.caret >= s.from && *w.caret <= s.to;
-        if (!box || !box->sized() || in || strictlyInside(w.anchor, s.from, s.to)) return 0;
-        // (one block: the last's inset, the first's space above and the last's below, no panel - what the box has room in)
-        const wrap::Block& end = blocks[s.last];
-        const wrap::Block one{ end.left - end.pad, 0, blocks[s.first].before, end.after, 0, 0, end.empty, true };
-        const uint32_t run = boxed(s.look, s.box->name, box, w.in.w - one.left);
+        const bool in = w.caret && *w.caret >= s.start && *w.caret <= s.to;
+        if (!box || !box->sized() || in || strictlyInside(w.anchor, s.start, s.to)) return 0;
+        // (one block: the last's inset - the first's where the fold leaves its beginning, on the box's line -, the first's
+        // space above and the last's below, no panel - what the box has room in)
+        const wrap::Block &end = blocks[s.last], &side = s.from > s.start ? blocks[s.first] : end;
+        const wrap::Block one{ side.left - side.pad, 0, blocks[s.first].before, end.after, 0, 0, end.empty, true };
+        const uint32_t run = boxed(s.look, s.box->name, box, w.in.w - one.left - leadWidth(s));
         if (!run) return 0;
         foldedTo[s.first] = s.last;
         blocks[s.first] = one;
@@ -7487,6 +7524,7 @@ struct Core::Decorating {
     {
         const float size = w.faces[face].size, width = box->width * size;
         const float k = width > room && room > 0 ? room / width : 1;
+        if (k < box->minScale) return 0;   // (too small to read: its text)
         const std::string key = std::to_string(face) + ' ' + (k < 1 ? std::to_string(room) : std::string()) + ' ' + name;
         auto it = w.boxSlots.find(key);
         if (it == w.boxSlots.end()) {
@@ -7530,7 +7568,7 @@ wrap::Source Core::wrappedSource(Wrapped& w, std::string_view text, TextMeasure&
         if (!w.decorations->problem().empty()) error = w.decorations->problem();
     }
     measureFaces(w, M);
-    if (w.decorations) return decoratedSource(w, text);
+    if (w.decorations) return decoratedSource(w, text, M);
     const Face& own = w.faces.front();
     return { { { text, { w.styleKey, w.spacing, w.gap, w.optical } } }, { { own.size * w.lineHeight, own.metrics.baseline, own.metrics.height - own.metrics.baseline } }, {} };
 }
@@ -7545,10 +7583,10 @@ static wrap::Block blockOf(const decor::Paragraph& p, const std::vector<decor::P
 
 // (a decorated input's text as its stretches' runs, each in its face - a look's, a box's -, and each paragraph's block, a
 // fold's paragraphs one: the last's, with the first's space above and no panel)
-wrap::Source Core::decoratedSource(Wrapped& w, std::string_view text)
+wrap::Source Core::decoratedSource(Wrapped& w, std::string_view text, TextMeasure& M)
 {
     const auto& paragraphs = w.decorations->paragraphs();
-    Decorating d{ w, boxes_, {}, std::vector<size_t>(paragraphs.size(), SIZE_MAX), std::vector<const json*>(paragraphs.size()), {}, {}, {}, {}, {} };
+    Decorating d{ w, boxes_, M, text, {}, std::vector<size_t>(paragraphs.size(), SIZE_MAX), std::vector<const json*>(paragraphs.size()), {}, {}, {}, {}, {} };
     size_t asked = 0;
     for (const decor::Paragraph* p : paragraphs) {
         d.blocks.push_back(blockOf(*p, w.decorations->panels(), w.zoom));

@@ -458,3 +458,74 @@ TEST_CASE("boxes: past the faces kept for them a box stays text, and it is said"
     CHECK(lines[lines.size() - 2] == "8199");
     CHECK(a.c.error.find("boxes") != std::string::npos);
 }
+
+// A box that would have to be scaled below its "minScale" to fit its line is not drawn: its stretch stays text.
+TEST_CASE("boxes: one narrower lines would scale below its least scale stays its source", "[core][decorate][boxes]")
+{
+    json wide = drawing(20, 1, .5);   // (240 wide at 12, into 200: five sixths)
+    wide["minScale"] = .8;
+    Boxed a("a $x$ b", kNear, { { "$x$", wide } }, 200);
+    CHECK(a.drawings().size() == 1);
+    wide["minScale"] = .9;
+    a.boxes({ { "$x$", wide } });
+    CHECK(a.drawings().empty());
+    CHECK(a.lines() == std::vector<std::string>{ "a $x$ b" });
+    Boxed folded("$$\nx\n$$", kFold, { { "F", wide } }, 200);
+    CHECK(folded.drawings().empty());
+    CHECK(folded.lines() == std::vector<std::string>{ "$$", "x", "$$" });
+    CHECK(folded.c.error == "");
+}
+
+// A fold from a place in its first paragraph: what is before it stays, on the box's line, at that paragraph's inset.
+TEST_CASE("fold: from a place in its first paragraph, what is before it stays on the box's line", "[core][decorate][boxes]")
+{
+    // "- $$" opens it past the marker; the lines in it are inset further
+    const char* item = R"JS(state === null ? (text === "- $$" ? { spans: [{ from: 0, to: 4, style: { block: { indent: 10 } } }], state: 0 } : [])
+        : text === "$$" ? { spans: [], fold: { lines: state + 1, from: 2, box: "F" } } : { spans: [{ from: 0, to: 1, style: { block: { indent: 40 } } }], state: state + 1 })JS";
+    Boxed a("- $$\nx\n$$\nb", item, { { "F", drawing() } });
+    CHECK(a.lines() == std::vector<std::string>{ "- ", "b" });
+    CHECK(a.high() == Approx(kBoxPitch + kPitch));
+    const auto drawn = a.drawings();
+    REQUIRE(drawn.size() == 1);
+    CHECK(drawn[0].find("translate(30 ") != std::string::npos);   // (its indent, then "- ")
+    a.click(12, 5);   // (before the box, on the marker: into the paragraph, which opens it)
+    CHECK(a.lines() == std::vector<std::string>{ "- $$", "x", "$$", "b" });
+    a.key(kDown);
+    a.key(kDown);
+    a.key(kDown);
+    CHECK(a.lines() == std::vector<std::string>{ "- ", "b" });
+    a.key(kUp);
+    CHECK(a.lines().size() == 4);
+    CHECK(a.c.error == "");
+}
+
+// What a fold leaves of its first paragraph is room the box does not have: a wide one is scaled to what is left, and
+// stays on that line - or, below its least scale, is not drawn.
+TEST_CASE("fold: a wide box after a lead is scaled to the room left, on the lead's line", "[core][decorate][boxes]")
+{
+    const char* item = R"JS(state === null ? (text === "- $$" ? { spans: [], state: 0 } : [])
+        : text === "$$" ? { spans: [], fold: { lines: state + 1, from: 2, box: "F" } } : { spans: [], state: state + 1 })JS";
+    json wide = drawing(20, 1, .5);   // (240 wide at 12, into 200 less "- "'s 20)
+    Boxed a("- $$\nx\n$$", item, { { "F", wide } }, 200);
+    CHECK(a.lines() == std::vector<std::string>{ "- " });
+    const float k = 180.f / 240;
+    CHECK(a.high() == Approx(std::max(kPitch, 18 * k + .35f * 12)));
+    wide["minScale"] = .8;   // (180 / 240 is below it, 200 / 240 above)
+    a.boxes({ { "F", wide } });
+    CHECK(a.drawings().empty());
+    CHECK(a.lines() == std::vector<std::string>{ "- $$", "x", "$$" });
+}
+
+TEST_CASE("fold: a from past its paragraph is held to its end; a box it cuts is text in its own styles", "[core][decorate][boxes]")
+{
+    Boxed past("ab\nc", R"JS(text === "c" ? { spans: [], fold: { lines: 1, from: 99, box: "F" } } : [])JS", { { "F", drawing() } });
+    CHECK(past.lines() == std::vector<std::string>{ "ab" });
+    CHECK(past.drawings().size() == 1);
+    // ("$x$" cut by the fold at 1, and by a red span at 1: "$" stays, in its own look, and its box takes no part)
+    Boxed cut("$x$\nc", R"JS(text === "c" ? { spans: [], fold: { lines: 1, from: 1, box: "F" } }
+        : [{ from: 0, to: 3, style: { box: "$x$" } }, { from: 1, to: 3, style: { color: "#ff0000" } }])JS",
+              { { "F", drawing() }, { "$x$", drawing() } });
+    CHECK(cut.lines() == std::vector<std::string>{ "$" });
+    CHECK(cut.drawings().size() == 1);
+    CHECK(cut.c.error == "");
+}

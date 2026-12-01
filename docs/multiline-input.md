@@ -94,10 +94,11 @@ An empty paragraph's line takes the style of all its spans (`{ "from": 0, "to": 
 **Boxes and folds** (the spec's "Boxes" and "Folds"). The function reads no state, so it names a drawing and the host
 gives them: a state patch's `#boxes` (`Core::setBoxes`; `HostBoxes` in Decorate.h), merged by name, `null` removing one,
 held apart from the state - no view is copied or converted for them - and across roots (`forget`). A box is
-`{ width, ascent, descent` (ems of the stretch's size) `, svg, viewBox, center, error }`. The stretch is one boxed run
+`{ width, ascent, descent` (ems of the stretch's size) `, svg, viewBox, center, error, minScale }`. The stretch is one boxed run
 (TextLayout.h) while the box has a size and neither the caret nor the anchor is strictly inside it - held, like the rest
-of the decorations, while the button is -, scaled down when wider than its line; its line as high as it needs. A
-result's `fold: { lines, box, error }` makes that paragraph and the `lines` before it one boxed run (its line feeds
+of the decorations, while the button is -, scaled down when wider than its line (below its `minScale`: its text); its
+line as high as it needs. A result's `fold: { lines, box, from, error }` makes that paragraph - from the first one's
+unit `from` on, what is before it text on the box's line - and the `lines` before it one boxed run (its line feeds
 inside it, so one paragraph of the layout) while the box has a size, the caret is in none of them and the anchor not
 strictly inside; Up and Down enter it at the end they come from (`wrap::Line::whole`). The boxes in sight are one SVG op
 after the runs op, in a viewport clipped to the input's box; a drawing's `<text>`, which the renderers draw themselves,

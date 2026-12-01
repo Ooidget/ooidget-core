@@ -618,6 +618,7 @@ protected:
     std::unordered_map<std::string, AskedOf> motionTargets_, lights_;
     uint64_t askedKey(const Node& n, uint32_t reads) const;
     bool call(const Node& n, const char* fn, const json& args);
+    std::string inputCommit(const Node& n, int layer, const json& value);
     // (compiled: { params, source } - a function the core compiles for the script, its first argument; the sandbox has no Function)
     std::string js(const std::string& key, const char* fn, const std::string& args, const std::pair<const char*, std::string>& compiled = { nullptr, {} });
     json stepMotions(const Node& n, const json& nv);
@@ -1044,7 +1045,7 @@ protected:
     bool wheelToScroll(const Node* n, float notches);
     void layOutWrapped(Wrapped& w, std::string_view text, Ends ends);
     wrap::Source wrappedSource(Wrapped& w, std::string_view text, TextMeasure& measure);
-    wrap::Source decoratedSource(Wrapped& w, std::string_view text);
+    wrap::Source decoratedSource(Wrapped& w, std::string_view text, TextMeasure& M);
     struct Decorating;
     void measureFaces(Wrapped& w, TextMeasure& measure) const;
     // (the caret a decorated input is decorated with while edited: its own; during a drag the one it was last decorated
