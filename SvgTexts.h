@@ -5,6 +5,7 @@
 // these as the others do.
 #include "DrawList.h"
 #include "RenderValues.h"
+#include "SvgUses.h"
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -279,15 +280,31 @@ inline void takeText(std::vector<SvgText>& out, const SvgTextFrame& frame, const
     spans.read(inner);
     placeSvgSpans(out, first, at);
 }
+// past an element at `a` (its tag's ">" at gt) whose content is drawn only where something refers to it - its text not
+// where it stands; a when it is drawn where it is
+inline size_t svgPastDefinition(const std::string& svg, size_t a, size_t gt)
+{
+    if (svg[gt - 1] == '/') return a;
+    for (const std::string_view name : { "defs", "clipPath", "mask", "pattern" }) {
+        const char after = svg.compare(a + 1, name.size(), name) == 0 ? svg[a + 1 + name.size()] : '\0';
+        if (after == '>' || std::isspace((unsigned char)after)) return std::min(svgClosingEnd(svg, std::string(name), gt), svg.size());
+    }
+    return a;
+}
 // an SVG fragment's <text> elements taken out (the SVG renderer draws no text): each drawn by the canvas instead, one span
 // for each stretch of text in it - its own and its <tspan>s', each with what it inherits
 inline std::vector<SvgText> takeTexts(std::string& svg)
 {
     std::vector<SvgText> out;
+    if (svg.find("<text") == std::string::npos) return out;   // (most drawings: nothing to read)
     std::vector<SvgTextFrame> frames(1);
     for (size_t a = svg.find('<'); a != std::string::npos; a = svg.find('<', a)) {
         const size_t gt = svg.find('>', a);
         if (gt == std::string::npos) break;
+        if (const size_t past = svgPastDefinition(svg, a, gt); past != a) {
+            a = past;
+            continue;
+        }
         const std::string head = svg.substr(a, gt - a);
         if (head.rfind("</g", 0) == 0 || head.rfind("</svg", 0) == 0) {
             if (frames.size() > 1) frames.pop_back();

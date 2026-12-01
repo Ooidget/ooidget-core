@@ -146,6 +146,10 @@ public:
     void applyPatch(const json& patch);   // a state patch from the host, into the root's state
     void reset();   // its state as the definition starts it
     void forget();   // (the definitions replaced: its tree dropped - nothing picked or hit until laid out again)
+    // (what was laid out and kept of its drawing, all to be made again by the next frame - a face arrived, a picture was
+    // made -, the definitions and the state the same: what is pressed, focused, edited and selected goes on. Until that
+    // frame there is no tree: a host draws it before it gives input or asks what is where)
+    void relayout();
     // (the tokens - the themes among them - about to change, the definitions the same: a press or key held is released
     // now, on the tree as it is; the next frame builds it in the new ones. An edit under way, the focus and the
     // selection go on)
@@ -318,7 +322,9 @@ public:
     // the selection set as selection() gives it - checked against the tree by the next frame, as a drag's is -, or null:
     // nothing selected, its menu closed (a host's page replaced under it). Throws on a malformed one
     void select(const json& range);
-    std::string selectionText();   // what a copy gives: each layer's selected text, two line feeds between layers
+    // what a copy gives: each layer's selected text, two line feeds between layers - between two cells of one table
+    // (a layer's "cell"), a tab in a row and a line feed between rows
+    std::string selectionText();
     json contextMenuShown() const { return menu_.toJson(); }   // (the context menu open over the text: its items, active row, box; null)
 
     // --- Diagnostics ------------------------------------------------------------------------------------------------
@@ -759,6 +765,8 @@ protected:
     void holdLayout(BuildPass& b, float heldW, float heldH, const Grid& heldGrid);
     void layOut(BuildPass& b);
     static bool movesChildren(const json& def);
+    const ViewOut& childViewOf(BuildPass& b, size_t i);
+    const json& basisView(BuildPass& b, size_t i);
     void placeChild(BuildPass& b, size_t i, double x, double y, double w, double h, double scale = 1);
     Node& hideChild(BuildPass& b, size_t i, bool inLayout = false);
     std::array<double, 4> childFrame(BuildPass& b, size_t i, const json& u, double w, double h);
@@ -1040,9 +1048,12 @@ protected:
         std::string path;
         size_t layer = 0;
         bool selectable = false;
+        json cell;   // (a selectable one's "cell": the table and row its text is a cell of; null when none)
         Rect box;
         float nodeX = 0, nodeY = 0, top = 0;
         std::vector<float> lineTops, lineX;
+        // (its lines placed in the box: a text of no runs has none)
+        bool placed() const { return !prepared.lines().empty() && lineTops.size() == prepared.lines().size() + 1 && lineX.size() == prepared.lines().size(); }
     };
     std::unordered_map<std::string, PreparedText> paragraphs_;
     // evalRuns' paragraph stages (Core.cpp): its runs prepared and laid out in lines, each line placed in the box; a

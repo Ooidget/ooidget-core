@@ -100,8 +100,20 @@ function loadFonts (core, bundle, assetBase, svg, then) {
 
 // WAI-ARIA, from the core's tree: an element per part with a role, over it on the screen; the widget owns them, the focused one its active descendant
 let nextAria = 0
+// (a list that holds the focus itself is at its selected option - input.md's "Selected options", ARIA's
+// aria-activedescendant -: the first under it in tree order)
+const listRoles = new Set(['listbox', 'tree', 'grid'])
+function selectedOption (part) {
+  for (const c of part.children) {
+    const found = String(c.aria?.selected) === 'true' ? c : selectedOption(c)
+    if (found) return found
+  }
+  return null
+}
+
 function ariaLayer (element, svg, w, openMenu) {
   const holder = document.createElement('div'), id = `oo-aria-${++nextAria}`, els = new Map(); holder.id = id
+  let made = 0   // (each element's id its own, however many have gone since: a scrolled list's rows come and go)
   Object.assign(holder.style, { position: 'absolute', left: '0', top: '0', width: '0', height: '0', overflow: 'visible', pointerEvents: 'none', opacity: '0' })
   const set = (e, name, v) => { const off = v == null || (v === false && !/-(selected|checked|pressed|expanded)$/.test(name)); if (off) e.removeAttribute(name); else if (e.getAttribute(name) !== String(v)) e.setAttribute(name, String(v)) }
   const ariaKeys = new WeakMap()
@@ -126,18 +138,20 @@ function ariaLayer (element, svg, w, openMenu) {
     sync () {
       const tree = w.accessibility(); if (!tree || !tree.children) return
       if (!holder.isConnected) { if (getComputedStyle(element).position === 'static') element.style.position = 'relative'; element.append(holder) }
-      const seen = new Set(); let active = null
+      const seen = new Set(); let active = null, focused = tree.focused ? tree : null
       const b = svg.getBoundingClientRect(), o = element.getBoundingClientRect()
       const walk = part => {
         const key = part.path; seen.add(key); let e = els.get(key)
-        if (!e) { e = document.createElement('div'); e.id = `${id}-${els.size}`; e.style.position = 'absolute'; e.style.pointerEvents = 'none'; holder.append(e); els.set(key, e) }
+        if (!e) { e = document.createElement('div'); e.id = `${id}-${made++}`; e.style.position = 'absolute'; e.style.pointerEvents = 'none'; holder.append(e); els.set(key, e) }
         Object.assign(e.style, { left: `${b.left - o.left + part.rect[0]}px`, top: `${b.top - o.top + part.rect[1]}px`, width: `${part.rect[2]}px`, height: `${part.rect[3]}px` })
-        attrs(e, part); if (part.focused) active = e
+        attrs(e, part); if (part.focused) { active = e; focused = part }
         if (part.text != null && e.textContent !== part.text) e.textContent = part.text
         if (part.items) { parts(e, e.id, part.items, item); if (part.focused && !w.editing() && e.children[part.active]) active = e.children[part.active] }
         part.children.forEach(walk)
       }
       tree.children.forEach(walk)
+      const option = focused && listRoles.has(focused.role) && selectedOption(focused)
+      if (option) active = els.get(option.path)
       const menu = openMenu()
       if (menu) {
         seen.add('$menu'); let e = els.get('$menu')

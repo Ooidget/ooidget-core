@@ -27,6 +27,9 @@ inline constexpr std::array<std::string_view, 31> kElements{ "g",        "path",
                                                              "clipPath", "mask",        "pattern", "use",         "filter",         "feGaussianBlur", "feOffset",
                                                              "feFlood",  "feComposite", "feMerge", "feMergeNode", "feColorMatrix",  "feBlend",        "feDropShadow",
                                                              "svg",      "title",       "desc" };
+// HTML's void elements, written with no end tag: left open, one holds nothing - taken for a container, it would take
+// everything after it with it
+inline constexpr std::array<std::string_view, 13> kVoidElements{ "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr" };
 inline constexpr size_t kDepthLimit = 128;   // (elements inside one another: a renderer's reading recurses once each)
 inline constexpr size_t kAttributeLimit = 128;   // (a tag's attributes kept: each is looked for among those before it)
 
@@ -42,6 +45,10 @@ inline bool startsLow(std::string_view s, std::string_view word)
     return s.size() >= word.size() && std::equal(word.begin(), word.end(), s.begin(), [](char w, char c) { return w == low(c); });
 }
 inline bool isLow(std::string_view s, std::string_view word) { return s.size() == word.size() && startsLow(s, word); }
+inline bool voidElement(std::string_view element)
+{
+    return std::any_of(kVoidElements.begin(), kVoidElements.end(), [&](std::string_view v) { return isLow(element, v); });
+}
 
 // the code of a numeric reference's digits at s[k...] ("&#" taken, then "x" for hex): { where they end, the code };
 // { k, 0 } with no digit
@@ -278,7 +285,7 @@ private:
         const bool kept = !dropping() && (listed || picture);
         if (kept) out_ += self ? "/>" : ">";
         else out_.resize(mark);
-        if (self) return;
+        if (self || (!listed && voidElement(element))) return;
         if (open_.size() < kDepthLimit) {
             open_.push_back({ element, kept });
             return;

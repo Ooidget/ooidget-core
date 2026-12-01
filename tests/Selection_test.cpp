@@ -153,6 +153,19 @@ struct Uneven final : ooidget::TextMeasure {
 const json kWide = { { "size", { 400, 200 } } };   // (room for the menu: 222 wide here, its labels 10 a glyph)
 }
 
+TEST_CASE("selection: an empty layer of no runs at the selection's focus: the keyboard's menu opens at its box", "[core][selection]")
+{
+    const json none = { { "runs", json::array() }, { "box", { 0, 40, 200, 20 } }, { "selectable", true } };
+    Reader r(page({ { "layers", json::array({ text("hello", 0, 0, 200, 20), none }) } }));
+    r.c.select({ { "anchor", { { "path", kText }, { "layer", 0u }, { "offset", 0u } } }, { "focus", { { "path", kText }, { "layer", 1u }, { "offset", 0u } } } });
+    r.frame();
+    r.c.key(ooidget::KeyEvent{ 0x79, "F10", "F10", true, false, false, false }, 100);
+    r.frame();
+    const json menu = r.c.contextMenuShown();
+    REQUIRE(menu.is_object());
+    CHECK(r.c.selectionText() == "hello");
+}
+
 TEST_CASE("selection: a drag selects from the press to the pointer, at the editor's caret stops; the press is held back from the parts", "[core][selection]")
 {
     Reader r(page());

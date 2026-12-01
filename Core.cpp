@@ -1850,7 +1850,7 @@ struct Core::BuildPass {
     json m = json::object();   // (its motions as this layout steps them: its children's "when" and frames read them)
     bool moving = false;   // (one of them still on its way)
     double sx = 0, sy = 0;
-    bool virt = false;   // (a long list: only the children it shows are built)
+    bool virt = false;   // (a long list: only the children it shows are built, and a view made only when asked for)
     BuildPass(Node& node, const json& d, const std::string& p, Rect box, float zoom)
         : n(node), def(d), path(p), r(box), z(zoom), s(*node.viewP), W(box.w / zoom), H(box.h / zoom), u({ { "w", W }, { "h", H } })
     {
@@ -1860,8 +1860,6 @@ struct Core::BuildPass {
         }
         if (def.contains("__layoutProfile")) u["layoutProfile"] = def["__layoutProfile"];
     }
-    const json& views(size_t i) const { return *vouts[i].view; }
-    const json& basisView(size_t i) const { return kids[i].item >= 0 ? views(i) : s; }   // (what a child's basis reads: a repeated one's own view)
 };
 
 // A container's regions laid out: declared in order, each by its id (names), those shown - their when true - as items of a
@@ -2189,16 +2187,15 @@ void Core::layOut(BuildPass& b)
         b.moving = animating_;
         animating_ |= before;
     }
-    const ViewOut self{ b.n.viewP, b.n.viewHash, b.n.keyHash, {}, defHashOf(b.def) };
+    b.virt = flag(b.def, "virtual");
     for (size_t i = 0; i < b.kids.size(); ++i) {
-        const auto& kid = b.kids[i];
-        b.vouts[i] = makeView(*kid.def, kid.path, *kid.entry, kid.item, &self);
-        if (kid.entry->contains("when")) b.hidden[i] = !condition((*kid.entry)["when"], kid.item >= 0 ? *b.vouts[i].view : b.s, b.u, &b.m);
+        const json& entry = *b.kids[i].entry;
+        if (!b.virt) childViewOf(b, i);
+        if (entry.contains("when")) b.hidden[i] = !condition(entry["when"], basisView(b, i), b.u, &b.m);
     }
     b.sc = b.def.value("scroll", json::object());
     b.sx = b.sc.contains("x") ? num(b.sc["x"], b.s, b.u, 0) : 0;
     b.sy = b.sc.contains("y") ? num(b.sc["y"], b.s, b.u, 0) : 0;
-    b.virt = flag(b.def, "virtual");
     json L = b.def.value("layout", json());
     if (L.is_object() && L.contains("regions") && L["regions"].is_array() && !L["regions"].empty()) {
         if (layoutRegions(b, L)) return;
@@ -2208,6 +2205,22 @@ void Core::layOut(BuildPass& b)
     if (!L.is_object()) layoutFrames(b);   // (each at its frame - anchored - or x / y at its own size)
     else layoutFlow(b, L);
 }
+
+// (child i's view, made when first asked for: every child's as a list is laid out, a virtual list's only where its
+// layout reads it or the child is built)
+const Core::ViewOut& Core::childViewOf(BuildPass& b, size_t i)
+{
+    ViewOut& v = b.vouts[i];
+    if (!v.view) {
+        const ViewOut self{ b.n.viewP, b.n.viewHash, b.n.keyHash, {}, defHashOf(b.def) };
+        const auto& kid = b.kids[i];
+        v = makeView(*kid.def, kid.path, *kid.entry, kid.item, &self);
+    }
+    return v;
+}
+
+// (what a child's "when" and basis read: a repeated one's own view, else its parent's)
+const json& Core::basisView(BuildPass& b, size_t i) { return b.kids[i].item >= 0 ? *childViewOf(b, i).view : b.s; }
 
 // (a child placed: its box from x, y, w, h in its parent's units - laid out at w x h, drawn scale that much smaller about its
 // centre; gliding, from where it was toward its place - and built there; a virtual list's child out of sight placed, not built)
@@ -2236,7 +2249,7 @@ void Core::placeChild(BuildPass& b, size_t i, double x, double y, double w, doub
         k.keyHash = b.vouts[i].keys;
         return;
     }
-    build(n.kids[i], *b.kids[i].def, b.kids[i].path, *b.kids[i].entry, b.kids[i].item, b.vouts[i], kr, kz);
+    build(n.kids[i], *b.kids[i].def, b.kids[i].path, *b.kids[i].entry, b.kids[i].item, childViewOf(b, i), kr, kz);
 }
 
 // (a child not built this frame - its when false, given way, out of sight - holds nothing of an earlier one: its subtree
@@ -2262,7 +2275,7 @@ std::array<double, 4> Core::childFrame(BuildPass& b, size_t i, const json& u, do
     const json size = b.kids[i].def->value("size", json::array({ 32, 32 }));
     std::array<double, 4> f{ num(e.value("x", json(0)), b.s, u, 0), num(e.value("y", json(0)), b.s, u, 0), size[0].get<double>(), size[1].get<double>() };
     if (e.contains("frame")) f = frameBox(e["frame"], w, h, [&](const json& v) { return num(v, b.s, u, 0, &b.m); });
-    if (e.contains("frameItem") && b.kids[i].item >= 0) f = frameBox(e["frameItem"], w, h, [&](const json& v) { return num(v, b.views(i), u, 0, &b.m); });
+    if (e.contains("frameItem") && b.kids[i].item >= 0) f = frameBox(e["frameItem"], w, h, [&](const json& v) { return num(v, *childViewOf(b, i).view, u, 0, &b.m); });
     return f;
 }
 
@@ -2365,7 +2378,8 @@ void Core::flowItems(BuildPass& b, const layout::Container& C, std::vector<size_
         const json& size = sz != b.kids[i].def->end() ? *sz : defaultSize;
         const auto basisAt = e.find("basis");
         std::optional<double> basis;
-        if (basisAt != e.end() && !basisAt->is_null()) basis = num(*basisAt, b.basisView(i), b.u, 0);
+        // (a basis written as a number reads no view)
+        if (basisAt != e.end() && !basisAt->is_null()) basis = basisAt->is_number() ? basisAt->get<double>() : num(*basisAt, basisView(b, i), b.u, 0);
         items.push_back(layout::itemOf(e, size[0].get<double>(), size[1].get<double>(), basis));
         shown.push_back(i);
         if (C.arrange.on)
@@ -2470,7 +2484,7 @@ void Core::planRegion(BuildPass& b, RegionLayout& R, size_t index, const std::ar
             const auto& e = *b.kids[i].entry;
             const json size = b.kids[i].def->value("size", json::array({ 32, 32 }));
             std::optional<double> basis;
-            if (e.contains("basis")) basis = num(e["basis"], b.basisView(i), ru, 0);
+            if (e.contains("basis")) basis = num(e["basis"], basisView(b, i), ru, 0);
             plan.items.push_back(layout::itemOf(e, size[0].get<double>(), size[1].get<double>(), basis));
             plan.shown.push_back(i);
         }
@@ -3016,10 +3030,9 @@ void Core::reset()
     state = def_.value("state", json::object());
     stateReplaced();
 }
-void Core::forget()
+void Core::relayout()
 {
-    releaseInputs();
-    trees_.clear();   // (everyone's: built from the definitions replaced)
+    trees_.clear();   // (everyone's)
     root_ = Node{};
     index_.clear();
     overlays_.clear();
@@ -3033,6 +3046,16 @@ void Core::forget()
     motionTargets_.clear();
     lights_.clear();
     profiled_.clear();
+    scriptKeys_.clear();   // (kept by a definition's address, some of those just dropped)
+    defHashes_.clear();
+    heldDefHash_ = 0;
+    unlistSelectables();
+    listed_.clear();
+}
+void Core::forget()
+{
+    releaseInputs();
+    relayout();   // (the trees built from the definitions replaced)
     hoverSet_ = downSet_ = focusSet_ = focusVisible_ = false;
     hover_.clear();
     down_.clear();
@@ -3044,9 +3067,7 @@ void Core::forget()
     select_ = Selection{};
     selectedPaths_.clear();
     menu_.close();
-    unlistSelectables();
     defHash_ = 0;
-    listed_.clear();
 }
 
 void Core::swapTree(Tree& t)
@@ -7622,10 +7643,21 @@ void Core::wrappedCaret(RunsPass& p, const Wrapped& w)
 
 // --- a paragraph (layers.md: "Paragraph layout"): its runs prepared - each unit measured once, in its run's style - and
 // broken in lines at its padded box's width, greedily or optimally, justified or aligned; the lines placed as one block
+// (a selectable layer's "cell", the table and the row its text is a cell of, each a string or a number; null: no cell)
+static json cellOf(const json& layer)
+{
+    const auto cell = layer.find("cell");
+    if (cell == layer.end() || !cell->is_object()) return nullptr;
+    for (const char* member : { "table", "row" })
+        if (const auto v = cell->find(member); v == cell->end() || !(v->is_string() || v->is_number())) return nullptr;
+    return { { "table", (*cell)["table"] }, { "row", (*cell)["row"] } };
+}
+
 RunsOp Core::evalParagraph(RunsPass& p, const json& texts)
 {
     runStyles(p);
-    if (p.runs.empty()) return std::move(p.op);
+    const bool selectable = selectableLayer(p.l);
+    if (p.runs.empty() && !selectable) return std::move(p.op);   // (selectable, empty: still a text, an empty cell's among them)
     const std::string key = wrapKey(p.n.path, p.layer);
     PreparedText& kept = paragraphs_[key];
     kept.path = p.n.path;
@@ -7639,8 +7671,9 @@ RunsOp Core::evalParagraph(RunsPass& p, const json& texts)
     }
     o.justify = stringAt(p.l, "align") == "justify";
     kept.prepared.layout(breaksLines(p.l) ? p.in.w : std::numeric_limits<float>::infinity(), o);
-    paragraphLines(p, kept.prepared);
-    kept.selectable = selectableLayer(p.l);
+    if (!p.runs.empty()) paragraphLines(p, kept.prepared);
+    kept.selectable = selectable;
+    kept.cell = cellOf(p.l);
     if (kept.selectable) {
         keepPlacement(p, kept);
         selectionFills(p, kept);
@@ -8036,7 +8069,7 @@ uint64_t Core::selectionKey(const std::string& path, size_t layer) const
 uint32_t Core::offsetAt(const PreparedText& t, const Node& n, float x, float y) const
 {
     const auto& lines = t.prepared.lines();
-    if (lines.empty() || t.lineTops.size() != lines.size() + 1) return 0;
+    if (!t.placed()) return 0;
     const float dx = n.r.x - t.nodeX, dy = n.r.y - t.nodeY;
     // (the last line that starts at or above y; the first for a y above them all)
     const auto below = std::upper_bound(t.lineTops.begin() + 1, t.lineTops.end() - 1, y - dy - t.top);
@@ -8093,7 +8126,8 @@ std::optional<std::pair<float, float>> Core::placeOf(const TextPoint& p) const
 {
     const Node* n = nodeAt(p.path);
     const PreparedText* t = n ? selectableText(*n, p.layer) : nullptr;
-    if (!t || t->prepared.lines().empty()) return std::nullopt;
+    if (!t) return std::nullopt;
+    if (!t->placed()) return std::pair{ t->box.x + n->r.x - t->nodeX, t->box.y + n->r.y - t->nodeY + t->box.h };
     const auto& lines = t->prepared.lines();
     const auto it = std::upper_bound(lines.begin(), lines.end(), p.offset, [](uint32_t u, const typeset::Line& l) { return u < l.start; });
     const size_t li = it == lines.begin() ? 0 : (size_t)(it - lines.begin()) - 1;
@@ -8122,17 +8156,29 @@ void Core::dropSelection()
     selectedPaths_.clear();
 }
 
+// (what a copy puts between two layers' parts, by their cells: a tab within a table's row, a line feed between its rows,
+// else a blank line, as between paragraphs)
+static const char* betweenParts(const json& before, const json& after)
+{
+    if (before.is_null() || after.is_null() || before["table"] != after["table"]) return "\n\n";
+    return before["row"] == after["row"] ? "\t" : "\n";
+}
+
 std::string Core::selectionText()
 {
     const auto& list = selectables();
     if (!select_.on) return {};
     const auto [start, end] = selectionSpan();
     std::string out;
-    for (size_t i = orderOf(start), last = orderOf(end); i <= last && i < list.size(); ++i) {
-        const auto part = selectedIn(list[i].path, list[i].layer, list[i].text->prepared.units());
-        if (!part) continue;
-        if (!out.empty()) out += "\n\n";   // (between two layers' parts: a blank line, as between paragraphs)
-        out += list[i].text->prepared.text(part->first, part->second);
+    const json* before = nullptr;   // (the cell of the part before: none yet)
+    for (size_t i = orderOf(start), first = i, last = orderOf(end); i <= last && i < list.size(); ++i) {
+        const PreparedText& t = *list[i].text;
+        const auto part = selectedIn(list[i].path, list[i].layer, t.prepared.units());
+        // (a cell within the selection gives its part even empty: its row keeps its columns)
+        if (!part && !(i > first && i < last && !t.cell.is_null() && t.prepared.units() == 0)) continue;
+        if (before) out += betweenParts(*before, t.cell);
+        if (part) out += t.prepared.text(part->first, part->second);
+        before = &t.cell;
     }
     return out;
 }

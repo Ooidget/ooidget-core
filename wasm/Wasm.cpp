@@ -93,9 +93,9 @@ struct Instance final : Embed {
     }
     void fresh()
     {
-        forget();
+        relayout();
         diff.reset();
-    }   // (everything laid out and written anew: its state stays)
+    }   // (everything laid out and written anew: its state stays, and what the person is doing)
 
     Instance()
     {

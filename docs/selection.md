@@ -51,8 +51,10 @@ and where:
   before. No renderer in these trees draws runs from the JSON: native draws the `RunsOp` and the web the page's SVG that
   `SvgWrite`'s `runFills` writes from it (`wasm/Wasm.cpp`, `wasm/render-svg.mjs` applies its markup), so nothing draws a
   fill twice.
-- **The copy** (`selectionText`, `Prepared::text`): each layer's part, two line feeds between layers, soft hyphens left
-  out; to `Core::clipboardSet`. The C API keeps it in `Embed::copied` for `OO_GET_COPIED`; the web calls its
+- **The copy** (`selectionText`, `Prepared::text`): each layer's part, two line feeds between layers - between two cells
+  of one table (`cell`, kept on the layer's `PreparedText`), a tab in a row, a line feed between rows, an empty cell
+  within the selection giving its column -, soft hyphens left out. A selectable layer with no runs is still a text (an
+  empty cell). To `Core::clipboardSet`. The C API keeps it in `Embed::copied` for `OO_GET_COPIED`; the web calls its
   `clipboardSet` port.
 - **A right-click** (`textMenuAt`): on selectable text the menu opens - Copy enabled on the selection; elsewhere on
   text the selection dropped first, Copy disabled.

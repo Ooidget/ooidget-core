@@ -11,7 +11,7 @@ into a **draw list** that any renderer draws. The same code runs natively and on
 | `TextLayout.h`, `EditWrap.h`, `ContextMenu.h` | text in lines (paragraphs, multi-line inputs) and their caret stops; the context menu the core draws over selected text ([docs/selection.md](docs/selection.md)) |
 | `include/ooidget.h` | the C API, for any language that calls C (`ooidget_c`, a shared library); see [examples/embed](examples/embed) |
 | `plugin/ooidget_plugin.h` | extensions' plugins and their loader (`ooidget_plugins`) |
-| `RenderValues.h`, `SvgTexts.h`, `Outline.h` | what a renderer of the draw list shares with the core (`ooidget::render`): values read as JS reads them, an SVG fragment's texts, an outline's geometry. `CoreDetail.h` is the core's own |
+| `RenderValues.h`, `SvgTexts.h`, `SvgUses.h`, `Outline.h` | what a renderer of the draw list shares with the core (`ooidget::render`): values read as JS reads them, an SVG fragment's texts, its `use` elements expanded, an outline's geometry. `CoreDetail.h` is the core's own |
 | `VectorPath.h` | optional prepared cubic XY geometry: validated versioned model, fixed storage, allocation-free sampling; [component contract](../ooidget-spec/docs/vector-path-model.md) |
 | `wasm/` | the core on the web: `node wasm/build.mjs`, and its tests |
 | `tests/` | the core's tests, the spec's conformance cases (`../ooidget-spec/conformance`) and the perf suite |

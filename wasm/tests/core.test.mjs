@@ -196,6 +196,30 @@ test('a slot named "$key" is the view\'s member, as native names it', () => {
   w.destroy()
 })
 
+// (faces arriving, a field's picture made: nothing the person is doing changes - as a change of themes)
+test('laid out and written anew, an edit under way, its selection and the focus go on', () => {
+  const field = { size: [100, 20], focusable: true, state: { note: 'abc' }, layers: [{ text: 's.note', box: [0, 0, 100, 20], input: { text: true, value: 's.note', commit: '({ note: v })' } }] }
+  const w = core.widget({ components: { t: { widget: field } }, root: 't' })
+  try {
+    w.list(100, 20, { now: 16 })
+    w.pointerDown(50, 10, 20); w.pointerUp(50, 10, 21)
+    assert.equal(w.editing(), true)
+    w.editCommand('selectAll', 30)
+    w.list(100, 20, { now: 40 })
+    w.fresh()
+    assert.equal(w.editing(), true)
+    w.character('y'.charCodeAt(0), 60)   // (before the next frame: over the selection, as before)
+    w.list(100, 20, { now: 70 })
+    assert.equal(w.editing(), true)
+    w.fresh()
+    w.list(100, 20, { now: 75 })
+    w.character('z'.charCodeAt(0), 80)
+    w.list(100, 20, { now: 90 })
+    w.key(0x0D, {}, 100)
+    assert.equal(w.state().note, 'yz')
+  } finally { w.destroy() }
+})
+
 test('a host that draws no slots: each slot\'s fallback in its box, as native', () => {
   const w = core.widget({ components: { t: { widget: { size: [40, 20], layers: [{ slot: 'stage', box: [2, 3, 20, 10], fallback: { image: 'stage.svg' } }] } } }, root: 't' })
   const ops = () => w.list(40, 20, { zoom: 1, now: 0 }).ops

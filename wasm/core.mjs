@@ -156,7 +156,7 @@ export async function createCore ({ moduleUrl, measure = true, wasmBinary, field
         patch: patch => withText(JSON.stringify(patch), p => M._oo_patch(h, p)),
         force: states => withText(JSON.stringify(states), p => M._oo_force(h, p)),
         reset: () => M._oo_reset(h),
-        fresh: () => M._oo_fresh(h),   // (laid out and written anew, its state kept: fonts arrived)
+        fresh: () => M._oo_fresh(h),   // (laid out and written anew, its state kept, an edit, the focus and the selection too: fonts arrived)
         setTokens: tokens => withText(JSON.stringify({ tokens }), p => M._oo_tokens(h, p)),   // (the host's, over the bundle's)
         setThemes: themes => withText(JSON.stringify({ themes }), p => M._oo_tokens(h, p)),   // (["Mode/dark"]: the sets of the bundle's $themes these pick)
         reducedMotion: on => M._oo_reduced_motion(h, on),

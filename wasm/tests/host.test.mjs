@@ -123,6 +123,19 @@ try {
     return js(() => { const svg = document.querySelector('#stage svg'), a = svg.getAttribute('aria-activedescendant'); return a && document.getElementById(a)?.getAttribute('aria-label') })
   })
 
+  // (a list that holds the focus itself: its selected option is the one a screen reader is at, as the selection moves)
+  const option = { size: [80, 20], role: 'option', state: { index: 0, selected: 0, name: '' }, label: 's.name', aria: { selected: 's.index === s.selected' }, layers: [] }
+  const list = { size: [80, 60], role: 'listbox', focusable: true, virtual: true, label: "'Books'", state: { selected: 1, rows: [{ name: 'a' }, { name: 'b' }, { name: 'c' }] }, layout: { dir: 'column' }, children: [{ use: 'option', each: 'rows', basis: 20, bind: { selected: 'selected' }, bindItem: { name: 'name' } }] }
+  const selected = await both('ARIA: a focused list is at its selected option', async runtime => {
+    await show('list', list, runtime, { components: { option: { widget: option } } }); await settle()
+    await js(() => document.activeElement?.blur()); await press('Tab'); await settle()
+    const at = () => { const svg = document.querySelector('#stage svg'), e = document.getElementById(svg.getAttribute('aria-activedescendant')); return e && [e.getAttribute('aria-label'), e.getAttribute('aria-selected')] }
+    const first = await js(at)
+    await js(() => current().setState({ selected: 2 })); await settle()
+    return [first, await js(at)]
+  })
+  assert.deepEqual(selected, [['b', 'true'], ['c', 'true']])
+
   // --- the clipboard, through the page's -----------------------------------------------------------------------------------
   const field = { size: [160, 28], focusable: true, state: { t: 'hello' }, layers: [{ runs: [{ text: 's.t' }], input: { text: true, value: 's.t', commit: '({ t: v })' }, size: 14, color: '#ffffff', align: 'left', box: [0, 0, 160, 28] }] }
   const stubClipboard = () => { window.clip = 'PASTED'; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async t => { window.clip = t }, readText: async () => window.clip } }) }

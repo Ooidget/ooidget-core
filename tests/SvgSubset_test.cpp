@@ -3,6 +3,7 @@
 #include "Embed.h"
 #include "SvgWrite.h"
 #include "SvgSubset.h"
+#include "SvgUses.h"
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <string>
@@ -31,7 +32,31 @@ TEST_CASE("SVG subset: other elements go with all they hold", "[svg]")
     CHECK(svgSubset("<SCRIPT>alert(1)</SCRIPT><rect/>") == "<rect/>");
     CHECK(svgSubset("<animate attributeName=\"href\" values=\"javascript:a()\"/>") == "");
     CHECK(svgSubset("<!-- <img src=x onerror=a()> --><![CDATA[<script>]]><?x ?><!DOCTYPE y><rect/>") == "<rect/>");
-    CHECK(svgSubset("<!--><img src=x onerror=a()>--><rect/>") == "");   // (a comment to an HTML parser ends at once: what follows is read, and goes)
+    CHECK(svgSubset("<!--><img src=x onerror=a()>--><rect/>") == "--&gt;<rect/>");   // (a comment to an HTML parser ends at once: what follows is read - the img goes, the rest is text)
+}
+
+TEST_CASE("SVG subset: an HTML void element left open holds nothing", "[svg]")
+{
+    CHECK(svgSubset("<g><br><rect/></g>") == "<g><rect/></g>");
+    CHECK(svgSubset("<text>a<BR>b</text><circle/>") == "<text>ab</text><circle/>");
+    CHECK(svgSubset("<hr class=x><img src=x onerror=a()><input><meta><wbr><rect/>") == "<rect/>");
+    CHECK(svgSubset("<script><br></script><rect/>") == "<rect/>");
+}
+
+TEST_CASE("SVG uses: expanded in time and room in proportion to the document, however deep its ids", "[svg]")
+{
+    std::string deep;
+    constexpr int kDeep = 20000;
+    for (int i = 0; i < kDeep; ++i) deep += "<g id=\"g" + std::to_string(i) + "\">";
+    deep += "<rect id=\"r\"/>";
+    for (int i = 0; i < kDeep; ++i) deep += "</g>";
+    const std::string out = ooidget::render::expandUses(deep + "<use href=\"#r\" x=\"1\"/>");
+    REQUIRE(out.size() >= deep.size());
+    CHECK(out.compare(0, deep.size(), deep) == 0);
+    CHECK(out.substr(deep.size()) == "<g   transform=\"translate(1 0)\"><rect /></g>");   // (the space of each attribute taken out left)
+    // (a document past the limit on its own - a large picture - has its uses expanded all the same)
+    const std::string large = "<rect id=\"r\"/><image href=\"data:image/png;base64," + std::string(ooidget::render::kSvgExpandedLimit, 'A') + "\"/><use href=\"#r\"/>";
+    CHECK(ooidget::render::expandUses(large).find("<use") == std::string::npos);
 }
 
 TEST_CASE("SVG subset: event handlers and references outside the document go", "[svg]")

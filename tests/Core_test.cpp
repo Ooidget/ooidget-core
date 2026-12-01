@@ -4627,6 +4627,52 @@ TEST_CASE("scrolled whole pixels, a row's view and picture are kept: its script 
     CHECK(c.scriptViews - views <= 2);   // (the list's own, and a row come into sight - not each row again)
 }
 
+// What a virtual list's rows out of sight cost: their places, no view of them - those in sight as any list's
+TEST_CASE("a virtual list makes views for the rows in sight, and for those whose \"when\" it asks", "[core][scroll]")
+{
+    struct Views : Core {
+        size_t childViews() const { return viewCache_.size(); }
+    };
+    const json row = json::parse(R"J({"size":[100,20],"state":{"index":0,"selected":-1,"name":""},"role":"option","label":"s.name",
+        "aria":{"selected":"s.index === s.selected"},"layers":[{"text":"s.name","box":[0,0,100,20]}]})J");
+    const Core::Resolve resolve = [&](const std::string& name) -> const json* { return name == "row" ? &row : nullptr; };
+    json list = json::parse(R"J({"size":[100,60],"state":{"scrollY":0,"selected":2},"clip":true,"virtual":true,"role":"listbox",
+        "scroll":{"y":"s.scrollY"},"layout":{"dir":"column"},"children":[{"use":"row","each":"rows","basis":20,"bind":{"selected":"selected"},"bindItem":{"name":"name"}}]})J");
+    json rows = json::array();
+    for (int i = 0; i < 1000; ++i) rows.push_back({ { "name", "r" + std::to_string(i) } });
+    Views c;
+    c.state = list["state"];
+    c.state["rows"] = rows;
+    double now = 0;
+    const auto frame = [&] { c.frame(list, { 0, 0, 100, 60 }, resolve, 1, 1, now += 16); };
+    // (each row shown, by name, and whether it is the selected one)
+    const auto shown = [&] {
+        std::string out;
+        const json tree = c.accessibility();
+        for (const auto& k : tree["children"]) out += k["name"].get<std::string>() + (k["aria"]["selected"] == "true" ? "* " : " ");
+        return out;
+    };
+    frame();
+    CHECK(c.childViews() <= 4);   // (three whole, one touching the foot)
+    CHECK(shown() == "r0 r1 r2* r3 ");
+    c.applyPatch({ { "scrollY", 10000 }, { "selected", 501 } });
+    frame();
+    CHECK(c.childViews() <= 10);
+    CHECK(shown() == "r499 r500 r501* r502 r503 ");
+    c.applyPatch({ { "scrollY", 19940 } });   // (the rows out of sight placed all the same: the end is where they put it)
+    frame();
+    CHECK(c.boxes()["0.999"] == json::array({ 0, 40, 100, 20 }));
+
+    // (a "when" is every row's to be asked: a hidden one takes no room)
+    list["children"][0]["when"] = "s.name !== 'r500'";
+    Views d;
+    d.state = c.state;
+    d.state["scrollY"] = 10000;
+    d.frame(list, { 0, 0, 100, 60 }, resolve, 1, 1, 16);
+    CHECK(d.childViews() == 1000);
+    CHECK(d.boxes()["0.501"] == json::array({ 0, 0, 100, 20 }));
+}
+
 TEST_CASE("scrolled: a row that reads where it is (ui.rootBox) is evaluated again there, as a fresh layout has it", "[core][scroll]")
 {
     Scrolled t(R"J([{"text":"'at ' + ui.rootBox.y","box":[16,2,80,16]},{"svgExpr":"'<rect y=\"' + ui.rootBox.y + '\" width=\"4\" height=\"4\"/>'"}])J");

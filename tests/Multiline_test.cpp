@@ -352,6 +352,24 @@ TEST_CASE("multiline: the place member holds where the view is: the caret while 
     CHECK(at() == Catch::Approx(0));
 }
 
+// (the members an input names are read by no expression: a change of one still draws it again, kept drawings or not)
+TEST_CASE("multiline: a scroll and a place the host gives are taken where drawings are kept", "[core][multiline]")
+{
+    Area a(area("l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7", 32, { { "scroll", "top" }, { "goTo", "to" }, { "place", "at" } }));
+    a.c.retain = true;
+    const auto settle = [&](const json& patch) {
+        a.c.applyPatch(patch);
+        for (int i = 0; i < 3; ++i) a.frame();
+    };
+    settle({ { "to", -1 } });
+    settle({ { "top", 3 * kPitch } });
+    CHECK(a.c.state.value("at", -2.f) == Catch::Approx(9));
+    settle({ { "to", 15 } });
+    CHECK(a.c.editing());
+    CHECK(a.c.state.value("at", -2.f) == Catch::Approx(15));
+    CHECK(a.c.state.value("to", -2.f) == Catch::Approx(-1));
+}
+
 TEST_CASE("multiline: the wheel scrolls an edited text area that names no scroll of its own, within its text", "[core][multiline]")
 {
     Area a(area("l0\nl1\nl2\nl3\nl4\nl5", 32));

@@ -2,15 +2,16 @@
 #include "Corners.h"
 #include "DrawList.h"
 #include "Layout.h"
-// The core's own: a definition's expressions compiled, an SVG fragment's uses expanded. What a renderer shares with it - values
+// The core's own: a definition's expressions compiled. What a renderer shares with it - values
 // read as JS reads them, hashes, an SVG fragment's texts, an outline's geometry - is public (namespace ooidget::render, seen
-// here as the core's own): RenderValues.h, SvgTexts.h, Outline.h. Internal: no part of the core's interface.
+// here as the core's own): RenderValues.h, SvgTexts.h, SvgUses.h, Outline.h. Internal: no part of the core's interface.
 #include "Motion.h"
 #include "OoidgetExpr.h"
 #include "Outline.h"
 #include "Rect.h"
 #include "RenderValues.h"
 #include "SvgTexts.h"
+#include "SvgUses.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -48,110 +49,6 @@ inline std::string otherDefs(const json& frags, size_t i)
     return o;
 }
 
-// the name of the element whose tag starts at lt (its "<")
-inline std::string svgTagName(const std::string& svg, size_t lt)
-{
-    size_t ne = lt + 1;
-    while (ne < svg.size() && (std::isalnum((unsigned char)svg[ne]) || svg[ne] == ':')) ++ne;
-    return svg.substr(lt + 1, ne - lt - 1);
-}
-// where element `name`'s markup ends, its open tag's ">" at gt: past its closing tag, the same name's opened and closed
-// counted on the way; npos when it is not closed
-inline size_t svgClosingEnd(const std::string& svg, const std::string& name, size_t gt)
-{
-    int depth = 1;
-    size_t k = gt + 1;
-    while (depth > 0) {
-        const size_t open = svg.find("<" + name, k), close = svg.find("</" + name + ">", k);
-        if (close == std::string::npos) return std::string::npos;
-        if (open != std::string::npos && open < close) {
-            const size_t og = svg.find('>', open);
-            const char after = svg[open + 1 + name.size()];
-            if (og != std::string::npos && (after == ' ' || after == '>' || after == '/') && svg[og - 1] != '/') ++depth;
-            k = open + 1;
-        } else {
-            --depth;
-            k = close + name.size() + 3;
-        }
-    }
-    return k;
-}
-// each element with an id that a <use> may copy (not a clip path, a mask or a gradient): its markup, from its "<" to its
-// end - self-closed, or its closing tag, nested ones counted
-inline std::unordered_map<std::string, std::string> svgElementsById(const std::string& svg)
-{
-    std::unordered_map<std::string, std::string> byId;
-    for (size_t at = svg.find(" id=\""); at != std::string::npos; at = svg.find(" id=\"", at + 5)) {
-        const size_t q = svg.find('"', at + 5);
-        if (q == std::string::npos) break;
-        const std::string id = svg.substr(at + 5, q - at - 5);
-        const size_t lt = svg.rfind('<', at);
-        if (lt == std::string::npos) continue;
-        const std::string name = svgTagName(svg, lt);
-        if (name.empty() || name == "clipPath" || name == "mask" || name == "linearGradient" || name == "radialGradient") continue;
-        const size_t gt = svg.find('>', at);
-        if (gt == std::string::npos) continue;
-        const size_t end = svg[gt - 1] != '/' ? svgClosingEnd(svg, name, gt) : gt + 1;
-        if (end == std::string::npos) continue;
-        byId[id] = svg.substr(lt, end - lt);
-    }
-    return byId;
-}
-// a <use>'s attribute k taken out of its attributes (k whole: not the end of another's name, href in xlink:href)
-inline std::string takeUseAttr(std::string& attrs, const char* k)
-{
-    const std::string key = std::string(k) + "=\"";
-    size_t i = attrs.find(key);
-    while (i != std::string::npos && i > 0 && attrs[i - 1] != ' ') i = attrs.find(key, i + 1);
-    if (i == std::string::npos) return std::string();
-    const size_t j = attrs.find('"', i + key.size());
-    const std::string v = attrs.substr(i + key.size(), j - i - key.size());
-    attrs.erase(i, j + 1 - i);
-    return v;
-}
-// a <use> (its attributes) expanded: the element it refers to, its id dropped, in a group carrying the rest of the use's
-// attributes and its transform, its x, y a translation after it; nothing when it refers to no element of byId
-inline std::string svgUseGroup(std::string attrs, const std::unordered_map<std::string, std::string>& byId)
-{
-    std::string ref = takeUseAttr(attrs, "href");
-    if (ref.empty()) ref = takeUseAttr(attrs, "xlink:href");
-    const std::string x = takeUseAttr(attrs, "x"), y = takeUseAttr(attrs, "y"), tr = takeUseAttr(attrs, "transform");
-    const auto it = ref.size() > 1 && ref[0] == '#' ? byId.find(ref.substr(1)) : byId.end();
-    if (it == byId.end()) return {};
-    std::string copy = it->second;
-    const size_t idAt = copy.find(" id=\"");   // (its id dropped: one element has it)
-    if (idAt != std::string::npos) copy.erase(idAt, copy.find('"', idAt + 5) + 1 - idAt);
-    std::string t = tr;
-    if (!x.empty() || !y.empty()) t += (t.empty() ? "" : " ") + std::string("translate(") + (x.empty() ? "0" : x) + " " + (y.empty() ? "0" : y) + ")";
-    return "<g" + attrs + (t.empty() ? "" : " transform=\"" + t + "\"") + ">" + copy + "</g>";
-}
-// an SVG fragment's <use> elements expanded (the SVG renderer has no <use>; the format's subset does): each the element it
-// refers to (href="#id", within the fragment), copied into a group that carries the use's attributes - its transform, its
-// clip-path, its opacity - and its x, y as a translation. A copy that uses another is expanded too (a few levels)
-inline std::string expandUses(std::string svg)
-{
-    for (int pass = 0; pass < 4 && svg.find("<use") != std::string::npos; ++pass) {
-        const auto byId = svgElementsById(svg);
-        std::string out;
-        size_t from = 0;
-        for (size_t a = svg.find("<use"); a != std::string::npos; a = svg.find("<use", from)) {
-            const size_t gt = svg.find('>', a);
-            if (gt == std::string::npos) break;
-            size_t end = gt + 1;
-            const bool closed = svg[gt - 1] == '/';
-            if (!closed) {
-                const size_t c = svg.find("</use>", gt);
-                end = c == std::string::npos ? gt + 1 : c + 6;
-            }
-            out += svg.substr(from, a - from);
-            out += svgUseGroup(svg.substr(a + 4, (closed ? gt - 1 : gt) - a - 4), byId);
-            from = end;
-        }
-        out += svg.substr(from);
-        svg = std::move(out);
-    }
-    return svg;
-}
 // a definition's layer expressions compiled (OoidgetExpr): when, text (or each run's), boxExpr, opacityExpr, pathExpr,
 // svgExpr - ok when every one of them compiled, so a node's view needs no script call
 inline std::set<std::string>& uncompiledSources()
@@ -342,6 +239,16 @@ struct DefCompiler {
         if (l.contains("image") && l["image"].is_string() && l["image"].get_ref<const std::string&>().rfind("$", 0) == 0) d.readsAll = true;   // (its picture the state's)
         if (l.contains("image") && l.contains("frameBy") && l["frameBy"].is_string()) d.reads.insert(l["frameBy"].get<std::string>());   // (a filmstrip's frame: its key's)
     }
+    // the state members an input reads by name, none of them in an expression: its view's scroll and height, a place given
+    // and told - and, a place given, whether it is disabled
+    void inputReads(const json& l)
+    {
+        const auto in = l.find("input");
+        if (in == l.end() || !in->is_object()) return;
+        for (const char* k : { "scroll", "contentHeight", "goTo", "place" })
+            if (const auto name = in->find(k); name != in->end() && name->is_string()) d.reads.insert(name->get<std::string>());
+        if (in->contains("goTo")) d.reads.insert("disabled");
+    }
     // (how far the layer's own box goes past the component's - a pill a button shares with the next: its kept picture holds it)
     void margin(const json& l, const json& def)
     {
@@ -400,6 +307,7 @@ inline DefExprs compileDef(const json& def)
         c.refs(l);
         c.formulaReads(l);
         c.drawnReads(l);
+        c.inputReads(l);
         c.margin(l, def);
         c.d.layers.push_back(c.layerExprs(l));
     }
