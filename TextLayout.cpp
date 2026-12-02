@@ -309,10 +309,19 @@ std::vector<Line> given(const Paragraph& p, const std::vector<uint32_t>& starts)
 {
     const auto n = (uint32_t)p.glyphs.size();
     std::vector<Line> lines;
+    // (a start right after a soft hyphen ends its line at a hyphen, shown and counted in the line's width as at any break there)
+    const auto hyphenAt = [&](uint32_t to) {
+        return std::find_if(p.breaks.begin(), p.breaks.end(), [&](const Break& b) { return b.kind == Kind::Hyphen && b.next == to; });
+    };
     const auto add = [&](uint32_t from, uint32_t to, bool last) {
         uint32_t end = to;
         while (end > from && breakingSpace(p.glyphs[end - 1])) --end;
+        const auto hyphen = !last && end == to ? hyphenAt(to) : p.breaks.end();
         Line l{ 0, from, end, to, end > from ? p.right(end) - p.origin(from) : 0, 0, 0, 0, last ? End::Paragraph : end < to ? End::Space : End::Word };
+        if (hyphen != p.breaks.end()) {
+            l.width += hyphen->hyphen;
+            l.ending = End::Hyphen;
+        }
         for (uint32_t k = from; k < end; ++k)
             if (breakingSpace(p.glyphs[k])) {
                 ++l.spaces;
