@@ -213,6 +213,7 @@ public:
     bool modalOpen() const;
     bool contextMenu(float x, float y, double nowMs);
     bool wheel(float x, float y, float notches, double nowMs);
+    bool wheelAcross(float x, float y, float notches, double nowMs);   // (a horizontal wheel or swipe, + to the right: to the nearest part's `wheelAcross` handler; none: nothing)
     bool key(const KeyEvent& e, double nowMs);
     bool hasShortcut(const KeyEvent& e) const;   // Hosts may offer declared shortcuts before their own accelerators.
     bool keyUp(const KeyEvent& e, double nowMs);
@@ -1043,7 +1044,7 @@ protected:
     Wrapped* editWrap();   // (the edit's, laid out for its text as it is now; null: not laid out yet)
     void pruneWrapped();
     bool wheelEdit(float x, float y, float notches);
-    std::optional<bool> wheelToHandler(const Node* n, float x, float y, float notches);
+    std::optional<bool> wheelToHandler(const Node* n, float x, float y, float notches, const char* handler = "wheel");
     bool wheelToScroll(const Node* n, float notches);
     void layOutWrapped(Wrapped& w, std::string_view text, Ends ends);
     wrap::Source wrappedSource(Wrapped& w, std::string_view text, TextMeasure& measure);

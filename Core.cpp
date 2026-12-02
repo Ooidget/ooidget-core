@@ -5116,18 +5116,28 @@ bool Core::wheel(float x, float y, float notches, double nowMs)
     return wheelToScroll(n, notches);
 }
 
+// (a horizontal wheel or swipe: the same walk up from the part under it, to the nearest with a `wheelAcross` handler of its own; a part
+// with none leaves it unused - nothing scrolls across by it)
+bool Core::wheelAcross(float x, float y, float notches, double nowMs)
+{
+    now_ = nowMs;
+    menu_.close();   // (as the wheel's: the text under the context menu may move)
+    const Node* n = at(x, y);
+    return n && wheelToHandler(n, x, y, notches, "wheelAcross").value_or(false);
+}
+
 // (the wheel to the nearest with a wheel of its own, short of one that scrolls by "wheelScroll"; none: nullopt)
-std::optional<bool> Core::wheelToHandler(const Node* n, float x, float y, float notches)
+std::optional<bool> Core::wheelToHandler(const Node* n, float x, float y, float notches, const char* handler)
 {
     for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
         if (p->def->contains("wheelScroll")) break;
-        if (script_->has(p->scriptKey, "wheel")) {
+        if (script_->has(p->scriptKey, handler)) {
             json u = ui(*p);
             if (!u.contains("px")) {
                 u["px"] = u["x"] = (x - p->r.x) / p->z;
                 u["py"] = u["y"] = (y - p->r.y) / p->z;
             }
-            return call(*p, "wheel", json::array({ viewOf(*p), notches, u }));
+            return call(*p, handler, json::array({ viewOf(*p), notches, u }));
         }
     }
     return std::nullopt;
