@@ -659,6 +659,7 @@ protected:
         } bodyAt, drawnAt, textAt;   // (body's; drawn's; text's and textDrawn's)
         uint64_t hash = 0, pictureHash = 0, textHash = 0;
         int stable = 0;
+        bool readsPlace = true;   // (its view read where it is in the root - ui.rootBox, ui.rootSize -, or may have)
         std::vector<Drawn> drawn, textDrawn;
         json view;
         std::shared_ptr<const DrawSegments> body;
@@ -826,6 +827,7 @@ protected:
     uint64_t retentionKey(const NodeEval& e, bool keepable);
     void holdRetained(NodeEval& e, Retained& R, uint64_t hk);
     void planBody(NodeEval& e, DrawNode& d, Retained* R, uint64_t hk, bool keepable);
+    uint32_t layerUiReads(const NodeEval& e) const;
     void keepBody(NodeEval& e, DrawNode& d, Retained* R, uint64_t hk, bool reuse);
     void planLiveText(NodeEval& e, DrawNode& d, Retained& R, uint64_t hk);
     static void widenEffectReach(const NodeEval& e, DrawNode& d);

@@ -4748,6 +4748,57 @@ TEST_CASE("scrolled: a row that reads where it is (ui.rootBox) is evaluated agai
     CHECK(parting(placesOf(moved), placesOf(t.fresh(10))) == "");
 }
 
+TEST_CASE("scrolled: a row whose functions are given all of ui is evaluated again only where they read its place", "[core][scroll]")
+{
+    const auto viewsMoved = [](Core& c, Scrolled& t) {
+        for (int i = 0; i < 3; ++i) t.at(c, 0);
+        REQUIRE(c.scriptViews > 0);   // (a script's view: nothing of it compiled natively)
+        const size_t views = c.scriptViews;
+        for (const double y : { 2., 4., 6. }) t.at(c, y);
+        return c.scriptViews - views;
+    };
+    // (ui whole, by another name: nothing in the source says what of it is read, only its reading)
+    Scrolled still(R"J([{"text":"((u) => JSON.stringify({ wide: u.w }))(ui)","box":[16,2,80,16]}])J");
+    Core c;
+    CHECK(viewsMoved(c, still) <= 2);   // (a row come into sight)
+    CHECK(wordsOf(still.at(c, 8)) == wordsOf(still.fresh(8)));
+
+    Scrolled placed(R"J([{"text":"((u) => JSON.stringify({ at: u['root' + 'Box'].y }))(ui)","box":[16,2,80,16]}])J");
+    Core d;
+    CHECK(viewsMoved(d, placed) >= 9);   // (three rows, three moves)
+    CHECK(wordsOf(placed.at(d, 10)) == wordsOf(placed.fresh(10)));
+    CHECK(wordsOf(placed.at(d, 10)).find("\"at\":10") != std::string::npos);
+
+    // (read by a copy of it all)
+    Scrolled spread(R"J([{"text":"((u) => JSON.stringify({ ...u }.rootBox))(ui)","box":[16,2,80,16]}])J");
+    Core e;
+    CHECK(viewsMoved(e, spread) >= 9);
+    CHECK(wordsOf(spread.at(e, 10)) == wordsOf(spread.fresh(10)));
+}
+
+TEST_CASE("scrolled: a row with a paragraph and a hidden picture is kept, and drawn where a fresh layout draws it", "[core][scroll]")
+{
+    Scrolled t(R"J([{"runs":[{"text":"'Row'","size":12}],"box":[16,2,80,16]},{"image":"a.png","when":"false","box":[0,0,9,9]}])J");
+    Core c;
+    for (int i = 0; i < 3; ++i) t.at(c, 0);
+    const size_t planned = c.nodesPlanned;
+    const ooidget::Frame moved = t.at(c, 2);
+    CHECK(c.nodesPlanned - planned <= 2);   // (the list's own, and a row come into sight)
+    CHECK(parting(placesOf(moved), placesOf(t.fresh(2))) == "");
+    CHECK(wordsOf(moved) == wordsOf(t.fresh(2)));
+}
+
+TEST_CASE("scrolled: a row moved under a still pointer reads the pointer from its own corner", "[core][scroll]")
+{
+    Scrolled t(R"J([{"text":"((u) => JSON.stringify({ py: u.py }))(ui)","box":[16,2,80,16]}])J");
+    Core c;
+    t.at(c, 0);
+    c.pointerMove(50, 10, t.now);
+    t.at(c, 0);
+    CHECK(wordsOf(t.at(c, 0)).find("\"py\":10") != std::string::npos);
+    CHECK(wordsOf(t.at(c, 2)).find("\"py\":12") != std::string::npos);
+}
+
 TEST_CASE("scrolled: a moved row is hit and focused where it is drawn", "[core][scroll]")
 {
     Scrolled t(kRowLayers);

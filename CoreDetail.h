@@ -147,8 +147,9 @@ struct DefExprs {
     bool keepable = true, dynamicEffectReach = false;
     std::set<std::string> reads;
     bool readsAll = false;   // (the state keys its layers read - all: unknown, every one)
-    uint32_t uiLayers = 0, uiAside = 0;
-};   // (what its layers read of ui; what its motions and light do)
+    uint32_t uiLayers = 0, uiAside = 0;   // (what its layers read of ui; what its motions and light do)
+    bool placeWatched = false;   // (all its layers read of ui, its script's __view reads: that says whether where it is was read)
+};
 struct DefExprsHolder { DefExprs d; };
 // how far a layer's fixed box reaches past its component's size, in its units, on any side (0 inside it, or with no fixed box)
 inline float boxPast(const json& layer, const json& def)
@@ -296,11 +297,18 @@ struct DefCompiler {
         return e;
     }
 };
+// (a layer something other than its view evaluates with ui: the host's, a painter's, another component's, an input's)
+inline bool readsUiAside(const json& layer)
+{
+    static constexpr std::array keys{ "paint", "primitive", "slot", "use", "kind", "input", "edge", "frame", "rotate" };
+    return std::any_of(keys.begin(), keys.end(), [&](const char* k) { return layer.contains(k); });
+}
 inline DefExprs compileDef(const json& def)
 {
     DefCompiler c;
     const json& ls = def.contains("layers") ? def["layers"] : json::array();
     c.d.uiLayers = uiReadsOf(ls);
+    c.d.placeWatched = std::none_of(ls.begin(), ls.end(), readsUiAside);
     for (const char* k : { "motions", "motion", "light" })
         if (const auto it = def.find(k); it != def.end()) c.d.uiAside |= uiReadsOf(*it);
     for (const auto& l : ls) {

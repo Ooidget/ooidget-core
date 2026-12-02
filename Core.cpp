@@ -1042,14 +1042,16 @@ std::string Core::makeScript(const json& def)
         "   const rec = (o, tag) => new Proxy(o || {}, { get (t, k) { if (typeof k === 'string') deps[tag + k] = t[k] === undefined ? null : t[k]; return t[k] } });"   // (one not there yet recorded as null: JSON drops an undefined, and the result was then reused once it came - a knob's m.k)
         "   const ps = rec(s, 's.'), pm = rec(m, 'm.');"
         "   return { d: pts.map(p => { try { return f ? (+f(p[0], p[1], p[2], p[3], ps, pm) || 0) : 0 } catch (e) { return 0 } }), deps } },"
-        " __view(s, ui, m) { m = m || {}; return {"
+        " __view(s, ui, m) { m = m || {}; let place = false;"   // (watched as it is read - a function is given all of ui, and only the read says)
+        " for (const k of ['rootBox', 'rootSize']) if (ui && k in ui) { const v = ui[k]; Object.defineProperty(ui, k, { get() { place = true; return v }, enumerable: true, configurable: true }) }"
+        " return {"
         " show: when.map(f => { try { return !!f(s, ui, m) } catch (e) { return false } }),"
         " path: path.map(f => { try { return f ? String(f(s, ui, m)) : null } catch (e) { return null } }),"
         " svg: svgx.map(f => { try { return f ? String(f(s, ui, m)) : null } catch (e) { return null } }),"
         " box: boxf.map(f => { try { const v = f ? f(s, ui, m) : null; return Array.isArray(v) && v.length === 4 ? v.map(Number) : null } catch (e) { return null } }),"
         " opacity: opac.map(f => { try { return f ? Math.min(1, Math.max(0, +f(s, ui, m) || 0)) : null } catch (e) { return null } }),"
         " text: text.map(f => { try { const v = f(s, ui, m); return Array.isArray(v) ? v.map(x => x == null ? '' : String(x)) : v == null ? '' : String(v) } catch (e) { return '' } }),"
-        " props: propx.map(ps => ps.length ? ps.map(([p, f]) => { try { const v = f(s, ui, m); return v === undefined ? null : [p, v] } catch (e) { return null } }).filter(Boolean) : null) } } }); })()";
+        " props: propx.map(ps => ps.length ? ps.map(([p, f]) => { try { const v = f(s, ui, m); return v === undefined ? null : [p, v] } catch (e) { return null } }).filter(Boolean) : null), place } } }); })()";
     if (!usesEnv_ && readsEnv(src)) {
         usesEnv_ = true;
         pushEnv();
@@ -2810,6 +2812,8 @@ uint64_t Core::uiStamp(const Node& n, uint32_t reads) const
         k = hashMix(k, hashText(d ? downRegion_ : hoverRegion_));
         k = hashMix(k, hashFloat(pointerX_));
         k = hashMix(k, hashFloat(pointerY_));
+        if (reads & UiPointer)   // (from its own corner: moved under a still pointer, it has another)
+            for (const float v : { pointerX_ - n.r.x, pointerY_ - n.r.y }) k = hashMix(k, hashFloat(v));
     }
     if (reads & UiRootBox)   // (where it is in the root: a subtree moved - kept as built, moveBuilt - evaluated again where it reads it)
         for (const float v : { n.r.x - root_.r.x, n.r.y - root_.r.y }) k = hashMix(k, hashFloat(v));
@@ -5639,6 +5643,7 @@ struct Core::NodeEval {
     json m;   // (its motions; m.light, the light its expressions see)
     float nodeLight = 0;
     int layerPart = 0;   // (its text in ClearType: never in a picture - drawn live onto what is under it; 0 plans all its layers, 1 all but that text, 2 that text alone)
+    bool readsPlace = true;   // (as its view was made: Retained::readsPlace)
     bool haveView = false, madeView = false;   // (its view: made in its plan, or last frame's when nothing it reads changed)
     const json* heldView = nullptr;
     bool settled = true;   // (nothing on its way: no body or text planned, no motion moving, no script asked again next frame)
@@ -5885,10 +5890,13 @@ void Core::evalLayered(NodeEval& e, std::vector<DrawNode>& out)
     if (R) holdRetained(e, *R, hk);
     planBody(e, d, R, hk, keepable);
     if (e.dx->dynamicEffectReach && d.body) widenEffectReach(e, d);
-    if (R && e.madeView) R->view = e.view;
+    if (R && e.madeView) {
+        R->view = e.view;
+        R->readsPlace = e.readsPlace;
+    }
     d.clip = flag(e.def, "clip");
     d.blend = nodeBlend;
-    keepEvaluated(e, d, passThrough, e.dx->uiLayers | e.dx->uiAside);
+    keepEvaluated(e, d, passThrough, layerUiReads(e) | e.dx->uiAside);
     evalKids(n, d, passThrough, !(onlyLayer >= 0 && n.path.empty() && onlyLayer != (int)e.layers.size()));   // (layer "count": its children alone)
     out[self] = std::move(d);
 }
@@ -5919,6 +5927,15 @@ bool Core::keepableNode(const NodeEval& e, bool passThrough) const
     return e.dx->keepable && (!e.hasText || e.textOnTop) && !(passThrough && layersBlend) && !layersBackdrop;
 }
 
+// (what a node's layers read of ui: where it is in the root not, when its script's view - all that reads it - did not read
+// it the last time it was made: the same for the same state, so made again only once something else it reads changes)
+uint32_t Core::layerUiReads(const NodeEval& e) const
+{
+    if (!e.dx->placeWatched) return e.dx->uiLayers;
+    const auto kept = retained_.find(e.n.path);
+    return kept == retained_.end() || kept->second.readsPlace ? e.dx->uiLayers : e.dx->uiLayers & ~(uint32_t)detail::UiRootBox;
+}
+
 // (its retention key: the keys its layers read - or all of its view, when what it reads is unknown or the host's to read, a
 // slot's state - what it is, how the host has the core draw, the ui, motions and forcing it reads, its fragments' live text,
 // its box and zoom)
@@ -5939,7 +5956,7 @@ uint64_t Core::retentionKey(const NodeEval& e, bool keepable)
     hk = hashMix(hk, n.defKey);   // (what it is - its own definition, not the whole widget's: another definition at the same path never takes this picture, a change elsewhere in the widget leaves it)
     hk = hashMix(hk, tokensHash_);   // (and the tokens it may be drawn with: a theme swapped, made again)
     hk = hashMix(hk, frameHash_);   // (how the host has the core draw: styles, text, contours)
-    hk = hashMix(hk, uiHash(n, e.dx->uiLayers));
+    hk = hashMix(hk, uiHash(n, layerUiReads(e)));
     hk = hashJson(e.m, hk);
     hk = hashJson(force, hk);
     hk = hashMix(hk, e.svgTexts);   // (a fragment's text gone live: made again)
@@ -5961,13 +5978,23 @@ void Core::holdRetained(NodeEval& e, Retained& R, uint64_t hk)
     if (R.stable >= 1 && R.view.is_object()) e.heldView = &R.view;
 }
 
+// (a layer's "when" as JS reads it: truthy - null, false, 0 and "" hide it)
+static bool shownValue(const json& v) { return !(v.is_null() || (v.is_boolean() && !v.get<bool>()) || (v.is_number() && v.get<double>() == 0) || (v.is_string() && v.get<std::string>().empty())); }
+
+// (a layer its view hides: it draws nothing, whatever it is)
+static bool hiddenInView(const json& view, size_t layer)
+{
+    const json& show = viewPart(view, "show");
+    return layer < show.size() && !shownValue(show[layer]);
+}
+
 // (its body: a keepable node's picture while its key holds, its live text over it; a live one reused only when planning it
 // again makes the same - no layer the host draws into a run's picture, which a changing run makes again every frame)
 void Core::planBody(NodeEval& e, DrawNode& d, Retained* R, uint64_t hk, bool keepable)
 {
     if (!keepable) {
         bool same = R && R->stable >= 1;
-        for (size_t k = 0; k < e.layers.size() && same; ++k) same = e.reads(k).kind != 0 || e.reads(k).slot || e.liveText(k);
+        for (size_t k = 0; k < e.layers.size() && same; ++k) same = e.reads(k).kind != 0 || e.reads(k).slot || e.liveText(k) || hiddenInView(R->view, k);
         keepBody(e, d, R, hk, same);
         return;
     }
@@ -6065,7 +6092,7 @@ static bool readsWholeState(const json& layer)
     return false;
 }
 
-// What a layer reads besides its view: kept never (0) - the host's, an input, another component; else by its view (1), the
+// What a layer reads besides its view: kept never (0) - the host's, an image, an input, another component; else by its view (1), the
 // "$key"s of the state it names, the light (relative, distance), or all of it (2)
 Core::LayerReads Core::layerReadsOf(const json& layer)
 {
@@ -6075,7 +6102,7 @@ Core::LayerReads Core::layerReadsOf(const json& layer)
     r.text = layer.contains("text");
     r.svgExpr = layer.contains("svgExpr");
     r.textColourRef = (r.text || layer.contains("runs") || layer.contains("input")) && d.find("\"$") != std::string::npos;   // (a text colour "$key", maybe: resolved as drawn)
-    for (const char* never : { "\"input\"", "\"runs\"", "\"paint\"", "\"primitive\"", "\"slot\"", "\"use\"", "\"image\"" })
+    for (const char* never : { "\"input\"", "\"paint\"", "\"primitive\"", "\"slot\"", "\"use\"", "\"image\"" })
         if (d.find(never) != std::string::npos) r.kind = 0;
     if (!r.kind) return r;
     if (readsWholeState(layer)) r.kind = 2;
@@ -6175,6 +6202,10 @@ void Core::scriptView(NodeEval& e)
         e.view = good != goodViews_.end() ? good->second : json::object();
     } else {
         e.view = json::parse(r.empty() ? "{}" : r, nullptr, false);
+        if (const auto place = e.view.find("place"); place != e.view.end()) {
+            e.readsPlace = *place != json(false);
+            e.view.erase(place);
+        }
         goodViews_[n.path] = e.view;
     }
     ++scriptViews;
@@ -6223,9 +6254,6 @@ void Core::planRuns(LayerPlan& p)
         } else i = keptRun(p, LS, i);
     }
 }
-
-// (a layer's "when" as JS reads it: truthy - null, false, 0 and "" hide it)
-static bool shownValue(const json& v) { return !(v.is_null() || (v.is_boolean() && !v.get<bool>()) || (v.is_number() && v.get<double>() == 0) || (v.is_string() && v.get<std::string>().empty())); }
 
 // (a shown layer's key, from h: its computed values - va, the view's by kind -, what it reads of the state, where it is)
 template <class Eval> static uint64_t shownLayerKey(const Eval& e, size_t i, const json* const (&va)[7], uint64_t h)
