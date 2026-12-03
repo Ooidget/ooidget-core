@@ -5,9 +5,23 @@
 #include <map>
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
+#include <optional>
 #include <string>
 
 namespace ooidget {
+
+// Why a module does not compile: the engine's words ("SyntaxError: ...") and the place, line and column from 1, the
+// column in UTF-16 units (an editor's). line 0: the engine names no place (an export of a name nothing declares).
+struct ModuleError {
+    std::string message;
+    int line = 0;
+    int column = 0;
+};
+
+// source compiled as the ECMAScript module name, and nothing of it run: no top-level statement, so no side effect and no
+// loop that never ends. What it imports is not looked for (an unknown module or name is no error here: that is found as a
+// module is loaded). Empty: it compiles. Thrown: no runtime. Thread safe (a runtime of its own a call).
+std::optional<ModuleError> checkModule(const std::string& name, const std::string& source);
 
 class ModuleCalls {
 public:

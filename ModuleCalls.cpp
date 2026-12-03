@@ -1,5 +1,6 @@
 #include "ModuleCalls.h"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <nlohmann/json.hpp>
@@ -64,6 +65,14 @@ JSRuntime* newRuntime()
 #else
     return JS_NewRuntime();
 #endif
+}
+
+// the calling thread's stack, as far as a script may use it
+void takeStack(JSRuntime* rt)
+{
+    JS_UpdateStackTop(rt);
+    const size_t room = stackLeft();
+    JS_SetMaxStackSize(rt, room > kStack + kStackMargin ? std::min(room - kStackMargin, kMostStack) : kStack);
 }
 
 // a JSValue freed with its scope
@@ -174,9 +183,7 @@ struct ModuleCalls::Runtime {
 
     std::string call(const std::string& module, const std::string& fn, const std::string& argument)
     {
-        JS_UpdateStackTop(rt);   // (the calling thread's stack)
-        const size_t room = stackLeft();
-        JS_SetMaxStackSize(rt, room > kStack + kStackMargin ? std::min(room - kStackMargin, kMostStack) : kStack);
+        takeStack(rt);
         until = std::chrono::steady_clock::now() + kDeadline;
         const std::string name = module + "#" + fn;
         const Value ns(c, exports(module));
@@ -190,6 +197,104 @@ struct ModuleCalls::Runtime {
         return textOf(c, json.v);
     }
 };
+
+namespace {
+
+// what a check's imports resolve to: a module of nothing, never initialised. The names taken from it are looked for only
+// as a module is linked, which a check never does.
+JSModuleDef* standIn(JSContext* c, const char* name, void*)
+{
+    return JS_NewCModule(c, name, [](JSContext*, JSModuleDef*) { return 0; });
+}
+
+// a runtime for one check, freed with its scope
+struct Compiler {
+    JSRuntime* rt = newRuntime();
+    JSContext* c = rt ? JS_NewContext(rt) : nullptr;
+    Compiler()
+    {
+        if (!c) {
+            if (rt) JS_FreeRuntime(rt);
+            throw std::runtime_error("no script runtime");
+        }
+        JS_SetMemoryLimit(rt, kMemory);
+        takeStack(rt);
+        JS_SetModuleLoaderFunc(rt, nullptr, &standIn, nullptr);
+    }
+    ~Compiler()
+    {
+        JS_FreeContext(c);
+        JS_FreeRuntime(rt);
+    }
+    Compiler(const Compiler&) = delete;
+    Compiler& operator=(const Compiler&) = delete;
+};
+
+// where line (from 1) of source starts, its lines ended as the engine counts them: "\n", "\r\n" or "\r"
+size_t lineStart(const std::string& source, int line)
+{
+    size_t at = 0;
+    while (line > 1) {
+        const size_t end = source.find_first_of("\r\n", at);
+        if (end == std::string::npos) return source.size();
+        at = end + (source.compare(end, 2, "\r\n") == 0 ? 2 : 1);
+        --line;
+    }
+    return at;
+}
+
+// the engine's column - bytes into the line, from 1 - in UTF-16 units, from 1
+int utf16Column(const std::string& source, int line, int column)
+{
+    const size_t start = lineStart(source, line);
+    const size_t end = std::min(source.size(), start + static_cast<size_t>(std::max(column, 1) - 1));
+    int units = 1;
+    for (size_t at = start; at < end; ++at) {
+        const auto byte = static_cast<unsigned char>(source[at]);
+        if ((byte & 0xC0) != 0x80) units += byte >= 0xF0 ? 2 : 1;   // (past U+FFFF: a surrogate pair)
+    }
+    return units;
+}
+
+// the number text holds, whole; 0 when it holds none
+int numberIn(std::string_view text)
+{
+    int out = 0;
+    const auto [end, failed] = std::from_chars(text.data(), text.data() + text.size(), out);
+    return failed == std::errc() && end == text.data() + text.size() ? out : 0;
+}
+
+// the place a parse error's stack begins with, "    at <name>:<line>:<column>", put in out
+void place(const std::string& stack, const std::string& name, const std::string& source, ModuleError& out)
+{
+    const std::string head = "    at " + name + ":";
+    if (!stack.starts_with(head)) return;
+    const std::string_view rest = std::string_view(stack).substr(head.size(), stack.find('\n', head.size()) - head.size());
+    const size_t colon = rest.find(':');
+    if (colon == std::string_view::npos) return;
+    const int line = numberIn(rest.substr(0, colon));
+    const int column = numberIn(rest.substr(colon + 1));
+    if (line < 1 || column < 1) return;
+    out.line = line;
+    out.column = utf16Column(source, line, column);
+}
+
+}
+
+std::optional<ModuleError> checkModule(const std::string& name, const std::string& source)
+{
+    const Compiler engine;
+    JSContext* c = engine.c;
+    const Value compiled(c, JS_Eval(c, source.c_str(), source.size(), name.c_str(), JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY));
+    if (!JS_IsException(compiled.v)) return std::nullopt;   // (the context keeps the module: freed with it)
+    const Value error(c, JS_GetException(c));
+    ModuleError out{ JS_IsNull(error.v) ? "out of memory" : textOf(c, error.v) };
+    if (JS_IsError(error.v)) {
+        const Value stack(c, JS_GetPropertyStr(c, error.v, "stack"));
+        if (JS_IsString(stack.v)) place(textOf(c, stack.v), name, source, out);
+    }
+    return out;
+}
 
 ModuleCalls::ModuleCalls(const nlohmann::json& bundle)
 {
