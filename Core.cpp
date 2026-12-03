@@ -5205,8 +5205,30 @@ bool Core::wheel(float x, float y, float notches, double nowMs)
     if (wheelEdit(x, y, notches)) return true;
     const Node* n = at(x, y);
     if (!n) return false;
+    // (turned down, it goes across to the right; a part that declines it leaves the wheel what it was)
+    if (shiftTurnsWheelAcross(n) && wheelToHandler(n, x, y, -notches, "wheelAcross").value_or(false)) return true;
     if (const auto handled = wheelToHandler(n, x, y, notches)) return *handled;
     return wheelToScroll(n, notches);
+}
+
+// (Shift alone turns the wheel across, for a mouse with no horizontal wheel - where the nearest part that takes a wheel
+// of any kind takes one across. Any other keeps Shift for itself: a knob's fine steps)
+bool Core::shiftTurnsWheelAcross(const Node* n) const
+{
+    if (!shiftHeld || ctrlHeld || altHeld) return false;
+    for (const Node* p = n; p; p = enclosing(*p)) {
+        if (p->def->contains("wheelScroll")) return false;
+        if (script_->has(p->scriptKey, "wheelAcross")) return true;
+        if (script_->has(p->scriptKey, "wheel")) return false;
+    }
+    return false;
+}
+
+const Core::Node* Core::enclosing(const Node& n) const
+{
+    if (n.path.empty()) return nullptr;
+    const Node* parent = find(parentOf(n.path));
+    return parent ? parent : &root_;
 }
 
 // (a horizontal wheel or swipe: the same walk up from the part under it, to the nearest with a `wheelAcross` handler of its own; a part
@@ -5222,7 +5244,7 @@ bool Core::wheelAcross(float x, float y, float notches, double nowMs)
 // (the wheel to the nearest with a wheel of its own, short of one that scrolls by "wheelScroll"; none: nullopt)
 std::optional<bool> Core::wheelToHandler(const Node* n, float x, float y, float notches, const char* handler)
 {
-    for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
+    for (const Node* p = n; p; p = enclosing(*p)) {
         if (p->def->contains("wheelScroll")) break;
         if (script_->has(p->scriptKey, handler)) {
             json u = ui(*p);
@@ -5239,7 +5261,7 @@ std::optional<bool> Core::wheelToHandler(const Node* n, float x, float y, float 
 // (no wheel of its own: the nearest one that scrolls - "wheelScroll": { "y": "scrollY" } - by its content past its size)
 bool Core::wheelToScroll(const Node* n, float notches)
 {
-    for (const Node* p = n; p; p = p->path.empty() ? nullptr : (find(parentOf(p->path)) ? find(parentOf(p->path)) : &root_)) {
+    for (const Node* p = n; p; p = enclosing(*p)) {
         const json ws = p->def->value("wheelScroll", json());
         if (!ws.is_object()) continue;
         if (scrollOn(*p, ws, ws.contains("y"), -notches * ws.value("step", 48.0))) return true;   // (else at its boundary: an enclosing one's)

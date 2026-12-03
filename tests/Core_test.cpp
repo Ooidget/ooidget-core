@@ -4145,6 +4145,69 @@ TEST_CASE("focusable click controls activate with Enter and Space unless a key h
     CHECK(explicitKey.state["clicked"] == 0);
 }
 
+TEST_CASE("wheel: Shift turns it across, over a part that takes it across before it takes it up and down", "[core][input][scroll][script]")
+{
+    // (a page that scrolls; in it a wide part with only a wheel across, in that a knob with only a wheel, and a part
+    // with both)
+    const json page = json::parse(R"J({"size":[100,100],"state":{"y":0,"across":0,"knob":0,"both":"","wide":true},"clip":true,
+      "scroll":{"y":"s.y"},"wheelScroll":{"y":"y"},
+      "children":[{"use":"table","frame":{"l":0,"t":0,"w":100,"h":40},"bind":{"across":"across","knob":"knob","wide":"wide"}},
+                  {"use":"both","frame":{"l":0,"t":40,"w":100,"h":20},"bind":{"both":"both"}},
+                  {"use":"cell","frame":{"l":0,"t":280,"w":100,"h":20}}]})J");
+    const json table = json::parse(R"J({"size":[100,40],"state":{"across":0,"knob":0,"wide":true},
+      "interaction":"({wheelAcross(s,n){if(s.wide)return {across:s.across+n}}})",
+      "children":[{"use":"knob","frame":{"l":80,"t":0,"w":20,"h":20},"bind":{"knob":"knob"}}]})J");
+    const json knob = json::parse(R"J({"size":[20,20],"state":{"knob":0},
+      "interaction":"({wheel(s,n,ui){return {knob:s.knob+n*(ui.shift?0.25:1)}}})"})J");
+    const json both = json::parse(R"J({"size":[100,20],"state":{"both":""},
+      "interaction":"({wheel(){return {both:'down'}},wheelAcross(s,n){return {both:'across '+n}}})"})J");
+    const Core::Resolve resolve = [&](const std::string& name) -> const json* { return name == "table" ? &table : name == "knob" ? &knob : name == "both" ? &both : name == "cell" ? &cell : nullptr; };
+    Core c;
+    c.fillArea = true;
+    const auto frame = [&] { c.stepHeadless(page, { 0, 0, 100, 100 }, resolve, 1, 1, 0); };
+    const auto wheel = [&](float x, float y, float notches) {
+        const bool used = c.wheel(x, y, notches, 1);
+        frame();
+        return used;
+    };
+    frame();
+    c.setModifiers(true, false);
+    CHECK(wheel(10, 10, -1));   // (down: to the right)
+    CHECK(c.state["across"] == 1);
+    CHECK(wheel(10, 10, 1));
+    CHECK(c.state["across"] == 0);
+    CHECK(c.state["y"] == 0);
+    CHECK(wheel(90, 10, -1));   // (the knob in it keeps Shift: its fine step)
+    CHECK(c.state["knob"] == -0.25);
+    CHECK(c.state["across"] == 0);
+    CHECK(wheel(10, 50, -1));
+    CHECK(c.state["both"] == "across 1");
+    c.setModifiers(true, true);   // (Ctrl or Alt with it: the part's to read)
+    CHECK(wheel(10, 50, -1));
+    CHECK(c.state["both"] == "down");
+    c.state["both"] = "";
+    c.setModifiers(true, false, true);
+    frame();
+    CHECK(wheel(10, 50, -1));
+    CHECK(c.state["both"] == "down");
+    c.state["both"] = "";
+    c.setModifiers(false, false);
+    frame();
+    CHECK(wheel(10, 50, -1));
+    CHECK(c.state["both"] == "down");
+    CHECK(c.state["y"] == 0);
+    CHECK(wheel(10, 10, -1));   // (no Shift over the wide part: the page scrolls, as before)
+    CHECK(c.state["across"] == 0);
+    CHECK(c.state["y"] == 48);
+    c.state["y"] = 0;
+    c.state["wide"] = false;
+    c.setModifiers(true, false);
+    frame();
+    CHECK(wheel(10, 10, -1));   // (nothing to go across: declined, and the wheel is what it was)
+    CHECK(c.state["across"] == 0);
+    CHECK(c.state["y"] == 48);
+}
+
 TEST_CASE("wheel: an exhausted nested viewport hands scrolling to its ancestor", "[core][input][scroll]")
 {
     const json inner = json::parse(R"J({"size":[100,50],"state":{"scrollY":0,"rows":[]},"clip":true,
