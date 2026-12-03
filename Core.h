@@ -50,6 +50,28 @@ struct TextMeasure {
 using Assets = std::function<const std::vector<unsigned char>*(const std::string& name)>;   // an asset's bytes; null: none
 using ResolveFile = std::function<std::wstring(const std::string& file)>;   // a "fontFile" to a path
 using ClipboardGet = std::function<std::string()>;
+
+// A multi-line input's key, offered to the host before the edit takes it: the edited node's path, the key (DOM names: "Tab",
+// "Enter", "a"), the modifiers held, and the edit as it stands - its text, caret and anchor (UTF-8 byte offsets)
+struct EditKeyOffer {
+    std::string path, key;
+    bool shift = false, ctrl = false, alt = false;
+    const std::string& text;
+    int caret = 0, anchor = 0;
+};
+// What the host did with it: the edit's text, caret and anchor after it (an absent text: kept; an absent caret: kept as it
+// was, or at the end of a new text; an absent anchor: the caret - nothing selected). One change, one undo step.
+struct EditKeyReply {
+    std::optional<std::string> text;
+    std::optional<int> caret, anchor;
+};
+// the reply, none: the key is the edit's own (default)
+using EditKeyHook = std::function<std::optional<EditKeyReply>(const EditKeyOffer&)>;
+// a free-text edit as it stands: the node's path, its text, caret and anchor (UTF-8 byte offsets)
+struct EditState {
+    std::string path, text;
+    int caret = 0, anchor = 0;
+};
 using ClipboardSet = std::function<void(const std::string&)>;
 // What a layer kind the format lacks contributes: ops, or nothing (false), and then a Host op stands for it. No registry
 // yet; it never sees a Canvas.
@@ -97,6 +119,7 @@ public:
     ResolveFile resolveFile;
     ClipboardGet clipboardGet;
     ClipboardSet clipboardSet;
+    EditKeyHook editKeyHook;   // (asked of every key a multi-line free-text edit is about to take; unset: none)
     Clock clock;
     Extension* extension = nullptr;
     ExtensionHost* extensions = nullptr;   // (what the runtime's plugins add: set before the first frame)
@@ -233,6 +256,15 @@ public:
     int takeFocusLeft() { return std::exchange(focusLeft_, 0); }
     bool focusIn(bool back);   // (from the host: on the first focusable, or the last coming back; false when nothing to focus, or focused already)
     void focusOut();   // (the host took it away: an edit committed, nothing focused, nothing reported)
+    // the host's own move of the focus: the shown node at `path` (an edit under way elsewhere committed first), kept in view;
+    // `visible`: its focus ring shown, as after a key. false: none there, or hidden - the focus as it was
+    bool focusPath(const std::string& path, bool visible = false);
+    // the focused node as { path, use?, id? } ("" the root; use: its component; id: its entry's key, else id); null: none
+    json focusedNode() const;
+    std::string identityAt(const std::string& path) const;   // (the node's entry's key, else id; empty: none, or no such node)
+    std::optional<EditState> editState() const;   // (the free-text edit under way: its text and where its caret and selection stand; none: not editing one)
+    // the path of the first shown node whose entry's "key", else "id", is `identity`; none: there is none
+    std::optional<std::string> pathOfIdentity(const std::string& identity) const;
     std::string focusedComponent() const;   // focused instance's component name; empty for no focus or the root
     bool takeFocusRequest(std::string& path)
     {
@@ -379,6 +411,8 @@ protected:
         std::vector<Snap> undo, redo;
     } edit_;
     void snapshot();
+    bool offerEditKey(const KeyEvent& e, bool ctrl);   // (editKeyHook's: whether the host took the key)
+    void applyEditReply(const EditKeyReply& r);
     int wordStep(int from, bool forward) const;
     struct Node;
     struct InputHit {

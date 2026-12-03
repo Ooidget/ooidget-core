@@ -4516,6 +4516,58 @@ bool Core::focusIn(bool back)
     return true;
 }
 
+bool Core::focusPath(const std::string& path, bool visible)
+{
+    const Node* n = find(path);
+    if (!n || !focusThere(path)) return false;
+    if (focusSet_ && focus_ == path) {
+        focusVisible_ = focusVisible_ || visible;
+        return true;
+    }
+    if (edit_.active && edit_.path != path) endEdit(true);   // (the keys move on: its edit ends, as a press elsewhere ends it)
+    focus_ = path;
+    focusSet_ = true;
+    focusVisible_ = visible;
+    focusAsked_ = true;
+    revealFocus();
+    return true;
+}
+
+std::optional<EditState> Core::editState() const
+{
+    if (!edit_.active || !edit_.free) return std::nullopt;
+    return EditState{ edit_.path, edit_.text, edit_.caret, edit_.anchor };
+}
+
+json Core::focusedNode() const
+{
+    const Node* n = focusSet_ ? find(focus_) : nullptr;
+    if (!n) return nullptr;
+    json out = { { "path", n->path } };
+    if (const std::string use = n->entry ? n->entry->value("use", std::string()) : std::string(); !use.empty()) out["use"] = use;
+    if (const std::string id = identityAt(n->path); !id.empty()) out["id"] = id;
+    return out;
+}
+
+std::string Core::identityAt(const std::string& path) const
+{
+    const Node* n = find(path);
+    return n && n->entry ? entryIdentity(*n->entry) : std::string();
+}
+
+std::optional<std::string> Core::pathOfIdentity(const std::string& identity) const
+{
+    if (identity.empty()) return std::nullopt;
+    std::optional<std::string> found;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.hidden || found) return;
+        if (n.entry && entryIdentity(*n.entry) == identity) found = n.path;
+        for (const auto& k : n.kids) walk(k);
+    };
+    walk(root_);
+    return found;
+}
+
 std::string Core::focusedComponent() const
 {
     if (!focusSet_) return {};
@@ -4906,9 +4958,46 @@ bool Core::key(const KeyEvent& e, double nowMs)
     now_ = nowMs;
     const bool ctrl = e.ctrl || e.meta;   // (a shortcut's modifier: Ctrl, or Command)
     if (menu_.isOpen() && menuKey(e)) return true;   // (the context menu's while it is open - one it does not use closes it, and goes on)
+    if (edit_.active && editKeyHook && offerEditKey(e, ctrl)) return true;   // (the host's first: Tab and Enter in a code editor)
     if (edit_.active && e.vk == 0x09 && !ctrl && !e.alt) endEdit(true);   // (Tab: the edit done, and on, as out of a form's field)
     if (edit_.active) return editKey(e, ctrl, nowMs);
     return keyToParts(e, ctrl) || selectionKey(e, ctrl) || selectedOptionKey(e, ctrl);   // (a key no part took: the selection's, the selected option's)
+}
+
+// (a multi-line free-text edit's key offered to the host: its reply applied; false - the edit's own key)
+bool Core::offerEditKey(const KeyEvent& e, bool ctrl)
+{
+    if (!edit_.free || !edit_.multiline || !e.vk || modifierKey(e.vk)) return false;
+    const KeyOffer k = keyOffer(e, ctrl);
+    if (k.name.empty()) return false;
+    const std::string path = edit_.path;
+    const auto reply = editKeyHook(EditKeyOffer{ path, k.name, e.shift, ctrl, e.alt, edit_.text, edit_.caret, edit_.anchor });
+    if (!reply || !edit_.active || edit_.path != path) return reply.has_value();   // (an edit the hook ended: nothing left to change)
+    applyEditReply(*reply);
+    return true;
+}
+
+// (a byte offset kept inside the text and on a character's first byte)
+static int boundaryIn(const std::string& t, int at)
+{
+    at = std::clamp(at, 0, (int)t.size());
+    while (at > 0 && at < (int)t.size() && ((unsigned char)t[(size_t)at] & 0xC0) == 0x80) --at;
+    return at;
+}
+
+void Core::applyEditReply(const EditKeyReply& r)
+{
+    if (r.text && !utf8input::valid(*r.text)) return;   // (not text: refused, the key taken)
+    const bool rewritten = r.text && *r.text != edit_.text;
+    if (rewritten) snapshot();   // (a caret moved alone is no undo step)
+    if (r.text) edit_.text = *r.text;
+    edit_.caret = boundaryIn(edit_.text, r.caret ? *r.caret : rewritten ? (int)edit_.text.size() : edit_.caret);
+    edit_.anchor = boundaryIn(edit_.text, r.anchor ? *r.anchor : r.caret || rewritten ? edit_.caret : edit_.anchor);
+    edit_.upstream = false;
+    edit_.goalX = -1;
+    edit_.reveal = true;
+    edit_.since = now_;
+    if (rewritten) liveCommit();
 }
 
 void Core::snapshot()
