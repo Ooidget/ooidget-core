@@ -615,6 +615,25 @@ TEST_CASE("editing: the keys an input passes reach its part's key handler, the e
     CHECK(a.c.state.value("keys", std::string()) == "Enter Shift+Enter F3 Escape ");
 }
 
+TEST_CASE("keys: a host with only the virtual key has \"=\" and \"-\" named", "[core][multiline]")
+{
+    const json def = { { "size", { 100, 100 } },
+                       { "focusable", true },
+                       { "state", { { "keys", "" } } },
+                       { "interaction", "({ key(s, k) { return { keys: s.keys + (k.ctrl ? '^' : '') + k.key + ' ' + k.code + ';' } } })" } };
+    Fixed m;
+    Core c;
+    c.measure = &m;
+    c.fillArea = true;
+    double now = 0;
+    c.frame(def, { 0, 0, 100, 100 }, Core::Resolve(), 1, 1, now += 16);
+    c.pointerDown(5, 5, now += 1);
+    c.pointerUp(5, 5, now += 1);
+    c.key(0xBB, false, true, false, now += 1);
+    c.key(0xBD, false, true, false, now += 1);
+    CHECK(c.state.value("keys", std::string()) == "^= Equal;^- Minus;");
+}
+
 TEST_CASE("editing: \"$edit\" naming a child begins that child's input", "[core][multiline]")
 {
     const json field = area("ab");

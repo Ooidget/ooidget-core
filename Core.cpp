@@ -4676,7 +4676,9 @@ void domNames(int vk, bool plainShift, std::string& key, std::string& code)
                                                                            { 0x09, { "Tab", "Tab" } },
                                                                            { 0x21, { "PageUp", "PageUp" } },
                                                                            { 0x22, { "PageDown", "PageDown" } },
-                                                                           { 0x5D, { "ContextMenu", "ContextMenu" } } };
+                                                                           { 0x5D, { "ContextMenu", "ContextMenu" } },
+                                                                           { 0xBB, { "=", "Equal" } },   // (the "=" and "+" key, and "-": zoom chords name them)
+                                                                           { 0xBD, { "-", "Minus" } } };
     std::string k, c;
     if (const auto it = named.find(vk); it != named.end()) {
         k = it->second.first;
