@@ -4,6 +4,7 @@
 // places the caret at once; shortcuts the editor does not use reach the component. A single-line input is as before.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include "Core.h"
 #include <functional>
 #include <string>
@@ -672,4 +673,128 @@ TEST_CASE("editing: an edit whose part leaves the tree is over, the keys the par
     c.pointerUp(5, 5, now += 1);
     c.key(0x72, false, false, false, now += 1);
     CHECK(c.state.value("keys", std::string()) == "F3");
+}
+
+namespace {
+// a part of two kinds, as an inspector's property field is: a number's input (a double click's) and a string's (a click's),
+// each shown for its kind only, both at the box their boxExpr gives
+json twoKinds(const std::string& kind, bool focusable)
+{
+    const auto layer = [](const char* member, const char* shownFor, const char* activate) {
+        return json{
+            { "text", std::string("String(s.") + member + ")" },
+            { "when", std::string("s.kind === '") + shownFor + "'" },
+            { "boxExpr", "[50, 0, 50, 20]" },
+            { "input",
+              { { "text", true }, { "selectAll", true }, { "activate", activate }, { "value", std::string("String(s.") + member + ")" }, { "commit", std::string("({ ") + member + ": v })" } } }
+        };
+    };
+    return { { "size", { 100, 20 } },
+             { "focusable", focusable },
+             { "state", { { "kind", kind }, { "n", "1" }, { "t", "ab" } } },
+             { "layers", json::array({ layer("n", "number", "doubleClick"), layer("t", "string", "click") }) } };
+}
+}
+
+TEST_CASE("editing: a press and Return begin the input the part shows, not a hidden one before it", "[core][multiline]")
+{
+    constexpr int kTab = 0x09;
+    const bool byKey = GENERATE(false, true);
+    Area a(twoKinds("string", true));
+    if (byKey) {
+        a.key(kTab);
+        a.key(kReturn);
+    } else a.click(10, 10);   // (anywhere on a field, as a text box takes a click)
+    REQUIRE(a.c.editing());
+    a.type("xy");
+    a.key(kReturn);
+    CHECK(a.c.state.value("t", std::string()) == "xy");
+    CHECK(a.c.state.value("n", std::string()) == "1");
+}
+
+TEST_CASE("editing: a press is placed on an input's computed box", "[core][multiline]")
+{
+    Area a(twoKinds("string", false));
+    a.click(10, 10);
+    CHECK_FALSE(a.c.editing());
+    a.click(60, 10);
+    REQUIRE(a.c.editing());
+    a.type("xy");
+    a.key(kReturn);
+    CHECK(a.c.state.value("t", std::string()) == "xy");
+}
+
+TEST_CASE("editing: \"$edit\" begins an input drawn only once asked for, not one shown beside it", "[core][multiline]")
+{
+    // (a rename: its input has "activate": "key" and is shown only while edited; the title beside it takes a click)
+    const json def = { { "size", { 100, 20 } },
+                       { "focusable", true },
+                       { "state", { { "name", "ab" }, { "t", "cd" } } },
+                       { "interaction", "({ key(s, k) { if (k.key === 'F3') return { $edit: true } } })" },
+                       { "layers",
+                         { { { "text", "String(s.name)" }, { "when", "ui.editing" }, { "input", { { "text", true }, { "activate", "key" }, { "value", "s.name" }, { "commit", "({ name: v })" } } } },
+                           { { "text", "String(s.t)" }, { "box", { 0, 0, 40, 20 } }, { "input", { { "text", true }, { "value", "s.t" }, { "commit", "({ t: v })" } } } } } } };
+    Area a(def);
+    a.key(0x09);
+    a.key(0x72);
+    REQUIRE(a.c.editing());
+    a.type("xy");
+    a.key(kReturn);
+    CHECK(a.c.state.value("name", std::string()) == "xy");
+    CHECK(a.c.state.value("t", std::string()) == "cd");
+}
+
+TEST_CASE("editing: with every input hidden, each keeps its place", "[core][multiline]")
+{
+    json def = twoKinds("neither", false);
+    def["layers"][0].erase("boxExpr");
+    def["layers"][0]["box"] = { 0, 0, 40, 20 };
+    Area a(def);
+    a.click(60, 10);
+    REQUIRE(a.c.editing());
+    a.type("xy");
+    a.key(kReturn);
+    CHECK(a.c.state.value("t", std::string()) == "xy");
+}
+
+TEST_CASE("editing: a computed box places an anchored input, as it is drawn", "[core][multiline]")
+{
+    json def = twoKinds("string", false);
+    def["layers"][1]["frame"] = { { "l", 0 }, { "t", 0 }, { "w", 40 }, { "h", 20 } };
+    Area a(def);
+    a.click(10, 10);
+    CHECK_FALSE(a.c.editing());
+    a.click(60, 10);
+    CHECK(a.c.editing());
+}
+
+TEST_CASE("editing: an input whose \"when\" reads a motion is chosen as it is drawn", "[core][multiline]")
+{
+    const auto field = [](const char* member, const char* when, int left) {
+        return json{ { "text", std::string("String(s.") + member + ")" },
+                     { "when", when },
+                     { "box", { left, 0, 40, 20 } },
+                     { "input", { { "text", true }, { "selectAll", true }, { "value", std::string("String(s.") + member + ")" }, { "commit", std::string("({ ") + member + ": v })" } } } };
+    };
+    const json def = { { "size", { 100, 20 } },
+                       { "state", { { "a", "ab" }, { "b", "cd" } } },
+                       { "motions", { { "open", { { "to", "1" }, { "duration", 10 } } } } },
+                       { "layers", json::array({ field("a", "true", 0), field("b", "m.open > 0", 50) }) } };
+    Area a(def);
+    a.click(60, 10);
+    REQUIRE(a.c.editing());
+    a.type("xy");
+    a.key(kReturn);
+    CHECK(a.c.state.value("b", std::string()) == "xy");
+}
+
+TEST_CASE("editing: a computed box of numbers written as text places an input where it is drawn", "[core][multiline]")
+{
+    json def = twoKinds("string", false);
+    def["layers"][1]["boxExpr"] = "['50', 0, 50, 20]";
+    Area a(def);
+    a.click(10, 10);
+    CHECK_FALSE(a.c.editing());
+    a.click(60, 10);
+    CHECK(a.c.editing());
 }

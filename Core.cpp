@@ -1026,7 +1026,10 @@ std::string Core::makeScript(const json& def)
     for (const auto& l : def.value("layers", json::array())) t.addLayer(l);
     src +=
         t.texts + t.edges + t.edgeReads + t.inputs + t.paths + t.opacs + t.boxes + t.svgs + t.propxs + t.motion + "};\n const light = " + t.fn("s, ui", lightSrc) +
-        ";\n return Object.assign({}, b, {"
+        ";\n const shown = (f, s, ui, m) => { try { return !!f(s, ui, m) } catch (e) { return false } };"
+        " const boxed = (f, s, ui, m) => { try { const v = f ? f(s, ui, m) : null; return Array.isArray(v) && v.length === 4 ? v.map(Number) : null } catch (e) { return null } };"
+        " return Object.assign({}, b, {"
+        " __layer(i, s, ui, m) { return { show: shown(when[i], s, ui, m), box: boxed(boxf[i], s, ui, m) } },"
         " __ev(f, s, ui, m) { try { const v = f(s, ui, m || {}); return typeof v === 'boolean' ? (v ? 1 : 0) : (+v || 0) } catch (x) { return 0 } },"
         " __condition(f, s, ui, m) { try { return !!f(s, ui, m || {}) } catch (x) { return false } },"
         " __val(f, s, ui) { try { const v = f(s, ui); return v === undefined ? null : v } catch (x) { return null } },"
@@ -1045,10 +1048,10 @@ std::string Core::makeScript(const json& def)
         " __view(s, ui, m) { m = m || {}; let place = false;"   // (watched as it is read - a function is given all of ui, and only the read says)
         " for (const k of ['rootBox', 'rootSize']) if (ui && k in ui) { const v = ui[k]; Object.defineProperty(ui, k, { get() { place = true; return v }, enumerable: true, configurable: true }) }"
         " return {"
-        " show: when.map(f => { try { return !!f(s, ui, m) } catch (e) { return false } }),"
+        " show: when.map(f => shown(f, s, ui, m)),"
         " path: path.map(f => { try { return f ? String(f(s, ui, m)) : null } catch (e) { return null } }),"
         " svg: svgx.map(f => { try { return f ? String(f(s, ui, m)) : null } catch (e) { return null } }),"
-        " box: boxf.map(f => { try { const v = f ? f(s, ui, m) : null; return Array.isArray(v) && v.length === 4 ? v.map(Number) : null } catch (e) { return null } }),"
+        " box: boxf.map(f => boxed(f, s, ui, m)),"
         " opacity: opac.map(f => { try { return f ? Math.min(1, Math.max(0, +f(s, ui, m) || 0)) : null } catch (e) { return null } }),"
         " text: text.map(f => { try { const v = f(s, ui, m); return Array.isArray(v) ? v.map(x => x == null ? '' : String(x)) : v == null ? '' : String(v) } catch (e) { return '' } }),"
         " props: propx.map(ps => ps.length ? ps.map(([p, f]) => { try { const v = f(s, ui, m); return v === undefined ? null : [p, v] } catch (e) { return null } }).filter(Boolean) : null), place } } }); })()";
@@ -3731,7 +3734,7 @@ json Core::stepMotions(const Node& n, const json& nv)
     for (const auto& [k, spec] : specs.items()) {
         const float to = targets.is_object() && targets.contains(k) && targets[k].is_number() ? targets[k].get<float>() : 0.f;
         auto [it, fresh] = tw.try_emplace(k);
-        m[k] = spec.contains("ease") ? easedMotion(it->second, spec, to, fresh, now_) : specMotion(it->second, spec, to, now_);
+        m[k] = it->second.shown = spec.contains("ease") ? easedMotion(it->second, spec, to, fresh, now_) : specMotion(it->second, spec, to, now_);
     }
     return m;
 }
@@ -4139,21 +4142,42 @@ Core::InputHit Core::inputAt(float x, float y) const
     const Node* n = at(x, y);
     if (!n || !regionOf(*n, x, y).empty()) return {};   // (a named region - a chevron - is not the text)
     if (flag(n->view(), "disabled")) return {};   // (a disabled field: not edited)
+    const InputHit offered = inputOf(*n);
+    if (!offered.n) return {};
     const auto layers = n->def->value("layers", json::array());
+    const bool noneShown = layerHidden(*n, offered.layer);   // (then each has its place, as inputOf says)
     for (size_t i = 0; i < layers.size(); ++i) {
         const json& l = layers[i];
-        if (!l.contains("input") || keyActivated(l)) continue;
-        json b = l.value("box", json::array({ 0, 0, 0, 0 }));
-        if (l.contains("frame")) {   // (anchored: its box from the node's size, as drawn)
-            const json u = { { "w", n->r.w / n->z }, { "h", n->r.h / n->z } };
-            const json& s = n->view();
-            const auto fb = frameBox(l["frame"], n->r.w / n->z, n->r.h / n->z, [&](const json& v) { return const_cast<Core*>(this)->num(v, s, u, 0); });
-            b = json::array({ fb[0], fb[1], fb[2], fb[3] });
-        }
-        const Rect r{ n->r.x + b[0].get<float>() * n->z, n->r.y + b[1].get<float>() * n->z, b[2].get<float>() * n->z, b[3].get<float>() * n->z };
+        if (!l.contains("input") || keyActivated(l) || (!noneShown && layerHidden(*n, i))) continue;
+        const Rect b = inputRect(*n, i);
+        const Rect r{ n->r.x + b.x * n->z, n->r.y + b.y * n->z, b.w * n->z, b.h * n->z };
         if (r.contains(x, y)) return { n, i };
     }
     return {};
+}
+
+// (a box as given: four numbers)
+static bool isBox(const json& b)
+{
+    return b.is_array() && b.size() == 4 && std::all_of(b.begin(), b.end(), [](const json& v) { return v.is_number(); });
+}
+
+// (as drawn: computed by its boxExpr, else anchored by its frame to the node's size, else its box; empty without one)
+Rect Core::inputRect(const Node& n, size_t i) const
+{
+    const json& layer = (*n.def)["layers"][i];
+    json b = layer.value("box", json::array({ 0, 0, 0, 0 }));
+    if (layer.contains("frame")) {
+        const float w = n.r.w / n.z, h = n.r.h / n.z;
+        const json u = { { "w", w }, { "h", h } };
+        const json& s = n.view();
+        const json m = motionsOf(n);
+        const auto fb = frameBox(layer["frame"], w, h, [&](const json& v) { return const_cast<Core*>(this)->num(v, s, u, 0, &m); });
+        b = json::array({ fb[0], fb[1], fb[2], fb[3] });
+    }
+    if (layer.contains("boxExpr"))
+        if (json v = layerNow(n, i).value("box", json()); isBox(v)) b = std::move(v);
+    return { b[0].get<float>(), b[1].get<float>(), b[2].get<float>(), b[3].get<float>() };
 }
 
 // (a mask's groups of digits' places: each run of '_' between its literals, as [start, end))
@@ -5139,14 +5163,24 @@ Core::InputHit Core::editableInputOf(const Node& n) const
     return inputWhere(n, [](const json&) { return true; });
 }
 
-// (its first input layer `takes` accepts; none while it is disabled: a disabled field is not edited, by any way in)
+// (of its input layers `takes` accepts, the first its view shows - a part of several kinds has an input for each, hidden
+// but for its own -, or one with "activate": "key", which may be drawn only once it is asked for; else the first. None
+// while it is disabled: a disabled field is not edited, by any way in)
 Core::InputHit Core::inputWhere(const Node& n, bool (*takes)(const json& layer)) const
 {
     if (flag(n.view(), "disabled")) return {};
     const auto ls = n.def->find("layers");   // (read where it is: no copy of a page's layers each time a press is placed)
-    for (size_t i = 0; ls != n.def->end() && ls->is_array() && i < ls->size(); ++i)
-        if ((*ls)[i].contains("input") && takes((*ls)[i])) return { &n, i };
-    return {};
+    if (ls == n.def->end() || !ls->is_array()) return {};
+    const auto accepted = [&](size_t i) {
+        while (i < ls->size() && !((*ls)[i].contains("input") && takes((*ls)[i]))) ++i;
+        return i;
+    };
+    const size_t first = accepted(0);
+    if (first == ls->size()) return {};
+    if (accepted(first + 1) == ls->size()) return { &n, first };   // (the only one, shown or not: nothing to ask the script)
+    for (size_t i = first; i < ls->size(); i = accepted(i + 1))
+        if (keyActivated((*ls)[i]) || !layerHidden(n, i)) return { &n, i };
+    return { &n, first };
 }
 
 // a free-text input with "live": its text committed at each change (a filter, a search), not only at Enter
@@ -6099,6 +6133,26 @@ static bool hiddenInView(const json& view, size_t layer)
     return layer < show.size() && !shownValue(show[layer]);
 }
 
+// (its motions as last stepped, as a frame's expressions read them)
+json Core::motionsOf(const Node& n) const
+{
+    json m = json::object();
+    if (const auto stepped = tweens_.find(n.path); stepped != tweens_.end())
+        for (const auto& [name, tween] : stepped->second) m[name] = tween.shown;
+    return m;
+}
+
+json Core::layerNow(const Node& n, size_t i) const
+{
+    if (!script_->has(n.scriptKey, "__layer")) return json::object();
+    const json& s = n.path.empty() ? state : n.view();
+    const std::string r = script_->call(n.scriptKey, "__layer", json::array({ i, s, ui(n), motionsOf(n) }).dump());
+    const json now = json::parse(r, nullptr, false);
+    return now.is_object() ? now : json::object();
+}
+
+bool Core::layerHidden(const Node& n, size_t i) const { return (*n.def)["layers"][i].contains("when") && !layerNow(n, i).value("show", true); }
+
 // (its body: a keepable node's picture while its key holds, its live text over it; a live one reused only when planning it
 // again makes the same - no layer the host draws into a run's picture, which a changing run makes again every frame)
 void Core::planBody(NodeEval& e, DrawNode& d, Retained* R, uint64_t hk, bool keepable)
@@ -6635,7 +6689,7 @@ static json givenBox(const json& view, size_t i, const json& l)
     const json& boxes = viewPart(view, "box");
     if (l.contains("boxExpr") && i < boxes.size()) {
         const json& b = boxes[i];
-        if (b.is_array() && b.size() == 4 && std::all_of(b.begin(), b.end(), [](const json& v) { return v.is_number(); })) return b;
+        if (isBox(b)) return b;
     }
     return l.value("box", json());
 }
@@ -8424,8 +8478,7 @@ const Core::PreparedText* Core::selectableText(const Node& n, size_t layer) cons
 {
     const auto layers = n.def->find("layers");
     if (layers == n.def->end() || !layers->is_array() || layer >= layers->size() || !selectableLayer((*layers)[layer]) || ownsInput(n)) return nullptr;
-    const json& l = (*layers)[layer];
-    if (const auto when = l.find("when"); when != l.end() && when->is_string() && !shownValue(valueOf(n, when->get<std::string>()))) return nullptr;
+    if (layerHidden(n, layer)) return nullptr;
     const auto it = paragraphs_.find(wrapKey(n.path, layer));
     return it != paragraphs_.end() && it->second.selectable ? &it->second : nullptr;
 }

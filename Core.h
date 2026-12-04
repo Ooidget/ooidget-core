@@ -425,6 +425,12 @@ protected:
     InputHit inputOf(const Node& n) const;   // (its input a press or a key on it begins - not one with "activate": "key")
     InputHit editableInputOf(const Node& n) const;   // (any input of it: what "$edit" and F2 on the selected option begin)
     InputHit inputWhere(const Node& n, bool (*takes)(const json& layer)) const;
+    Rect inputRect(const Node& n, size_t layer) const;   // (an input layer's box in its part's own units)
+    // (asked outside a frame, as the part is now, by the functions a frame draws it by: a layer's { show, box (its boxExpr's,
+    // else null) }; whether its "when" hides it)
+    json layerNow(const Node& n, size_t layer) const;
+    bool layerHidden(const Node& n, size_t layer) const;
+    json motionsOf(const Node& n) const;
     void editRequested(const Node& n, const json& target);   // (a result's "$edit": true - its input's edit begun)
     const Node* pressTarget(const Node* n) const;   // (what takes a press on n: the first up from it that has a use for one)
     bool ownsInput(const Node& n) const;   // diagnostic distinction: pressTarget's decorative fallback is not a control
@@ -560,6 +566,7 @@ protected:
         float from = 0, to = 0, value = 0;
         double t0 = 0;
         ooidget_ui::motion::State st;
+        float shown = 0;   // (the value last stepped to)
     };
     std::map<std::string, std::map<std::string, Tween>> tweens_;
     json motion_ = json::object();
