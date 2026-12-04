@@ -1,15 +1,12 @@
 #include "ModuleCalls.h"
+#include "ScriptCeiling.h"
 #include <algorithm>
 #include <charconv>
-#include <chrono>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <quickjs.h>
 #include <stdexcept>
-#ifdef __EMSCRIPTEN__
-#include <cstdlib>
-#include <malloc.h>
-#elif defined(_WIN32)
+#if defined(_WIN32)
 #include <windows.h>
 #elif defined(__linux__) || defined(__APPLE__)
 #include <pthread.h>
@@ -22,7 +19,6 @@ namespace {
 // document of megabytes - which must not fail where a smaller one worked.
 constexpr size_t kMemory = size_t{ 512 } << 20;
 constexpr size_t kStack = 256u << 10;   // (inside the smallest thread's: macOS's 512 KB)
-constexpr std::chrono::seconds kDeadline{ 30 };   // (a module that never returns fails rather than hang the app)
 // (a script that recurses deep - a typesetter's, a parser's - gets what its thread has to give, up to this, less a
 // margin for the engine's own frames past its check)
 constexpr size_t kMostStack = size_t{ 4 } << 20;
@@ -51,20 +47,6 @@ size_t stackLeft()
     }
 #endif
     return lowest && at > lowest ? at - lowest : 0;
-}
-
-// QuickJS counts what it holds by the allocator's word on each block's size, which it does not know to ask Emscripten's:
-// there the memory limit would hold for one allocation alone, so the runtime is given an allocator that says
-JSRuntime* newRuntime()
-{
-#ifdef __EMSCRIPTEN__
-    static const JSMallocFunctions functions = { [](void*, size_t n, size_t size) { return std::calloc(n, size); }, [](void*, size_t size) { return std::malloc(size); },
-                                                 [](void*, void* p) { std::free(p); }, [](void*, void* p, size_t size) { return std::realloc(p, size); },
-                                                 [](const void* p) { return malloc_usable_size(const_cast<void*>(p)); } };
-    return JS_NewRuntime2(&functions, nullptr);
-#else
-    return JS_NewRuntime();
-#endif
 }
 
 // the calling thread's stack, as far as a script may use it
@@ -107,11 +89,12 @@ std::string textOf(JSContext* c, JSValueConst v)
 
 struct ModuleCalls::Runtime {
     const std::map<std::string, std::string>& sources;
-    JSRuntime* rt = newRuntime();
+    const std::chrono::milliseconds time;   // (a call's)
+    ScriptCeiling ceiling;
+    JSRuntime* rt = ceiling.newRuntime();
     JSContext* c = nullptr;
-    std::chrono::steady_clock::time_point until;
 
-    explicit Runtime(const std::map<std::string, std::string>& modules) : sources(modules)
+    Runtime(const std::map<std::string, std::string>& modules, std::chrono::milliseconds callTime) : sources(modules), time(callTime)
     {
         if (rt) c = JS_NewContext(rt);   // (the standard built-ins only: no std / os modules, nothing reaches the host)
         if (!c) {
@@ -120,7 +103,7 @@ struct ModuleCalls::Runtime {
         }
         JS_SetMemoryLimit(rt, kMemory);
         JS_SetModuleLoaderFunc(rt, nullptr, &load, this);
-        JS_SetInterruptHandler(rt, [](JSRuntime*, void* self) { return std::chrono::steady_clock::now() > static_cast<Runtime*>(self)->until ? 1 : 0; }, this);
+        JS_SetInterruptHandler(rt, [](JSRuntime*, void* held) { return static_cast<ScriptCeiling*>(held)->passed() ? 1 : 0; }, &ceiling);
     }
     ~Runtime()
     {
@@ -148,12 +131,25 @@ struct ModuleCalls::Runtime {
         return module;
     }
 
+    std::string stopped() const
+    {
+        const auto ms = time.count();
+        return "stopped: it took over " + (ms % 1000 ? std::to_string(ms) + " ms" : std::to_string(ms / 1000) + " s");
+    }
+
+    // thrown when the call was found past its time, though its script caught what stopped it
+    void heldTo(const std::string& name) const
+    {
+        if (ceiling.hit()) throw std::runtime_error(name + ": " + stopped());
+    }
+
     // why a call failed: its memory or time spent said as such (out of memory, QuickJS may have none left for an error
     // to name it: null)
     std::string why(JSValueConst error)
     {
-        if (std::chrono::steady_clock::now() > until) return "stopped: it took over " + std::to_string(kDeadline.count()) + " s";
-        const std::string text = JS_IsNull(error) ? "out of memory" : textOf(c, error);
+        // (what was thrown made text is the script's code too: the time is looked at after it)
+        const std::string text = ceiling.passed() ? std::string() : JS_IsNull(error) ? "out of memory" : textOf(c, error);
+        if (ceiling.passed()) return stopped();
         if (text.find("out of memory") == std::string::npos) return text;
         return "out of memory: the text needs more than the " + std::to_string(kMemory >> 20) + " MB a call has";
     }
@@ -171,12 +167,18 @@ struct ModuleCalls::Runtime {
         return value;
     }
 
+    // what the script left to run later (promises' reactions), run now
+    void runJobs()
+    {
+        JSContext* ran = nullptr;
+        while (JS_ExecutePendingJob(rt, &ran) > 0) {}
+    }
+
     // the module's exports (loaded and evaluated the first time)
     JSValue exports(const std::string& module)
     {
         const Value promise(c, checked(module, JS_LoadModule(c, "", module.c_str())));
-        JSContext* ran = nullptr;
-        while (JS_ExecutePendingJob(rt, &ran) > 0) {}
+        runJobs();
         if (JS_PromiseState(c, promise.v) != JS_PROMISE_FULFILLED) fail(module, JS_PromiseResult(c, promise.v));
         return JS_PromiseResult(c, promise.v);
     }
@@ -184,7 +186,7 @@ struct ModuleCalls::Runtime {
     std::string call(const std::string& module, const std::string& fn, const std::string& argument)
     {
         takeStack(rt);
-        until = std::chrono::steady_clock::now() + kDeadline;
+        ceiling.start(time);
         const std::string name = module + "#" + fn;
         const Value ns(c, exports(module));
         const Value function(c, checked(name, JS_GetPropertyStr(c, ns.v, fn.c_str())));
@@ -193,8 +195,13 @@ struct ModuleCalls::Runtime {
         Value result(c, checked(name, JS_Call(c, function.v, JS_UNDEFINED, 1, const_cast<JSValue*>(&value.v))));
         const Value json(c, checked(name, JS_JSONStringify(c, result.v, JS_UNDEFINED, JS_UNDEFINED)));
         result.reset();   // (the tree let go of before its text is copied)
+        runJobs();   // (on this call's time, not the next one's)
+        heldTo(name);
         if (!JS_IsString(json.v)) throw std::runtime_error(name + " returned no value JSON can hold");
-        return textOf(c, json.v);
+        std::string out = textOf(c, json.v);
+        heldTo(name);
+        ceiling.stop();
+        return out;
     }
 };
 
@@ -209,7 +216,8 @@ JSModuleDef* standIn(JSContext* c, const char* name, void*)
 
 // a runtime for one check, freed with its scope
 struct Compiler {
-    JSRuntime* rt = newRuntime();
+    ScriptCeiling ceiling;   // (never started: nothing of a module runs here)
+    JSRuntime* rt = ceiling.newRuntime();
     JSContext* c = rt ? JS_NewContext(rt) : nullptr;
     Compiler()
     {
@@ -296,7 +304,7 @@ std::optional<ModuleError> checkModule(const std::string& name, const std::strin
     return out;
 }
 
-ModuleCalls::ModuleCalls(const nlohmann::json& bundle)
+ModuleCalls::ModuleCalls(const nlohmann::json& bundle, std::chrono::milliseconds callTime) : ceiling(callTime)
 {
     if (!bundle.is_object()) throw std::invalid_argument("a bundle is a JSON object");
     const auto components = bundle.value("components", nlohmann::json::object());
@@ -308,7 +316,7 @@ ModuleCalls::~ModuleCalls() = default;
 
 std::string ModuleCalls::call(const std::string& module, const std::string& fn, const std::string& argument)
 {
-    if (!runtime) runtime = std::make_unique<Runtime>(sources);
+    if (!runtime) runtime = std::make_unique<Runtime>(sources, ceiling);
     try {
         std::string result = runtime->call(module, fn, argument);
         JS_RunGC(runtime->rt);   // (what the call left in cycles freed now, not kept till the next)

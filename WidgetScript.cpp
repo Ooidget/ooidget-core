@@ -1,5 +1,6 @@
 #include "WidgetScript.h"
 #include "JsonToJs.h"
+#include "ScriptCeiling.h"
 #include "Trace.h"
 #include "ExprTokens.h"
 #include <quickjs.h>
@@ -15,9 +16,28 @@ namespace ooidget_ui {
 
 namespace { std::atomic<unsigned> peak{ 0 }; }
 unsigned Script::peakInterrupts() { return peak.load(std::memory_order_relaxed); }
+bool Script::overBudget() const { return interrupts > kScriptBudget || ceiling_->hit(); }
+void Script::watch()
+{
+    counting = true;
+    ceiling_->start(ceiling);
+}
+void Script::begin()
+{
+    interrupts = 0;
+    lastError.clear();
+    watch();
+}
+bool Script::late()
+{
+    if (!ceiling_->hit()) return false;
+    lastError = kScriptCeilingError;
+    return true;
+}
 void Script::end()
 {
     counting = false;
+    ceiling_->stop();
     unsigned was = peak.load(std::memory_order_relaxed);
     while (interrupts > was && !peak.compare_exchange_weak(was, interrupts, std::memory_order_relaxed)) {}
 }
@@ -169,9 +189,9 @@ std::string trimmed(std::string s)
 }
 }
 
-Script::Script() : strings_(std::make_unique<json_values::LongStrings>())
+Script::Script() : ceiling_(std::make_unique<ooidget::ScriptCeiling>()), strings_(std::make_unique<json_values::LongStrings>())
 {
-    rt = JS_NewRuntime();
+    rt = ceiling_->newRuntime();
     JS_SetMemoryLimit(rt, 32u << 20);
     JS_SetMaxStackSize(rt, 512u << 10);
     JS_SetInterruptHandler(rt, &Script::interrupt, this);
@@ -273,14 +293,19 @@ Script::~Script()
 int Script::interrupt(JSRuntime*, void* self)
 {
     auto* s = static_cast<Script*>(self);
-    return s->counting && ++s->interrupts > kScriptBudget ? 1 : 0;
+    return s->counting && (++s->interrupts > kScriptBudget || s->ceiling_->passed()) ? 1 : 0;
 }
 std::string Script::exception()
 {
-    JSValue e = JS_GetException(ctx);
-    const char* s = JS_ToCString(ctx, e);
-    std::string out = overBudget() ? kScriptBudgetError : s ? s : "error";
+    const JSValue e = JS_GetException(ctx);
+    // (what was thrown made text is the script's code too: on the call's budget and time, or on its own outside a call)
+    const bool outside = !counting;
+    if (outside) watch();
+    const char* s = overBudget() ? nullptr : JS_ToCString(ctx, e);
+    const std::string out = interrupts > kScriptBudget ? kScriptBudgetError : ceiling_->hit() ? kScriptCeilingError : s ? s : "error";
     if (s) JS_FreeCString(ctx, s);
+    else JS_FreeValue(ctx, JS_GetException(ctx));   // (what making it text threw)
+    if (outside) end();
     JS_FreeValue(ctx, e);
     return out;
 }
@@ -304,9 +329,11 @@ bool Script::load(const std::string& key, const std::string& source)
     const std::string wrapped = "(" + source + "\n)";
     begin();
     JSValue v = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), key.c_str(), JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) lastError = exception();
     end();
-    if (JS_IsException(v)) {
-        lastError = exception();
+    if (JS_IsException(v)) return false;
+    if (late()) {
+        JS_FreeValue(ctx, v);
         return false;
     }
     if (!JS_IsObject(v)) {
@@ -533,9 +560,11 @@ uint64_t Script::heldFunction(const std::string& params, const std::string& src)
             functions.clear();
         }
         const std::string text = function(params, src);
+        begin();   // (a source that closes its function's parentheses runs here)
         const JSValue f = JS_Eval(ctx, text.c_str(), text.size(), "<expression>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(f)) lastError = exception();
+        end();
         if (!JS_IsFunction(ctx, f)) {
-            if (JS_IsException(f)) lastError = exception();
             JS_FreeValue(ctx, f);
             return 0;
         }
@@ -588,15 +617,17 @@ std::string Script::invoke(const std::string& key, const char* fn, uint64_t firs
     JS_FreeValue(ctx, args);
     JS_FreeValue(ctx, f);
     if (JS_IsException(r)) {
-        end();
         lastError = exception();
+        end();
         return {};
     }
     JSValue s = JS_JSONStringify(ctx, r, JS_UNDEFINED, JS_UNDEFINED);   // (a toJSON is script too: still on its budget)
+    if (JS_IsException(s)) lastError = exception();
     end();
     JS_FreeValue(ctx, r);
-    if (JS_IsException(s)) {
-        lastError = exception();
+    if (JS_IsException(s)) return {};
+    if (late()) {
+        JS_FreeValue(ctx, s);
         return {};
     }
     std::string out = stringText(ctx, s);
@@ -636,13 +667,17 @@ bool Script::callEdges(const std::string& key, int index, const std::vector<doub
     JS_FreeValue(ctx, rest);
     JS_FreeValue(ctx, f);
     if (JS_IsException(r)) {
-        end();
         lastError = exception();
+        end();
         return false;
     }
     JSValue d = JS_GetPropertyStr(ctx, r, "d"), read = JS_GetPropertyStr(ctx, r, "deps");
     JSValue s = JS_JSONStringify(ctx, read, JS_UNDEFINED, JS_UNDEFINED);
     end();
+    if (late()) {
+        for (const JSValue v : { s, read, d, r }) JS_FreeValue(ctx, v);
+        return false;
+    }
     int64_t n = 0;
     JS_GetLength(ctx, d, &n);
     out.assign((size_t)std::max<int64_t>(n, 0), 0.0);

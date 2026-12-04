@@ -7,6 +7,7 @@
 // A script is one JS expression evaluating to an object of functions, e.g.
 //   ({ view(v, w) { return [{ model: "knob_pointer", angle: -148 + 296 * v }] },
 //      drag(v, dx, dy, w) { return Math.min(1, Math.max(0, v - dy / 200)) } })
+#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -20,6 +21,8 @@
 struct JSRuntime;
 struct JSContext;
 
+namespace ooidget { class ScriptCeiling; }
+
 namespace ooidget_ui {
 
 namespace json_values { class LongStrings; }
@@ -28,6 +31,12 @@ namespace json_values { class LongStrings; }
 // stops at the same place on every platform and however busy the machine. Past it: stopped, uncatchably, with this error.
 inline constexpr unsigned kScriptBudget = 3500;
 inline constexpr const char* kScriptBudgetError = "script budget exceeded";
+// And its time, for what the count does not bound: a loop that fills large arrays comes to the budget's end only after
+// hours (ScriptCeiling.h). Past it: stopped, with this error. Neither holds a getter, setter or proxy a script puts where
+// the host itself reads or writes (a function's lookup, has, setGlobal). Far past what a call within its budget takes (most
+// measured, objects made all the way to the budget: 0.8 s in a release build, 3.3 s in a debug one).
+inline constexpr std::chrono::seconds kScriptCeiling{ 10 };
+inline constexpr const char* kScriptCeilingError = "script time exceeded";
 
 class Script {
 public:
@@ -70,13 +79,14 @@ public:
         int line = 0, column = 0;
     };
     Problem check(const std::string& source);
-    bool overBudget() const { return interrupts > kScriptBudget; }
+    bool overBudget() const;   // (the last call past its budget or its time)
     unsigned lastInterrupts() const { return interrupts; }
     static unsigned peakInterrupts();   // (the most any call in this process has used, for calibrating)
     // measure(text, size, family, weight) in a script: the text's width in px, as the host lays it out (a check box's focus
     // rect round its label) at that CSS weight (0, or none given: the face's regular) - the host's to answer; unset, an
     // estimate
     std::function<double(const std::string& text, double size, const std::string& family, int weight)> measure;
+    std::chrono::milliseconds ceiling = kScriptCeiling;   // (a call's time: a test's is shorter)
     // capHeight(size, family): the face's cap height in px (text centred optically: its caps in a row's middle, a menu's
     // labels) - the host's to answer; unset, an estimate (0.7 em)
     std::function<double(double size, const std::string& family)> capHeight;
@@ -87,6 +97,7 @@ public:
     void declareExtensions(const std::vector<std::string>& names);
 
 private:
+    std::unique_ptr<ooidget::ScriptCeiling> ceiling_;   // (the runtime's: it outlives rt)
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
     std::unordered_map<std::string, uint64_t> objects;   // key -> its object (a JSValue, held)
@@ -94,13 +105,10 @@ private:
     std::unique_ptr<json_values::LongStrings> strings_;   // (the long strings handed to calls lately, as ctx holds them)
     bool counting = false;   // (a call running: its interrupts count)
     unsigned interrupts = 0;
-    void begin()
-    {
-        interrupts = 0;
-        counting = true;
-        lastError.clear();
-    }
+    void begin();   // (script about to run: counted and timed afresh, until end)
+    void watch();   // (counted and timed from here)
     void end();
+    bool late();   // (the call found past its time, though it may have returned: lastError says so)
     static int interrupt(JSRuntime*, void* self);
     std::string exception();
     uint64_t heldFunction(const std::string& params, const std::string& src);   // (callWith's function compiled, kept; 0: it does not compile, lastError why)

@@ -2,6 +2,7 @@
 // web's alike: ECMAScript modules in a QuickJS of their own, apart from the components' - without their globals (measure,
 // token) or any I/O - and with limits for whole documents.
 #pragma once
+#include <chrono>
 #include <map>
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
@@ -23,10 +24,14 @@ struct ModuleError {
 // module is loaded). Empty: it compiles. Thrown: no runtime. Thread safe (a runtime of its own a call).
 std::optional<ModuleError> checkModule(const std::string& name, const std::string& source);
 
+// A call's time (ScriptCeiling.h): a module that never returns fails rather than hang the app.
+inline constexpr std::chrono::seconds kModuleCeiling{ 30 };
+
 class ModuleCalls {
 public:
-    // bundle: a document's JSON (its components' "module" members are the modules). Thrown: not an object.
-    explicit ModuleCalls(const nlohmann::json& bundle);
+    // bundle: a document's JSON (its components' "module" members are the modules). ceiling: a call's time, a test's
+    // shorter. Thrown: not an object.
+    explicit ModuleCalls(const nlohmann::json& bundle, std::chrono::milliseconds ceiling = kModuleCeiling);
     ~ModuleCalls();
     // module's export fn called with the argument (JSON text): its result as JSON text. Thrown: no such module or
     // function, an argument that is not JSON, or a call that failed (the script's error, its memory or time spent).
@@ -36,6 +41,7 @@ public:
 private:
     struct Runtime;
     std::map<std::string, std::string> sources;   // (module name -> source; unchanged after construction)
+    const std::chrono::milliseconds ceiling;
     std::unique_ptr<Runtime> runtime;   // (made by the first call; the modules evaluated in it stay for the next)
 };
 
