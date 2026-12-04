@@ -104,14 +104,16 @@ TEST_CASE("text: a given break right after a soft hyphen ends its line at a hyph
     o.justify = true;
     // (units: "ab" 0-1, a soft hyphen 2, "cd" 3-4: the start 3 follows the soft hyphen)
     o.starts = { 3 };
-    Laid l = layOut({ { "ab\xC2\xADcd", kEven } }, 1000, o);
+    Laid l = layOut({ { "ab" + kShy + "cd", kEven } }, 1000, o);
     REQUIRE(l.lines.size() == 2);
     CHECK(l.lines[0].ending == End::Hyphen);
     CHECK_THAT(l.lines[0].width, WithinAbs(30, 1e-4));   // ("ab" and the hyphen: 10 each)
     CHECK(l.lines[1].ending == End::Paragraph);
-    // (a start elsewhere in the word: no hyphen)
-    o.starts = { 4 };
-    CHECK(layOut({ { "abc\xC2\xADde", kEven } }, 1000, o).lines[0].ending == End::Word);
+    // (a start elsewhere in the word - before the soft hyphen, or a unit past it -: no hyphen)
+    for (const uint32_t elsewhere : { 2u, 4u }) {
+        o.starts = { elsewhere };
+        CHECK(layOut({ { "ab" + kShy + "cd", kEven } }, 1000, o).lines[0].ending == End::Word);
+    }
 }
 
 TEST_CASE("text: a Knuth-Plass paragraph breaks where total fit puts its lines, not first fit", "[text]")

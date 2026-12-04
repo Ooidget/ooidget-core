@@ -303,39 +303,45 @@ std::vector<Line> TotalFit::chain(uint32_t last) const
     return lines;
 }
 
+// (the break at a soft hyphen whose next line starts at unit `to`; none: null)
+const Break* hyphenInto(const Paragraph& p, uint32_t to)
+{
+    const auto it = std::find_if(p.breaks.begin(), p.breaks.end(), [&](const Break& b) { return b.kind == Kind::Hyphen && b.next == to; });
+    return it == p.breaks.end() ? nullptr : &*it;
+}
+
+// (the given line of units [from, to), the spaces at its end hanging past it; a start right after a soft hyphen ends it at
+// a hyphen, shown and counted in its width as at any break there)
+Line givenLine(const Paragraph& p, uint32_t from, uint32_t to, bool last)
+{
+    uint32_t end = to;
+    while (end > from && breakingSpace(p.glyphs[end - 1])) --end;
+    Line l{ 0, from, end, to, end > from ? p.right(end) - p.origin(from) : 0, 0, 0, 0, last ? End::Paragraph : end < to ? End::Space : End::Word };
+    if (const Break* hyphen = !last && end == to ? hyphenInto(p, to) : nullptr) {
+        l.width += hyphen->hyphen;
+        l.ending = End::Hyphen;
+    }
+    for (uint32_t k = from; k < end; ++k)
+        if (breakingSpace(p.glyphs[k])) {
+            ++l.spaces;
+            l.glue += p.glyphs[k].advance;
+        }
+    return l;
+}
+
 // Given: a line from each start to the next - the spaces before a start hanging past its line, as at any space break; a
 // start inside a word breaks it there. Starts outside the paragraph, or not after the one before, are passed over
 std::vector<Line> given(const Paragraph& p, const std::vector<uint32_t>& starts)
 {
     const auto n = (uint32_t)p.glyphs.size();
     std::vector<Line> lines;
-    // (a start right after a soft hyphen ends its line at a hyphen, shown and counted in the line's width as at any break there)
-    const auto hyphenAt = [&](uint32_t to) {
-        return std::find_if(p.breaks.begin(), p.breaks.end(), [&](const Break& b) { return b.kind == Kind::Hyphen && b.next == to; });
-    };
-    const auto add = [&](uint32_t from, uint32_t to, bool last) {
-        uint32_t end = to;
-        while (end > from && breakingSpace(p.glyphs[end - 1])) --end;
-        const auto hyphen = !last && end == to ? hyphenAt(to) : p.breaks.end();
-        Line l{ 0, from, end, to, end > from ? p.right(end) - p.origin(from) : 0, 0, 0, 0, last ? End::Paragraph : end < to ? End::Space : End::Word };
-        if (hyphen != p.breaks.end()) {
-            l.width += hyphen->hyphen;
-            l.ending = End::Hyphen;
-        }
-        for (uint32_t k = from; k < end; ++k)
-            if (breakingSpace(p.glyphs[k])) {
-                ++l.spaces;
-                l.glue += p.glyphs[k].advance;
-            }
-        lines.push_back(l);
-    };
     uint32_t from = 0;
     for (const uint32_t s : starts) {
         if (s <= from || s >= n || p.glyphs[s].inner) continue;   // (none inside a box: it is one unit)
-        add(from, s, false);
+        lines.push_back(givenLine(p, from, s, false));
         from = s;
     }
-    add(from, n, true);
+    lines.push_back(givenLine(p, from, n, true));
     return lines;
 }
 
