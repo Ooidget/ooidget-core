@@ -3,13 +3,13 @@
 # the last one here is the one that counts.
 version = 1
 SPDX-PackageName = "Ooidget core (ooidget-core)"
-SPDX-PackageSupplier = "da-z"
+SPDX-PackageSupplier = "Ooidget Contributors"
 
 # Ours: everything without a header of its own.
 [[annotations]]
 path = "**"
 precedence = "closest"
-SPDX-FileCopyrightText = "2026 da-z"
+SPDX-FileCopyrightText = "2026 Ooidget Contributors"
 SPDX-License-Identifier = "MIT"
 
 # The excerpts of QuickJS's source the atom patch matches and replaces (quickjs-ng, MIT).
@@ -17,7 +17,7 @@ SPDX-License-Identifier = "MIT"
 path = "quickjs-atom-patch.json"
 precedence = "override"
 SPDX-FileCopyrightText = ["2017-2024 Fabrice Bellard", "2017-2024 Charlie Gordon", "2023-2025 the quickjs-ng contributors",
-                          "2026 da-z"]
+                          "2026 Ooidget Contributors"]
 SPDX-License-Identifier = "MIT"
 
 # Inter 4.1, the tests' font: SIL Open Font License 1.1.

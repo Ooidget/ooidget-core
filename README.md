@@ -52,6 +52,6 @@ No personal data in the tree: `perl tools/check-personal-data.pl` fails on a mai
 
 ## Licence
 
-MIT (`LICENSE`), copyright (c) 2026 da-z, the plugin interface included, so that a plugin of any licence can be built
+MIT (`LICENSE`), copyright (c) 2026 Ooidget Contributors, the plugin interface included, so that a plugin of any licence can be built
 against it. The QuickJS excerpts in `quickjs-atom-patch.json` (MIT) and the tests' Inter (OFL-1.1) are third-party:
 `THIRD-PARTY.md`, `REUSE.toml`, `LICENSES/`.

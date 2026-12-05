@@ -1,6 +1,6 @@
 # Third-party material: Ooidget core
 
-Everything first-party here is MIT (`LICENSE`), copyright (c) 2026 da-z. What follows is not, or not only: it keeps
+Everything first-party here is MIT (`LICENSE`), copyright (c) 2026 Ooidget Contributors. What follows is not, or not only: it keeps
 its own licence. `REUSE.toml` says which file is under which, `LICENSES/` holds the texts.
 
 | What | Where | Copyright | Licence |

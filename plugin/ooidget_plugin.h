@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
-   Copyright (c) 2026 da-z
+   Copyright (c) 2026 Ooidget Contributors
 
    ooidget_plugin.h - the plugin ABI of the Ooidget reference implementation: a plain C contract, the same for a native
    shared library and for a WebAssembly module. A plugin implements extensions (the spec's Extensions page): it declares
