@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
-   Copyright (c) 2026 The OoidOS Contributors
+   Copyright (c) 2026 da-z
 
    ooidget_plugin_wasm.c - linked into a plugin built as its own WebAssembly module (wasm/build-plugin.mjs), so that the
    same plugin source runs on the web through the same contract. The host's tables (OoHost, OoRegistry, OoPoints) are

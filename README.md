@@ -52,6 +52,6 @@ No personal data in the tree: `perl tools/check-personal-data.pl` fails on a mai
 
 ## Licence
 
-Apache-2.0 (`LICENSE`, `NOTICE`), copyright The OoidOS Contributors. The plugin interface (`plugin/ooidget_plugin.h`,
-`ooidget_plugin.hpp`, `ooidget_plugin_wasm.c`) is MIT, so that a plugin of any licence can be built against it. The
-QuickJS excerpts in `quickjs-atom-patch.json` are MIT and the tests' Inter OFL-1.1 (`REUSE.toml`, `LICENSES/`).
+MIT (`LICENSE`), copyright (c) 2026 da-z, the plugin interface included, so that a plugin of any licence can be built
+against it. The QuickJS excerpts in `quickjs-atom-patch.json` (MIT) and the tests' Inter (OFL-1.1) are third-party:
+`THIRD-PARTY.md`, `REUSE.toml`, `LICENSES/`.

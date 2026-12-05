@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 The OoidOS Contributors
+// Copyright (c) 2026 da-z
 //
 // ooidget_plugin.hpp - a C++ convenience over ooidget_plugin.h, header-only: what a plugin registers given as lambdas over
 // JSON values, the C callbacks and buffers handled here. Only the C contract crosses the boundary, so a plugin built with

@@ -1,12 +1,11 @@
 /* SPDX-License-Identifier: MIT
-   Copyright (c) 2026 The OoidOS Contributors
+   Copyright (c) 2026 da-z
 
    ooidget_plugin.h - the plugin ABI of the Ooidget reference implementation: a plain C contract, the same for a native
    shared library and for a WebAssembly module. A plugin implements extensions (the spec's Extensions page): it declares
    them with their versions and dependencies, and registers what they add through the registry the host passes it.
 
-   This header is MIT licensed, so that a plugin of any licence can be built against it. The runtime is Apache-2.0,
-   which asks nothing of a plugin loaded through this interface.
+   This header and the runtime are MIT licensed, so that a plugin of any licence can be built against them.
 
    Rules for both sides:
    - Versions. OO_PLUGIN_ABI_MAJOR changes break; within a major, structs and tables only grow at their end. Every struct
