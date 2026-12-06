@@ -10,8 +10,9 @@ how the repositories fit together.
    `ctest --test-dir build --output-on-failure`, with [ooidget-spec](https://github.com/Ooidget/ooidget-spec) checked out
    beside this repository so the conformance cases run. Also `node --test "tools/*.test.mjs"` and `perl tools/check-personal-data.pl`.
 2. Add or update a test with the change; a bug fix comes with a test that fails without it.
-3. Format C++ with `clang-format -i --style=file <files>` (the format check fails otherwise). JavaScript follows the code
-   around it (no semicolons, single quotes; `.prettierrc` records it).
+3. Format C++ with clang-format **23.1.5** exactly (`python3 -m pip install clang-format==23.1.5`), as `clang-format -i --style=file <files>`:
+   other versions format some code differently and the format check fails (`ooidget_core_format_check` says so). CI installs
+   that version. JavaScript has no formatter check: it follows the code around it (no semicolons, single quotes).
 4. Keep functions within cyclomatic complexity 15 and 150 lines (lizard). The complexity checks are ratchets
    (`tests/complexity.baseline`, `tests/complexity-js.baseline`): never raise a baseline; split the function, and lower the
    baseline when you do. The JavaScript baseline holds 13 functions that are over the limit today and wait to be split.
@@ -21,6 +22,28 @@ how the repositories fit together.
 
 Changes to what the specification requires start in [ooidget-spec](https://github.com/Ooidget/ooidget-spec); this
 repository implements it.
+
+## Pinned dependencies
+
+`CMakeLists.txt` fetches nlohmann/json, HarfBuzz, QuickJS and Catch2 at a commit (`GIT_TAG <sha>`, the release it is in a
+comment beside it). To move one, take the commit of the new release (`git ls-remote <url> refs/tags/<tag>^{}`, the `^{}` form
+for an annotated tag) and change the sha and the comment together.
+
+## Legacy identifiers
+
+Some public names still say "editor" from when the first host was an authoring tool. They are part of the plugin and C ABI
+and of the extension registry, so they keep their spelling; comments and documentation say "authoring tool" or "host"
+instead. Do not rename them without a version bump of the interface they are in.
+
+| Identifier | Where |
+|---|---|
+| `OO_CAP_EDITOR` | `plugin/ooidget_plugin.h` capability bit (`OO_CAP.EDITOR` in `wasm/plugins.mjs`) |
+| `OoRegistry::editor`, `Registry::editor()` (C++ wrapper) | the plugin registry's callback for tools, panels and kinds (`plugin/ooidget_plugin.h`, `.hpp`, `ooidget_plugin_wasm.c`) |
+| `Plugins::editor()` | `plugin/Plugins.h`, what extensions registered through it |
+| `OOIDGET_EDITOR_RUNTIME` | environment variable of `wasm/tests/mount.test.mjs` |
+| `test_bake`, `test_solid`, `TEST_BAKE` | the test plugins under `tests/plugins/` and their CMake targets |
+| `ooidget_ui*`, `OOIDGET_UI_*` | the old product's names, still read by `wasm/tests/mount.test.mjs` |
+| the `editor` runtime name | `--runtime editor`, `--runtimes ...,editor`, `INPUT_REF=editor`, `/editor-runtime/` in `wasm/tests/` |
 
 ## No personal data in the tree
 

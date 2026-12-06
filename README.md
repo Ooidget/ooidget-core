@@ -7,8 +7,10 @@ as WebAssembly, and through a C API from any language that calls C.
 
 ## Where it fits
 
-ooidget-core is the engine; the other repositories are the specification, the hosts that draw its draw list, and the
-bindings. [ARCHITECTURE.md](https://github.com/Ooidget/ooidget-spec/blob/main/ARCHITECTURE.md) (in ooidget-spec) lays
+ooidget-core is the reuse base: the implementation the other repositories build on (hosts link it; the web runtime ships
+it as WebAssembly). It is not the definition of Ooidget: the specification's prose, published at <https://ooidget.org/spec>,
+is normative, and where the core differs from it the core is wrong. The other repositories are the specification's
+conformance cases and registry, the hosts that draw the core's draw list, and the bindings. [ARCHITECTURE.md](https://github.com/Ooidget/ooidget-spec/blob/main/ARCHITECTURE.md) (in ooidget-spec) lays
 out the roles, the dependency graph, the checkout layout and the build order. In short: the spec's text and conformance
 cases are in [ooidget-spec](https://github.com/Ooidget/ooidget-spec); native hosts (canvas, widgets, app host) build on
 this repository and the web runtime builds on its WebAssembly output.
@@ -34,7 +36,7 @@ Documentation: [docs/README.md](docs/README.md).
 | Build | CMake 3.22 or newer and a generator (Ninja or Make) | the same | CMake 3.22 or newer (the Visual Studio generator) |
 | Tools | `git` and network access: CMake fetches nlohmann/json, HarfBuzz, QuickJS and Catch2 on the first configure | the same | the same |
 
-For the checks CTest runs besides the tests: `clang-format` (the one that wrote the tracked files: a different major version may reformat them) and [`lizard`](https://pypi.org/project/lizard/)
+For the checks CTest runs besides the tests: `clang-format` 23.1.5 exactly (`pip install clang-format==23.1.5`; a different version may reformat the tracked files) and [`lizard`](https://pypi.org/project/lizard/)
 (`pip install lizard`); for the embedding example in Python, Python 3. Optional: Node.js (a current release) for `tools/` and
 `wasm/` (below).
 

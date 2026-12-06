@@ -8,7 +8,7 @@ the project follows [Semantic Versioning](https://semver.org/) (before 1.0.0, an
 ### Added
 - Continuous integration (Linux and Windows): configure, build, `ctest`, the Node tests.
 - `README.md` requirements and build steps for Linux, macOS and Windows; `docs/README.md` as the documentation index;
-  `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, `.editorconfig`, `.prettierrc`.
+  `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, `.editorconfig`.
 - Thread rules in `include/ooidget.h` and `Core.h`.
 - A complexity check for the JavaScript (`ooidget_core_complexity-js_check`, baseline 13).
 - The embedding examples run as CTest tests (`ooidget_embed_c`, `ooidget_embed_python`).

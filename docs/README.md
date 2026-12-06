@@ -1,7 +1,7 @@
 # ooidget-core documentation
 
-How the core does what the specification asks. The specification itself, and the conformance cases, are in
-[ooidget-spec](https://github.com/Ooidget/ooidget-spec); how the repositories fit together is in its
+How the core does what the specification asks. The specification's prose (normative, <https://ooidget.org/spec>) is the
+authority, not these pages; its conformance cases are in [ooidget-spec](https://github.com/Ooidget/ooidget-spec); how the repositories fit together is in its
 [ARCHITECTURE.md](https://github.com/Ooidget/ooidget-spec/blob/main/ARCHITECTURE.md). The build and test steps are in the
 [README](../README.md).
 
