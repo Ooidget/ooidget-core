@@ -34,7 +34,10 @@ struct ShapeOp {
     bool hairline = false;   // (its layer's snap: its strokes on the device's pixels, Snap.h - not turned)
 };
 // Text in its box. Right alignment is placed by whoever draws it, from the text's own width; its line box (a wrapped text's
-// lines) at the top, the middle or the bottom of the box, as valign says; the whole drawn at its opacity.
+// lines) at the top, the middle or the bottom of the box, as valign says; the whole drawn at its opacity. One line is laid
+// out whole (shaped, kerned) and starts at the box's left, centred at its natural width (TextMeasure::stops' last), or ends
+// at the box's right - from the left when it does not fit, unless clipped: an edited text layer's caret is placed by that
+// (the RunsOp of fills under it, Core::textEditMarks; none for a wrapped one).
 struct TextOp {
     Rect box;
     std::wstring text;

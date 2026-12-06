@@ -3849,6 +3849,312 @@ TEST_CASE("core: clipped formatted inputs keep their caret visible without trunc
     CHECK(c.state["t"] == "Xabcdefghijklmnopqrstuvwxyz1234");
 }
 
+// A layout with kerning, as a renderer's whole line has it: each letter's advance, and a pair's kerning on the first's
+// advance - "AV" closer than A's and V's advances alone. Its ink edges are not its advances, so a caret placed by ink
+// shows. Text inputs on text layers are placed by its stops (TextMeasure::stops), as their text op is drawn; each call
+// counted, so a frame's cost shows.
+namespace {
+struct Kerned final : ooidget::TextMeasure {
+    static float advance(wchar_t c) { return c == L'A' ? 9 : c == L'V' ? 8 : c == L'T' ? 7 : c == L'R' ? 8 : c == L' ' ? 3 : 6; }
+    static float kern(wchar_t a, wchar_t b)
+    {
+        const std::wstring p{ a, b };
+        return p == L"AV" || p == L"VA" ? -2.f : p == L"AT" || p == L"TA" ? -1.f : 0.f;
+    }
+    void style(const json*) override {}
+    void family(const std::string&) override {}
+    Line line(float, bool) override { return { 12, 16, 9, 4 }; }
+    Ink ink(std::wstring_view g, float, bool) override { return { 1, advance(g[0]) - 2, advance(g[0]) }; }
+    std::vector<float> stops(std::wstring_view s, float, bool) override
+    {
+        ++stopsCalls;
+        std::vector<float> at(s.size() + 1, 0.f);
+        for (size_t k = 0; k < s.size(); ++k) at[k + 1] = at[k] + advance(s[k]) + (k + 1 < s.size() ? kern(s[k], s[k + 1]) : 0);
+        return at;
+    }
+    // (where character k of s starts, and the line's width)
+    float x(std::wstring_view s, size_t k) { return Kerned::stops(s, 13, false)[k]; }
+    float width(std::wstring_view s) { return x(s, s.size()); }
+    int stopsCalls = 0;
+};
+// (a text-layer input's def: its text "s.t", in [10, 0, 200, 20], as `extra` adds to its layer - "align", "wrap")
+json textInputDef(const std::string& extra, bool input = true)
+{
+    return json::parse(R"J({"size":[220,20],"focusable":true,"state":{"t":"AVATAR"},"layers":[{"text":"s.t","box":[10,0,200,20],"size":13,"color":"#123456")J" + extra +
+                       (input ? R"J(,"input":{"text":true,"live":true,"value":"s.t","commit":"({ t: v })"}}]})J" : "}]}"));
+}
+// (a frame's ops of the one root: its body's and its text's)
+std::vector<ooidget::DrawOp> opsOf(const ooidget::Frame& frame)
+{
+    std::vector<ooidget::DrawOp> out;
+    for (const auto& node : frame.roots)
+        for (const auto* ss : { node.body ? &*node.body : nullptr, &node.text })
+            if (ss)
+                for (const auto& segment : *ss)
+                    if (segment.ops) out.insert(out.end(), segment.ops->begin(), segment.ops->end());
+    return out;
+}
+template <class Op> std::vector<Op> opsAs(const ooidget::Frame& frame)
+{
+    std::vector<Op> out;
+    for (const auto& op : opsOf(frame))
+        if (const auto* o = std::get_if<Op>(&op.as)) out.push_back(*o);
+    return out;
+}
+void useKerned(Core& c, Kerned& m)
+{
+    c.measure = &m;
+    c.fillArea = true;
+    c.retain = false;
+}
+}
+
+// Unfocused, a text layer's single-line input is drawn as the text it shows: the same draw list as the layer without its
+// input - one text op, laid out whole by the renderer -, a wrapped one wrapped
+TEST_CASE("core: an unfocused text-layer input draws as its text", "[core][caret]")
+{
+    Kerned m;
+    for (const std::string extra : { std::string(), std::string(R"(,"wrap":true)"), std::string(R"(,"align":"right","valign":"bottom")") }) {
+        Core a, b;
+        useKerned(a, m);
+        useKerned(b, m);
+        const auto withInput = a.frame(textInputDef(extra), { 0, 0, 220, 20 }, none, 1, 1, 0);
+        const auto without = b.frame(textInputDef(extra, false), { 0, 0, 220, 20 }, none, 1, 1, 0);
+        CHECK(ooidget::toJson(withInput).dump() == ooidget::toJson(without).dump());
+        const auto texts = opsAs<ooidget::TextOp>(withInput);
+        REQUIRE(texts.size() == 1);
+        CHECK(texts[0].text == L"AVATAR");
+        CHECK(texts[0].wrap == (extra.find("wrap") != std::string::npos));
+        CHECK(opsAs<ooidget::RunsOp>(withInput).empty());
+    }
+}
+
+// Edited, it stays the same text op (nothing moves as the edit begins), its caret and selection under it where the
+// renderer's whole line places each character: a click in the middle puts the caret between the characters there, the
+// kerning of the pair either side in its place
+TEST_CASE("core: an edited text-layer input's caret and selection follow its whole line", "[core][caret]")
+{
+    Kerned m;
+    Core c;
+    useKerned(c, m);
+    const json def = textInputDef("");
+    const auto before = opsAs<ooidget::TextOp>(c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0));
+    // (character k's place: the line's width less its tail's - "AV|ATAR" at 9 - 2 + 8 - 2 = 13 from the text's left: the
+    //  first two's widths alone, 15, would miss the V-A kerning; their ink, 17 by advance, misses both)
+    const std::wstring text = L"AVATAR";
+    const auto place = [&](size_t k) { return 10 + m.x(text, k); };
+    REQUIRE(place(2) == Catch::Approx(23));
+    c.pointerDown(place(2) + 1, 10, 1);
+    c.pointerUp(place(2) + 1, 10, 2);
+    REQUIRE(c.editing());
+    auto frame = c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+    REQUIRE(c.editState());
+    CHECK(c.editState()->caret == 2);
+    const auto texts = opsAs<ooidget::TextOp>(frame);
+    REQUIRE(texts.size() == 1);
+    REQUIRE(before.size() == 1);
+    CHECK(texts[0].text == before[0].text);
+    CHECK(texts[0].box.x == before[0].box.x);
+    CHECK(texts[0].box.w == before[0].box.w);
+    CHECK(texts[0].size == before[0].size);
+    auto marks = opsAs<ooidget::RunsOp>(frame);
+    REQUIRE(marks.size() == 1);
+    CHECK(marks[0].glyphs.empty());
+    REQUIRE(marks[0].fills.size() == 1);
+    const auto caret = marks[0].fills[0].r;
+    CHECK(caret.x + caret.w / 2 == Catch::Approx(place(2)));
+    CHECK(caret.y == Catch::Approx(2));   // (the 16-high line centred in the 20-high box)
+    CHECK(caret.h == Catch::Approx(16));
+    CHECK(marks[0].fills[0].rgb == 0x123456u);   // (the text's colour: no caret colour given)
+    // a selection, to the end: from the caret's place to the line's end, in the selection colour
+    c.key(0x23, true, false, false, 4);   // (Shift+End)
+    marks = opsAs<ooidget::RunsOp>(c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 4));
+    REQUIRE(marks.size() == 1);
+    REQUIRE(marks[0].fills.size() == 1);
+    CHECK(marks[0].fills[0].r.x == Catch::Approx(place(2)));
+    CHECK(marks[0].fills[0].r.x + marks[0].fills[0].r.w == Catch::Approx(place(6)));
+    CHECK(marks[0].fills[0].rgb == 0x3d7bd9u);
+    // typed over: the text op shows the edit's text, the caret after it
+    c.character(L'X', 5);
+    frame = c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 5);
+    CHECK(opsAs<ooidget::TextOp>(frame).at(0).text == L"AVX");
+    marks = opsAs<ooidget::RunsOp>(frame);
+    REQUIRE(marks.size() == 1);
+    REQUIRE(marks[0].fills.size() == 1);
+    CHECK(marks[0].fills[0].r.x + marks[0].fills[0].r.w / 2 == Catch::Approx(10 + m.width(L"AVX")));
+}
+
+// Its line placed as the renderer aligns it: centred at its whole width, or ending at the box's right
+TEST_CASE("core: an edited text-layer input's caret follows its alignment", "[core][caret]")
+{
+    Kerned m;
+    const float width = m.width(L"AVATAR");   // (44: 49 by advances, less the four kerned pairs)
+    REQUIRE(width == Catch::Approx(44));
+    for (const auto& [align, start] : { std::pair{ std::string("center"), 10 + (200 - width) / 2 }, std::pair{ std::string("right"), 210 - width } }) {
+        Core c;
+        useKerned(c, m);
+        const json def = textInputDef(R"(,"align":")" + align + "\"");
+        c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+        c.pointerDown(start - 3, 10, 1);   // (before the text: its first place)
+        c.pointerUp(start - 3, 10, 2);
+        REQUIRE(c.editing());
+        const auto marks = opsAs<ooidget::RunsOp>(c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3));
+        REQUIRE(marks.size() == 1);
+        REQUIRE(marks[0].fills.size() == 1);
+        CHECK(marks[0].fills[0].r.x + marks[0].fills[0].r.w / 2 == Catch::Approx(start));
+    }
+}
+
+// A wrapped one ("wrap": true), its text over its line or within it, any alignment: edited, still the renderer's wrapped
+// text, and no marks, nothing measured - a renderer lays it out as a paragraph, its lines and their alignment its own -,
+// its caret nowhere for an input method, a caret it had before it grew past its line forgotten
+TEST_CASE("core: an edited wrapped text-layer input keeps wrapping, with no marks", "[core][caret]")
+{
+    for (const std::string align : { "left", "center", "right" })
+        for (const bool over : { false, true }) {
+            Kerned m;
+            Core c;
+            useKerned(c, m);
+            json def = textInputDef(R"(,"wrap":true,"align":")" + align + "\"");
+            if (over) def["state"]["t"] = "AVATAR AVATAR AVATAR AVATAR AVATAR";
+            c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+            c.pointerDown(20, 10, 1);
+            c.pointerUp(20, 10, 2);
+            REQUIRE(c.editing());
+            m.stopsCalls = 0;
+            const auto frame = c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+            const auto texts = opsAs<ooidget::TextOp>(frame);
+            REQUIRE(texts.size() == 1);
+            CHECK(texts[0].wrap);
+            CHECK(opsAs<ooidget::RunsOp>(frame).empty());
+            CHECK(m.stopsCalls == 0);
+            CHECK_FALSE(c.caretRect());
+        }
+    // one that had a caret on one line, wrap turned on: its caret forgotten, not left where it was
+    Kerned m;
+    Core c;
+    useKerned(c, m);
+    json def = textInputDef("");
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+    c.pointerDown(20, 10, 1);
+    c.pointerUp(20, 10, 2);
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+    REQUIRE(c.caretRect());
+    def["layers"][0]["wrap"] = true;
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 4);
+    CHECK_FALSE(c.caretRect());
+}
+
+// A long value costs one layout a frame, not one a character: the port's stops asked once, and without a port of its own
+// the default's advances asked once a character (O(n), not n squared)
+TEST_CASE("core: an edited text-layer input's marks cost one layout a frame", "[core][caret]")
+{
+    std::string value;
+    for (int k = 0; k < 1000; ++k) value += "AVATA";   // (5,000 characters)
+    Kerned m;
+    Core c;
+    useKerned(c, m);
+    json def = textInputDef(R"(,"clip":true)");
+    def["state"]["t"] = value;
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+    c.pointerDown(20, 10, 1);
+    c.pointerUp(20, 10, 2);
+    REQUIRE(c.editing());
+    m.stopsCalls = 0;
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+    CHECK(m.stopsCalls == 1);
+    // the default stops: one advance a character
+    struct Counted final : ooidget::TextMeasure {
+        int inks = 0;
+        void style(const json*) override {}
+        void family(const std::string&) override {}
+        Line line(float, bool) override { return { 12, 16, 9, 4 }; }
+        Ink ink(std::wstring_view, float, bool) override
+        {
+            ++inks;
+            return { 1, 5, 7 };
+        }
+    } counted;
+    Core d;
+    d.measure = &counted;
+    d.fillArea = true;
+    d.retain = false;
+    d.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+    d.pointerDown(20, 10, 1);
+    d.pointerUp(20, 10, 2);
+    REQUIRE(d.editing());
+    counted.inks = 0;
+    d.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+    CHECK(counted.inks <= 5000 + 16);
+    CHECK(counted.inks >= 5000);
+}
+
+// The default stops measure a surrogate pair as its one character - 20 here, its halves alone 5 each - its advance on its
+// second unit: the offset between the halves stands where the pair starts, the stops after it are the whole prefix's, and
+// a click inside the emoji puts the caret at one of its ends
+TEST_CASE("core: the default stops measure a surrogate pair whole", "[core][caret]")
+{
+    struct Emoji final : ooidget::TextMeasure {
+        void style(const json*) override {}
+        void family(const std::string&) override {}
+        Line line(float, bool) override { return { 12, 16, 9, 4 }; }
+        Ink ink(std::wstring_view g, float, bool) override
+        {
+            const float a = g.size() == 2 ? 20.f : g[0] >= 0xD800 && g[0] <= 0xDFFF ? 5.f : 6.f;
+            return { 0, a, a };
+        }
+    } emoji;
+    const std::wstring text{ L'a', L'b', wchar_t(0xD83D), wchar_t(0xDE42), L'c', L'd' };   // (as the core's text has it: UTF-16 units)
+    REQUIRE(text.size() == 6);   // (a, b, the pair's two units, c, d)
+    const std::vector<float> at = emoji.stops(text, 13, false);
+    REQUIRE(at.size() == 7);
+    CHECK(at == std::vector<float>{ 0, 6, 12, 12, 32, 38, 44 });   // (inside the pair: where it starts; after it, a + b + the emoji)
+    Core c;
+    c.measure = &emoji;
+    c.fillArea = true;
+    c.retain = false;
+    json def = textInputDef("");
+    def["state"]["t"] = "ab\xF0\x9F\x99\x82"
+                        "cd";
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+    c.pointerDown(10 + 12 + 4, 10, 1);   // (just inside the emoji)
+    c.pointerUp(10 + 12 + 4, 10, 2);
+    REQUIRE(c.editing());
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+    REQUIRE(c.editState());
+    CHECK(c.editState()->caret == 2);   // (before it: the UTF-8 offset of "ab")
+    c.key(0x27, false, false, false, 4);   // (Right: past the emoji, whole)
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 4);
+    CHECK(c.editState()->caret == 6);
+    const auto marks = opsAs<ooidget::RunsOp>(c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 4));
+    REQUIRE(marks.size() == 1);
+    REQUIRE(marks[0].fills.size() == 1);
+    CHECK(marks[0].fills[0].r.x + marks[0].fills[0].r.w / 2 == Catch::Approx(10 + 32));
+}
+
+// One that commits when its edit ends (not "live") shows what is typed while it is edited, its caret after it
+TEST_CASE("core: an edited text-layer input shows its edit's text", "[core][caret]")
+{
+    Kerned m;
+    Core c;
+    useKerned(c, m);
+    json def = textInputDef("");
+    def["layers"][0]["input"].erase("live");
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 0);
+    c.pointerDown(200, 10, 1);   // (past the text: its end)
+    c.pointerUp(200, 10, 2);
+    REQUIRE(c.editing());
+    c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 3);
+    c.character(L'S', 4);
+    const auto frame = c.frame(def, { 0, 0, 220, 20 }, none, 1, 1, 4);
+    CHECK(c.state["t"] == "AVATAR");   // (not committed yet)
+    CHECK(opsAs<ooidget::TextOp>(frame).at(0).text == L"AVATARS");
+    const auto marks = opsAs<ooidget::RunsOp>(frame);
+    REQUIRE(marks.size() == 1);
+    REQUIRE(marks[0].fills.size() == 1);
+    CHECK(marks[0].fills[0].r.x + marks[0].fills[0].r.w / 2 == Catch::Approx(10 + m.width(L"AVATARS")));
+}
+
 TEST_CASE("open path strokes retain endpoints, explicit closure and mixed contours", "[core][openpath]")
 {
     const auto shapes = [](const std::string& d, bool join = false) {

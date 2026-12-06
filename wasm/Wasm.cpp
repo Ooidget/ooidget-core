@@ -65,6 +65,9 @@ struct BrowserMeasure final : TextMeasure {
     {
         float m[3];
         oo_port_ink(glyph.empty() ? 0 : (int)glyph[0], size, bold, m);
+        // (a surrogate pair, asked whole by TextMeasure::stops: the page measures a unit, each half half an emoji -
+        //  core.mjs's unitInk -, so the pair is twice its first)
+        if (glyph.size() == 2) return { m[0], 2 * m[1], 2 * m[2] };
         return { m[0], m[1], m[2] };
     }
 };

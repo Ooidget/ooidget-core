@@ -104,3 +104,29 @@ the first and 200 moves down to the last. Linux Release, 29 Nov 2026, the core's
 | a move (hit-testing, the selection set): median | 0.007 ms |
 | a move: the slowest of 200 | 0.05 ms |
 | a move and the frame after it (the blocks whose highlight changed drawn again, the selectable layers listed before and after it): median | 0.76 ms |
+
+## An edited text layer's caret and selection
+
+A single-line input on a `text` layer is drawn as its text op whether it is edited or not, so nothing moves as an edit
+begins and an unfocused field's draw list is the plain text's. While it is edited, a `runs` op of fills alone sits under
+the text op: the selection, else the caret. Each character's place comes from `TextMeasure::stops`: the caret stops of
+the text on one line, for each UTF-16 offset its x, from one layout of the whole line, the one that draws the text. The
+core asks once a frame.
+
+- **The contract**: the stops are the drawing layout's own, so shaping, kerning and ligatures follow it. A port that lays
+  text out overrides `stops`. Native does, from one DirectWrite layout's clusters (the Linux shim's are HarfBuzz's;
+  macOS's shim gives none yet, so there it is the default). A ligature's inner offsets are spread evenly across it.
+- **Surrogate pairs**: the default measures a pair as its one character (`ink` given both units) and puts its advance on
+  the pair's second unit: the offset between the halves is no caret place and has the x where the pair starts. The web
+  port's page measures a unit at a time and sets every character past the basic plane at one emoji's width
+  (wasm/core.mjs's `unitInk`): its pairs are that estimate, not their own.
+- **The default** sums each character's advance (`ink`), O(n): no kerning, no ligatures, left to right only. Bidirectional
+  text is not supported by it, and the Linux shim gives right-to-left clusters in the text's order, so neither places a
+  caret correctly in right-to-left text. The web port (wasm/Wasm.cpp) keeps the default for now.
+- **Wrapped** (`"wrap": true`) fields get no marks, fitting their line or not: a renderer lays a wrapped text out as a
+  paragraph, its lines and their alignment its own (native: left, in the regular weight). They are edited with no caret
+  drawn, and `caretRect` is empty for an input method.
+- **Limits**: a text over a field that does not clip it is trimmed with an ellipsis by native, and its caret past the box
+  stays at the box's edge; a clipped one does not scroll to its caret. A text layer's input does not draw its selected
+  characters in `selectionText`.
+- `TextMeasure::stops` is a new virtual: a port compiled against an older `Core.h` must be rebuilt.

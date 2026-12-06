@@ -46,6 +46,14 @@ struct TextMeasure {
     virtual void family(const std::string& name) = 0;   // (a script's measure: "" the default)
     virtual Line line(float size, bool bold) = 0;
     virtual Ink ink(std::wstring_view glyph, float size, bool bold) = 0;
+    // the caret stops of a text on one line, in the style set: for each UTF-16 offset 0..n, its x from the line's start -
+    // the last one the line's width - as the renderer lays out the text op that draws it (DrawList.h's TextOp). From ONE
+    // layout of the whole line, the one that draws the text, so shaping, kerning and ligatures are its own; called once a
+    // frame for an edited text layer (Core::textEditMarks). Default: each character's advance summed (ink), O(n) - no
+    // kerning, no ligatures, left to right only: bidirectional text is not supported by it. A surrogate pair is measured
+    // as its one character (ink given both units); the offset between its halves is no caret place and has the x where
+    // the pair starts. A port that lays out text itself overrides it (native: Canvas::caretStops)
+    virtual std::vector<float> stops(std::wstring_view text, float size, bool bold);
 };
 using Assets = std::function<const std::vector<unsigned char>*(const std::string& name)>;   // an asset's bytes; null: none
 using ResolveFile = std::function<std::wstring(const std::string& file)>;   // a "fontFile" to a path
@@ -905,6 +913,7 @@ protected:
     void evalRunsLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
     void pushDrawing(const NodeEval& e, size_t i, const json& l, std::string drawing, DrawOps& ops);
     void evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops);
+    std::optional<RunsOp> textEditMarks(const NodeEval& e, const json& l, const TextOp& t);
     void evalWrappedText(LayerPlan& p, size_t i, const json& l, Rect box, DrawOp& head, DrawOps& ops);
 
     // accessibility's stages (Core.cpp): a node's entry - its name, its aria states, a text field's text, its parts

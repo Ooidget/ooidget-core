@@ -34,6 +34,27 @@ struct FallbackMeasure final : TextMeasure {
     Line line(float size, bool) override { return { size * .8f, size * 1.2f, size * .7f, size * .3f }; }
     Ink ink(std::wstring_view, float size, bool) override { return { 0, size * .5f, size * .5f }; }
 };
+}
+
+std::vector<float> TextMeasure::stops(std::wstring_view text, float size, bool bold)
+{
+    std::vector<float> at(text.size() + 1, 0.f);
+    for (size_t k = 0; k < text.size(); ++k) {
+        // (a surrogate pair measured as its one character, its advance on its second unit: the offset between its halves
+        //  is no caret place, and stands where the pair starts)
+        const bool pair = k + 1 < text.size() && text[k] >= 0xD800 && text[k] <= 0xDBFF && text[k + 1] >= 0xDC00 && text[k + 1] <= 0xDFFF;
+        if (pair) {
+            at[k + 1] = at[k];
+            at[k + 2] = at[k] + ink(text.substr(k, 2), size, bold).advance;
+            ++k;
+            continue;
+        }
+        at[k + 1] = at[k] + ink(text.substr(k, 1), size, bold).advance;
+    }
+    return at;
+}
+
+namespace {
 // a glyph's ink from its face's outlines when they are here (Core::outlines), the port's otherwise: its family the layer's first
 // ("Inter" when it names none - the runtimes' default face), its weight the layer's
 struct OutlineMeasure final : TextMeasure {
@@ -7044,13 +7065,17 @@ static TextOp::VAlign textVAlign(const json& l)
     return flag(l, "wrap") ? TextOp::VAlign::Top : TextOp::VAlign::Middle;
 }
 
+// (an input's caret: its own colour, else its text's)
+static uint32_t caretInkOf(const json& l) { return colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33); }
+
 // (a text: in its box - or the one its boxExpr computes - aligned)
 void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, DrawOps& ops)
 {
     const NodeEval& e = p.e;
     const Rect box = e.boxOf(layerBox(e.view, i, l, e.w, e.h));
     if (wrapsInput(l) || paragraphLayer(l)) return evalWrappedText(p, i, l, box, head, ops);
-    const std::wstring t = i < p.text.size() ? wide(p.text[i].get<std::string>()) : std::wstring();
+    const bool edited = edit_.active && edit_.path == e.n.path && edit_.layer == i;   // (its text the edit's)
+    const std::wstring t = edited ? wide(editRunTexts(1)[0].get<std::string>()) : i < p.text.size() ? wide(p.text[i].get<std::string>()) : std::wstring();
     TextOp op;
     op.box = box;
     op.text = t;
@@ -7063,11 +7088,90 @@ void Core::evalTextLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, Dr
     op.align = align == "center" ? TextOp::Align::Center : align == "right" ? TextOp::Align::Right : TextOp::Align::Left;
     op.valign = textVAlign(l);
     op.opacity = layerOpacity(l);
+    if (edited)
+        if (auto marks = textEditMarks(e, l, op)) {   // (under the text: the selection, the caret)
+            DrawOp under;
+            under.layerIndex = i;
+            under.rect = box;
+            under.layer = l;
+            under.as = std::move(*marks);
+            ops.push_back(std::move(under));
+        }
     head.rect = box;
     head.layer = l;
     head.as = std::move(op);
     ops.push_back(std::move(head));
     drawn_.push_back({ e.n.path, (int)i, box, "text '" + textLabel(t) + "'" });
+}
+
+// (where a text op's whole line starts across its box, as a renderer aligns it (DrawList.h's TextOp): left from the box's
+// left, centred, or ending at its right - a line too wide for the box, unless clipped, from its left, as trimmed)
+static float textOrigin(const TextOp& t, float width)
+{
+    const bool fits = width <= t.box.w || t.clip;
+    if (t.align == TextOp::Align::Center && width <= t.box.w) return t.box.x + (t.box.w - width) / 2;
+    if (t.align == TextOp::Align::Right && fits) return t.box.x + t.box.w - width;
+    return t.box.x;
+}
+
+// (the top of a text op's single line in its box, its line `height` high, as its valign puts it: a renderer centres it
+// unless it is set at the box's top or bottom - and centres one taller than the box)
+static float textLineTop(const TextOp& t, float height)
+{
+    if (height < t.box.h && t.valign == TextOp::VAlign::Top) return t.box.y;
+    if (height < t.box.h && t.valign == TextOp::VAlign::Bottom) return t.box.y + t.box.h - height;
+    return t.box.y + (t.box.h - height) / 2;
+}
+
+// An edited single-line text layer's marks - its selection, else its caret -, as fills under its text op, which stays as
+// it is unedited: each character's place the x the renderer lays it out at (TextMeasure::stops: one layout of the whole
+// line, asked once a frame) on the line's box. Its places kept for clicks and drags (edit_.glyphs: each character from its
+// place to the next's). None for a wrapped one ("wrap": true), fitting or not: a renderer lays a wrapped text out as a
+// paragraph, its lines and their alignment its own (native: left, in the regular weight), which the core does not know -
+// it is edited with no caret drawn, its caret nowhere for an input method (caretRect)
+std::optional<RunsOp> Core::textEditMarks(const NodeEval& e, const json& l, const TextOp& t)
+{
+    edit_.glyphs.clear();
+    edit_.line = t.box;
+    edit_.scrollX = 0;
+    if (t.wrap) {
+        edit_.caretBox.reset();
+        edit_.placeX = edit_.placeY = -1;   // (a click's place: none to find)
+        return std::nullopt;
+    }
+    FallbackMeasure fallback;
+    TextMeasure& M = measure ? *measure : fallback;
+    M.style(&l);
+    std::vector<float> at = M.stops(t.text, t.size, t.bold);
+    const float height = M.line(t.size, t.bold).height;
+    M.style(nullptr);
+    at.resize(t.text.size() + 1, at.empty() ? 0.f : at.back());   // (a port's answer of another length: its last x held)
+    const float width = at.back();
+    const float x0 = textOrigin(t, width), top = textLineTop(t, height);
+    for (size_t k = 0; k + 1 < at.size(); ++k) edit_.glyphs.push_back({ x0 + at[k], x0 + at[k + 1] });
+    edit_.emptyX = x0;
+    if (edit_.placeX >= 0) {   // (a click's place, now its characters are placed)
+        edit_.caret = edit_.anchor = placeAt(edit_.placeX);
+        edit_.placeX = edit_.placeY = -1;
+    }
+    // (a place's x, kept in the box: a text running past it - clipped, or trimmed - has its caret at the edge)
+    const auto xOf = [&](int byte) {
+        const int k = std::clamp(edit_.free ? utf8input::byteToGlyph(edit_.text, byte) : byte, 0, (int)t.text.size());
+        return std::clamp(x0 + at[(size_t)k], t.box.x, t.box.x + t.box.w);
+    };
+    RunsOp marks;
+    marks.zoom = e.n.z;
+    marks.opacity = t.opacity;
+    marks.clip = true;
+    marks.clipBox = { t.box.x - e.n.z, t.box.y, t.box.w + 2 * e.n.z, t.box.h };   // (the box and a caret's width each side: a caret at an edge - a right-aligned text's end - shows whole)
+    const json& input = l["input"];
+    const int a = std::min(edit_.caret, edit_.anchor), b = std::max(edit_.caret, edit_.anchor);
+    edit_.caretBox = Rect{ xOf(edit_.caret) - .5f * e.n.z, top, 1.f * e.n.z, height };
+    if (a != b)
+        marks.fills.push_back(
+            { { xOf(a), top, xOf(b) - xOf(a), height }, colourOf(input.value("selection", json(kSelectionColour)), kSelectionRgb), input.value("selectionAlpha", kSelectionAlpha), 0 });
+    else if (caretShown()) marks.fills.push_back({ *edit_.caretBox, caretInkOf(l), 1, 0 });
+    return marks;
 }
 
 // (a text area - a text layer whose input is multi-line - or a paragraph: its text laid out as one run in the layer's
@@ -7408,7 +7512,7 @@ RunsOp Core::evalRuns(const Node& n, size_t i, const json& l, Rect box, json tex
     p.op.clip = flag(l, "clip");
     p.op.opacity = layerOpacity(l);
     p.op.clipBox = box;
-    p.caretInk = colourOf(l.contains("input") ? l["input"].value("caret", l.value("color", json("#151a33"))) : json("#151a33"), 0x151a33);
+    p.caretInk = caretInkOf(l);
     if (wrapsInput(l)) {
         RunsOp op = evalWrapped(p, texts);
         drawing = std::move(p.drawing);
