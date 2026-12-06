@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      # The siblings sit beside the checkout, as on a developer's disk: ../ooidget-spec holds the conformance cases.
+      - uses: actions/checkout@v4
+        with:
+          path: ooidget-core
+      - uses: actions/checkout@v4
+        with:
+          repository: Ooidget/ooidget-spec
+          ref: main
+          path: ooidget-spec
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # for the format and complexity checks (tests/analysis.cmake)
+      - run: python -m pip install lizard clang-format
+      - name: Configure
+        working-directory: ooidget-core
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DOOIDGET_CONFORMANCE_REQUIRED=ON
+      - name: Build
+        working-directory: ooidget-core
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        working-directory: ooidget-core
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 900
+      - name: Node tests
+        working-directory: ooidget-core
+        run: node --test "tools/*.test.mjs"
+      - name: Personal-data check
+        if: runner.os == 'Linux'
+        working-directory: ooidget-core
+        run: perl tools/check-personal-data.pl
+
+  reuse:
+    name: reuse lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: fsfe/reuse-action@v5
