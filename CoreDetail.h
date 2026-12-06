@@ -20,6 +20,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -51,11 +52,30 @@ inline std::string otherDefs(const json& frags, size_t i)
 
 // a definition's layer expressions compiled (OoidgetExpr): when, text (or each run's), boxExpr, opacityExpr, pathExpr,
 // svgExpr - ok when every one of them compiled, so a node's view needs no script call
-inline std::set<std::string>& uncompiledSources()
+// (what the compiler left to the script - to see what it lacks). One set for the process, shared by every Core on every thread,
+// so each access holds the lock; a copy is returned, never the set.
+class UncompiledSources {
+public:
+    void add(const std::string& src)
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        sources_.insert(src);
+    }
+    std::vector<std::string> list() const
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return { sources_.begin(), sources_.end() };
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::set<std::string> sources_;
+};
+inline UncompiledSources& uncompiledSources()
 {
-    static std::set<std::string> s;
+    static UncompiledSources s;
     return s;
-}   // (what the compiler left to the script - to see what it lacks)
+}
 struct LayerExprs {
     std::shared_ptr<const wexpr::Fn> when, text, box, opacity, path, svg;
     std::vector<std::shared_ptr<const wexpr::Fn>> runs;
@@ -172,7 +192,7 @@ struct DefCompiler {
     {
         d.ok = false;
         d.readsAll = true;
-        uncompiledSources().insert(src);
+        uncompiledSources().add(src);
     }
     // the state keys a compiled source reads
     void addReads(const std::string& src)

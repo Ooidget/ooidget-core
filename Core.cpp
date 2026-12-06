@@ -3772,7 +3772,7 @@ std::string Core::slotAt(float x, float y, Rect* r) const
     return {};
 }
 
-std::vector<std::string> Core::uncompiled() { return { uncompiledSources().begin(), uncompiledSources().end() }; }
+std::vector<std::string> Core::uncompiled() { return uncompiledSources().list(); }
 
 Core::Pick Core::pick(float x, float y) const
 {
@@ -4975,7 +4975,7 @@ bool Core::keyPassed(const KeyEvent& e, bool ctrl) const
     return keys != input.end() && keys->is_array() && std::find(keys->begin(), keys->end(), keyOffer(e, ctrl).name) != keys->end();
 }
 
-// (Ctrl or Cmd with a key the editor does not use - Cmd+S -: a shortcut's, else the edited part's own key, then those above
+// (Ctrl or Cmd with a key the authoring tool does not use - Cmd+S -: a shortcut's, else the edited part's own key, then those above
 // it, as when nothing is edited. The edit goes on)
 bool Core::keyPastEdit(const KeyEvent& e, bool ctrl)
 {
@@ -6556,7 +6556,7 @@ void Core::evalLayer(LayerPlan& p, size_t i, DrawOps& ops)
     compositeAsLayer(l, ops, from);
 }
 
-// (a layer shown: the editor's one layer, when it shows one; its "when" as JS reads it - truthy: null, 0, "" hide)
+// (a layer shown: the authoring tool's one layer, when it shows one; its "when" as JS reads it - truthy: null, 0, "" hide)
 bool Core::layerShown(const LayerPlan& p, size_t i) const
 {
     if (onlyLayer >= 0 && p.e.n.path.empty() && (int)i != onlyLayer) return false;
@@ -6869,7 +6869,7 @@ void Core::evalImageLayer(LayerPlan& p, size_t i, const json& l, DrawOp& head, D
     drawn_.push_back({ e.n.path, (int)i, at, "image " + name });
 }
 
-// (the host's to draw: an editor's stage, a code pane - its pointer the host's too; its name, or the state's "$key"; its
+// (the host's to draw: an authoring tool's stage, a code pane - its pointer the host's too; its name, or the state's "$key"; its
 // corners - its placeholder's, a host's - as a number or each corner's: "$key" the view's, an expression computed)
 void Core::evalSlotLayer(LayerPlan& p, size_t i, const json& l, DrawOps& ops)
 {
@@ -8313,7 +8313,7 @@ void Core::keepPlacement(RunsPass& p, PreparedText& t)
 
 // (the selection's part of a selectable paragraph, under its glyphs: on each line it covers, from its start - or the
 // line's - to its end - or the line's, a selected line feed shown past it -, the line's height, in the `selection`
-// token's colour - its own alpha, else the editor's selection's)
+// token's colour - its own alpha, else the authoring tool's selection's)
 void Core::selectionFills(RunsPass& p, const PreparedText& t)
 {
     const typeset::Prepared& prepared = t.prepared;

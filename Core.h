@@ -110,7 +110,7 @@ struct KeyEvent {
 // what findViews returns by reference is valid only until the tree is next built. Cores on different threads at
 // once are the intended use: what they share across the process locks inside (FontOutlines, the compiled-expression and
 // gradient caches), the layout-reads cache is per thread, and the host's ports (`measure`, `outlines`, the clipboard
-// callbacks) are called on the calling thread. Known gap: Core::uncompiled()'s diagnostic set is written without a lock.
+// callbacks) are called on the calling thread. Core::uncompiled()'s process-wide diagnostic set is locked too (tests/Threads_test.cpp).
 // SpscLatestValue.h is the one hand-off built for two threads.
 class Core {
 public:
@@ -153,7 +153,7 @@ public:
     static json slotsToFallbacks(const json& widget);   // (each slot layer with a fallback - and each of a kind unknown here: the fallback, in its box)
     static std::string tokenMarkup(const std::string& text, const json& tokens);   // (references inside markup: each that resolves its value, any other as written)
     static std::vector<std::string> uncompiled();   // (the layer expressions the compiler left to the script)
-    bool slotFallbacks = false;   // a host that draws no slots (an editor, a preview): each slot's fallback layer drawn in its place
+    bool slotFallbacks = false;   // a host that draws no slots (an authoring tool, a preview): each slot's fallback layer drawn in its place
     json tokens = json::object();   // design tokens, resolved: "{color.accent}" in a definition drawn as its value
     // A host that numbers its definitions: non-zero, it is believed - the definition at the same address under the same
     // number is the same, and is not hashed again each frame (a page's definition is hundreds of KB). 0: hashed each frame.
@@ -235,7 +235,7 @@ public:
     bool retainLayers = true;   // (a changing node's unchanged layers kept by runs)
     // text layers live, in ClearType, as Chrome draws text on Windows - never into a kept (transparent) picture; false: grey, in the pictures with the rest
     bool clearText = true;
-    int onlyLayer = -1;   // (an editor's layer view: the root's layer k alone - its children not drawn; -1 all)
+    int onlyLayer = -1;   // (an authoring tool's layer view: the root's layer k alone - its children not drawn; -1 all)
     bool reducedMotion = false;   // (motion.md: the user prefers it, so each motion is at its target at once)
     bool resizing = false;   // (env.resizing: the host is resizing the area - orientation and arrangements hold their choice for a margin)
     json hostEnv = json::object();   // (expressions.md's env, what only the host knows: shape, hover, rotary, dark, themes; the rest is the core's)
