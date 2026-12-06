@@ -106,6 +106,12 @@ struct KeyEvent {
     bool shift = false, ctrl = false, alt = false, meta = false;
 };
 
+// Threads. A Core is not synchronised: calls on one Core must not overlap (one thread at a time, or the caller's own lock), and
+// what findViews returns by reference is valid only until the tree is next built. Cores on different threads at
+// once are the intended use: what they share across the process locks inside (FontOutlines, the compiled-expression and
+// gradient caches), the layout-reads cache is per thread, and the host's ports (`measure`, `outlines`, the clipboard
+// callbacks) are called on the calling thread. Known gap: Core::uncompiled()'s diagnostic set is written without a lock.
+// SpscLatestValue.h is the one hand-off built for two threads.
 class Core {
 public:
     using json = nlohmann::json;
@@ -387,7 +393,7 @@ public:
     size_t jsBytes = 0;
     std::map<std::string, int> jsCalls;
     // the work done so far, counted (never timed): what the perf benches hold to their baselines, a frame's as the difference
-    // of two. Every key a whole number that grows; the web's oo_get(6) and the editor's profile give the same object
+    // of two. Every key a whole number that grows; the web's oo_get(6) and a host's profile give the same object
     json work() const;
 
 protected:

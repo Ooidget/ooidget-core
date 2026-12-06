@@ -8,6 +8,13 @@
  * Strings returned are the library's, valid until the next call on the same thread; copy what you keep.
  * No call throws: one that fails returns 0, NULL or an empty answer ("{}" for a frame, "[]" for a list) and leaves the
  * reason in oo_last_error(). JSON that can't be read, or nests deeper than 256 levels, is refused.
+ *
+ * Threads. A widget (and what it reads of its document) is not synchronised: call it from one thread at a time, and
+ * give each thread its own widgets when they run at once (the intended use; not yet checked with a thread sanitizer).
+ * oo_last_error() and the strings the calls return are per thread. oo_font_add() and the process's caches (compiled
+ * expressions, rendered gradients) lock inside. Free a document only after every widget made from it. The library
+ * starts no thread: a call runs on the caller's, and the script engine's recursion limit is measured against that
+ * thread's stack.
  */
 #ifndef OOIDGET_H
 #define OOIDGET_H

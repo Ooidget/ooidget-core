@@ -1,5 +1,8 @@
 // include/ooidget.h natively: the shared library ooidget_c, a widget's frame its draw list (the spec's form).
 #define OOIDGET_C_BUILD
+#ifndef OOIDGET_VERSION
+#error "OOIDGET_VERSION: the project version, from CMakeLists.txt"
+#endif
 #include "include/ooidget.h"
 #include "Embed.h"
 #include "JsonDepth.h"
@@ -97,7 +100,7 @@ const char* widgetGet(OoWidget& w, int what)
 }
 
 extern "C" {
-OO_API const char* oo_version(void) { return "0.1"; }
+OO_API const char* oo_version(void) { return OOIDGET_VERSION; }   // (CMakeLists.txt's project version)
 OO_API const char* oo_last_error(void) { return lastError.c_str(); }
 OO_API int oo_font_add(const char* family, const unsigned char* bytes, int length)
 {

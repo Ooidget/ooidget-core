@@ -16,11 +16,12 @@ const commitOf = root => {
   try { return execFileSync('git', ['-C', root, 'describe', '--always', '--dirty', '--abbrev=40', '--exclude=*'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 }).trim() } catch { return '' }
 }
 
-// inputs: any files the build read (those outside root, the dependencies' and the toolchain's, are left out); outputs: those it wrote
-export function writeSources (file, { root, inputs, outputs }) {
+// emscripten: the toolchain's version line; inputs: any files the build read (those outside root, the dependencies' and the toolchain's, are left out); outputs: those it wrote
+export function writeSources (file, { root, inputs, outputs, emscripten }) {
   const within = inputs.map(f => path.relative(root, path.resolve(f))).filter(f => !f.startsWith('..') && !path.isAbsolute(f))
   const record = {
     commit: commitOf(root),
+    emscripten,   // (em++ --version's first line: the toolchain, which the hashes of the outputs depend on)
     inputs: Object.fromEntries([...new Set(within)].sort().map(f => [f.split(path.sep).join('/'), hashOf(path.join(root, f))])),
     outputs: Object.fromEntries(outputs.map(f => [path.basename(f), hashOf(f)]))
   }

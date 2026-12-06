@@ -1,6 +1,7 @@
 // The spec's conformance suite run against the C++ core, headless, with a ratchet: tests/conformance.known.json lists what
 // differs today, each with its reason. An unlisted failure fails; a listed case that passes fails until it is taken off.
-// The suite is at OOIDGET_CONFORMANCE (its folder with tests/); absent, there is nothing to run and the case says so.
+// The suite is at OOIDGET_CONFORMANCE (its folder with tests/); absent, the case says so loudly and is skipped, or fails when
+// OOIDGET_CONFORMANCE_REQUIRED is on (the CMake option; CI sets it).
 #include <catch2/catch_test_macros.hpp>
 #include "ConformanceCases.h"
 #include <cstdio>
@@ -18,7 +19,15 @@ TEST_CASE("conformance: the spec's suite, its differences on the ratchet", "[con
 {
     const char* at = std::getenv("OOIDGET_CONFORMANCE");
     const fs::path suite = at ? fs::path(at) : fs::path(OOIDGET_CORE_SOURCE) / ".." / "ooidget-spec" / "conformance";
-    if (!fs::exists(suite / "tests")) SKIP("no conformance suite: OOIDGET_CONFORMANCE");
+    if (!fs::exists(suite / "tests")) {
+        const std::string why = "NO CONFORMANCE SUITE at " + suite.string() + ": check out ooidget-spec beside this repository or set OOIDGET_CONFORMANCE";
+        std::fprintf(stderr, "\n*** %s: the spec's cases did NOT run ***\n", why.c_str());
+#if OOIDGET_CONFORMANCE_REQUIRED
+        FAIL(why);
+#else
+        SKIP(why);   // (configure with -DOOIDGET_CONFORMANCE_REQUIRED=ON to fail instead)
+#endif
+    }
     std::ifstream kf(fs::path(OOIDGET_CORE_SOURCE) / "tests" / "conformance.known.json");
     const json known = json::parse(kf);
     const json& kinds = known["kinds"];

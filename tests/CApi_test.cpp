@@ -16,7 +16,7 @@ static const char* kDoc = R"J({ "components": { "toggle": { "widget": {
 
 TEST_CASE("C API: a document read, a widget shown, its frame a draw list", "[capi]")
 {
-    REQUIRE(std::string(oo_version()) == "0.1");
+    REQUIRE(std::string(oo_version()) == OOIDGET_VERSION);   // (CMakeLists.txt's project version)
     OoDocument* doc = oo_document_new(kDoc);
     REQUIRE(doc);
     OoWidget* w = oo_widget_new(doc, "toggle");

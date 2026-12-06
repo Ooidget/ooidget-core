@@ -50,6 +50,11 @@ async function pool (jobs, width = 2) {   // (the brief's -j2)
   await Promise.all(Array.from({ length: width }, async () => { while (next < jobs.length) await jobs[next++]() }))
 }
 
+// (the Emscripten that builds this: wasm/EMSCRIPTEN_VERSION is the one last checked - another is let through with a warning, its output recorded as built)
+const emscripten = (await run('em++', ['--version'])).split('\n')[0].trim()
+const pinned = fs.readFileSync(path.join(here, 'EMSCRIPTEN_VERSION'), 'utf8').trim()
+if (emscripten.match(/\) (\d+\.\d+\.\d+)/)?.[1] !== pinned) console.warn(`warning: Emscripten ${pinned} is the pinned version (wasm/EMSCRIPTEN_VERSION); this is: ${emscripten}`)
+
 fs.mkdirSync(path.join(out, 'obj'), { recursive: true })
 const stamp = path.join(out, 'obj', 'flags.txt'), flags = JSON.stringify([cxxFlags, cFlags, hbFlags])   // (other flags than the objects were made with: all stale)
 if (!fs.existsSync(stamp) || fs.readFileSync(stamp, 'utf8') !== flags) { for (const o of fs.readdirSync(path.join(out, 'obj'))) fs.rmSync(path.join(out, 'obj', o)); fs.writeFileSync(stamp, flags) }
@@ -74,7 +79,7 @@ console.log(`linked ${path.join(out, `${name}.js`)}`)
 // (the core's own files: those each compile read, and what else shapes the build - this script and QuickJS's patch)
 const read = units.flatMap(u => parseDepfile(fs.readFileSync(`${objectOf(u.src)}.d`, 'utf8')))
 const shaping = [path.join(here, 'build.mjs'), path.join(here, 'quickjs-atom-patch.mjs'), path.join(core, 'quickjs-atom-patch.json'), path.join(core, 'CMakeLists.txt')]   // (the last pins the dependencies' versions)
-writeSources(path.join(out, `${name}.sources.json`), { root: core, inputs: [...read, ...shaping], outputs: ['js', 'wasm'].map(ext => path.join(out, `${name}.${ext}`)) })
+writeSources(path.join(out, `${name}.sources.json`), { root: core, emscripten, inputs: [...read, ...shaping], outputs: ['js', 'wasm'].map(ext => path.join(out, `${name}.${ext}`)) })
 if (process.argv.includes('--names')) {
   fs.mkdirSync(path.join(out, 'names'), { recursive: true })
   await run('em++', [...link, '--profiling-funcs', '-o', path.join(out, 'names', `${name}.js`)])

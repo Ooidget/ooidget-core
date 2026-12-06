@@ -162,4 +162,3 @@ TEST_CASE("arrange: in the core - a presentation draws its own content; ui.prese
     CHECK(kidsAt(100, 40) == std::vector<size_t>{ 0, 1 });   // (the second small: its own content, one leaf by ui.presentation)
     CHECK(kidsAt(40, 60) == std::vector<size_t>{ 2, 2 });   // (portrait: the tall presentation, its own children)
 }
-
