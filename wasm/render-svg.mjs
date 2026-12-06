@@ -470,7 +470,13 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
   }
   svg.setAttribute('tabindex', '0'); svg.style.outline = 'none'; svg.style.touchAction = 'none'
   svg.style.userSelect = 'none'; svg.style.maxWidth = '100%'; svg.style.height = 'auto'   // (as @ooidget/web's: a press does not select it, it fits its container's width)
-  const point = e => { const b = svg.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top] }
+  // (the pointer in the drawing's own units: a drawing the page shows smaller than its frame - it fits its container's width - is
+  //  scaled back, or a held knob would trail the pointer more the further along it went)
+  const point = e => {
+    const b = svg.getBoundingClientRect(), vb = svg.viewBox.baseVal
+    const sx = b.width && vb.width ? vb.width / b.width : 1, sy = b.height && vb.height ? vb.height / b.height : 1
+    return [(e.clientX - b.left) * sx, (e.clientY - b.top) * sy]
+  }
   let heldNow = 0
   const modifiers = e => { const was = heldNow; heldNow = e.shiftKey | e.ctrlKey << 1 | e.altKey << 2; w.modifiers(e.shiftKey, e.ctrlKey, e.altKey); return heldNow !== was }
   const paste = e => {   // (the page's clipboard answers later: the edit takes it then)
