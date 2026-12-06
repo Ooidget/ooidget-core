@@ -105,13 +105,16 @@ start, with the page's elements and held memory no more.
 
 ## Commands
 
-    node tools/perfgate.mjs run [--suite core|page|all] [--build <native build>] [--wasm-build <dir>] [--out <dir>]
+    node tools/perfgate.mjs run [--suite core|page|all] [--build <native build>] [--config <Release>] [--wasm-build <dir>] [--out <dir>]
     node tools/perfgate.mjs check <results.json> [--baseline <file>]
     node tools/perfgate.mjs diff <a.json> <b.json>
 
-`perfgate run --suite core` looks for `<build>/Release/ooidget_core_perf.exe` (`--build`, default `../build-core-perfgate`): the Windows
-multi-config layout. On Linux and macOS run `ooidget_core_perf` itself, from a Release build, with `OOIDGET_PERF_OUT=<results.json>` to
-get the results file (not verified here; the page suite needs Chrome and a wasm build).
+`perfgate run --suite core` runs the `ooidget_core_perf` program of a Release build (`--build`, default `../build-core-perfgate`; `--config`,
+default `Release`, names the configuration of a multi-config generator). It looks in `<build>/<config>/` (Visual Studio, Xcode), then in
+`<build>/` (Make, Ninja), and adds `.exe` on Windows. Build it first: `cmake -B <build> -DCMAKE_BUILD_TYPE=Release`, then
+`cmake --build <build> --config Release --target ooidget_core_perf`. Its place is checked by `tools/perf-binary.test.mjs`; the core suite was
+run on Linux (single-config), the macOS and Windows layouts are covered by that test only. The page suite needs Chrome and a wasm build
+(not run here).
 
 After an intended change - a cost that went up for a reason, or down - record the new numbers and commit the baseline with it:
 

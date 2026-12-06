@@ -1,5 +1,5 @@
 // The perf suites run and held to their baselines (docs/perf.md, tools/perf-ratchet.mjs).
-//   node tools/perfgate.mjs run [--suite core|page|all] [--build <native build>] [--wasm-build <dir>] [--out <dir>] [--profile] [--record]
+//   node tools/perfgate.mjs run [--suite core|page|all] [--build <native build>] [--config <Release>] [--wasm-build <dir>] [--out <dir>] [--profile] [--record]
 //   node tools/perfgate.mjs check <results.json> [--baseline <file>]
 //   node tools/perfgate.mjs record <results.json> [--baseline <file>]      (after an intended change: the new numbers kept)
 //   node tools/perfgate.mjs diff <a.json> <b.json>                         (two runs or profiles: what moved, most first)
@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { perfExecutable, PERF_TARGET } from './perf-binary.mjs'
 import { diff, judge, record, report } from './perf-ratchet.mjs'
 
 const core = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), dev = path.dirname(core)
@@ -34,8 +35,8 @@ const runProgram = (exe, args, env, timeoutS) => new Promise(resolve => {
 const suiteRuns = {
   core: async (out, profile) => {
     const build = path.resolve(arg('build', path.join(dev, 'build-core-perfgate')))
-    const exe = path.join(build, 'Release', 'ooidget_core_perf.exe')
-    if (!fs.existsSync(exe)) return { error: `no ${exe}: build the target ooidget_core_perf (--config Release)` }
+    const { found: exe, tried } = perfExecutable(build, arg('config', 'Release'))
+    if (!exe) return { error: `no ${PERF_TARGET} in ${tried.join(' or ')}: build the target ${PERF_TARGET} in Release (cmake --build <build> --config Release --target ${PERF_TARGET})` }
     return runProgram(exe, [], { OOIDGET_PERF_OUT: out, ...(profile ? { OOIDGET_PROFILE: '1' } : {}) }, SUITES.core.timeout)
   },
   page: async (out, profile) => runProgram(process.execPath, [path.join(core, 'wasm', 'tests', 'pagestress.test.mjs')],
