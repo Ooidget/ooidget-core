@@ -61,5 +61,5 @@ nested translation and positive uniform scale. `svgPath(source, index, data)`
 replaces only that path's `d` attribute, applying the inverse transform. Surrounding
 attributes and definitions remain byte-for-byte intact: winding rules, compound
 contours, gradients and dashed strokes do not need conversion to editable fills.
-The editor's node tool uses these functions on embedded SVG layers. Other SVG shapes
+A host's node-editing tool can use these functions on embedded SVG layers. Other SVG shapes
 can use the shape converter; unsupported transforms report an error.

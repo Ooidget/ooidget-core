@@ -41,8 +41,8 @@ host's and the core's own), as does each change a frame's walk finds unreported 
 `stateVersion(prefix)` is the latest of the keys starting with the prefix, never older than the state's last
 `stateReplaced`, so a stage that reads a known set of keys is not re-run by unrelated writes. Versions are numbered across
 every core in the process: one core's version is never another's, so a cache keyed on it cannot mistake two hosts. A key
-written is one entry in an ordered map; a prefix query walks only its range. An application can key its sync's stages on it
-(`runStage`, `ui.cpp`); its checks run each stage due to be skipped anyway and fail if it then writes.
+written is one entry in an ordered map; a prefix query walks only its range. A host can key its own sync's stages on it,
+and check them by running each stage due to be skipped anyway and failing if it then writes.
 
 A reporting host's frame does not walk the definition's defaults either. Each frame puts back the defaults its state
 lacks, a walk of the defaults beside the state (on a page of that size about 0.2 ms, still frames too). While every default
@@ -68,7 +68,6 @@ value moved. Tested in `Core_test.cpp` ("layer runs: a hidden layer draws nothin
 | --- | --- | --- |
 | `core` | `ooidget_core_perf` (`tests/Perf_test.cpp`): pages laid out, evaluated and written as the web's SVG changes, frame by frame | `tests/perf.baseline.json` |
 | `page` | `wasm/tests/pagestress.test.mjs`: headless Chrome over long interactions, the website's knob page and the core on wasm | `wasm/tests/pagestress.baseline.json` |
-| `editor` | the editor's `tests/perf.test.mjs`: its hosts at rest, a pick switched 40 times, two people editing | the editor's `tests/perf.baseline.json` |
 
 The pages are copies in `tests/perf` (`node tools/perf-fixtures.mjs` copies them again on purpose): the website's knob and Acid
 test with their modules. Generated pages stress the rest: 64 levels deep, 400 parts, 6000
@@ -80,7 +79,7 @@ layer - docs/paragraph-layout.md).
 
 Each a frame's, averaged over a fixed run (`<bench>.<counter>`):
 
-- the core's work, `Core::work()` (also the web's `diagnostics()` and an editor's profile "work"): subtrees `built` and
+- the core's work, `Core::work()` (also the web's `diagnostics()` and a host's profile "work"): subtrees `built` and
   `kept`, bodies `planned`, nodes `evaluated`, `nativeViews` and `scriptViews`, `jsCalls`, `jsBytes`;
 - the draw list: `drawNodes`, `drawOps`;
 - what was written to the page (`SvgDiff::work`): `svgMade`, `svgRemoved`, `svgRecords`, `svgLive` (elements held), `changeBytes`;
@@ -109,6 +108,10 @@ start, with the page's elements and held memory no more.
     node tools/perfgate.mjs run [--suite core|page|all] [--build <native build>] [--wasm-build <dir>] [--out <dir>]
     node tools/perfgate.mjs check <results.json> [--baseline <file>]
     node tools/perfgate.mjs diff <a.json> <b.json>
+
+`perfgate run --suite core` looks for `<build>/Release/ooidget_core_perf.exe` (`--build`, default `../build-core-perfgate`): the Windows
+multi-config layout. On Linux and macOS run `ooidget_core_perf` itself, from a Release build, with `OOIDGET_PERF_OUT=<results.json>` to
+get the results file (not verified here; the page suite needs Chrome and a wasm build).
 
 After an intended change - a cost that went up for a reason, or down - record the new numbers and commit the baseline with it:
 
@@ -146,12 +149,12 @@ and build scopes use the subtree path. The summary of a profiled run records its
 report and cannot establish frame-budget acceptance. Script-view scopes
 separate bridge argument serialization from invocation. Match paths to the
 same fixture's node inventory; a global uncompiled-expression list includes
-hidden/editor definitions and does not identify the hot instances by itself.
+hidden definitions and does not identify the hot instances by itself.
 
 `--profile` (`OOIDGET_PROFILE=1`) runs with the core's clock on, and writes each bench's phases into the results' `profile`: the
 core's own (`build`, `view`, `shape`, `text`, `svg`, `use`) and the host's (`layout`, `evaluate`, `svgWrite`), medians in ms. A
 profile run is not judged (reading the clock costs). `perfgate diff` lays two runs or profiles side by side, the largest relative
 change first - where a regression went.
 
-In the editor's gate the three suites are its `perf` stage.
+A host that embeds the core can run the same suites as one stage of its own gate.
 

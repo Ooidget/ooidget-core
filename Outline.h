@@ -173,7 +173,7 @@ inline Pts ellipsePoints(float w, float h)
     }
     return p;
 }
-// the primitive's outline in design units, the box's top left the origin (the web's ooidget-ui-widgets.js makes the same points)
+// the primitive's outline in design units, the box's top left the origin (the web runtime makes the same points)
 inline Pts primitive(const json& l, float w, float h)
 {
     const std::string kind = l.value("shape", std::string("rect"));

@@ -27,7 +27,7 @@ and where:
 - **Places** (`offsetAt`): the line under the point, then `typeset::LineStops::nearest` - the same caret stops the
   multi-line editor uses (`wrap::Layout::nearest` and `xOf` are built on `LineStops` too), with a justified or shrunk
   line's delta added for each space before a stop. The word of a double click is `typeset::wordAround`, which the
-  editor's `selectWord` uses as well; `Prepared::wordAt` applies it to a paragraph's UTF-16 units.
+  multi-line input's `selectWord` uses as well; `Prepared::wordAt` applies it to a paragraph's UTF-16 units.
 - **The order** (`listSelectables`): the root's selectable layers in drawing order - a node's layers, then its children
   as stacked -; a layer whose `when` is false is left out. `orderOf_` maps a layer to its place. Each frame lists them
   before it draws while something is selected (`settleSelection`: a selection whose end is no longer listed dropped, its
@@ -47,7 +47,7 @@ and where:
 - **The keys** (`selectionKey`): after `keyToParts`, only while nothing is edited. `editCommand("copy")` and
   `("selectAll")` reach the selection when nothing is edited.
 - **The highlight** (`selectionFills`): a `RunsOp::Fill` per covered line, under the glyphs, in the `selection` token's
-  colour. The JSON draw list writes a runs op's fills (`fills`): the editor's selection and caret too, which it left out
+  colour. The JSON draw list writes a runs op's fills (`fills`): an edited input's selection and caret too, which it left out
   before. No renderer in these trees draws runs from the JSON: native draws the `RunsOp` and the web the page's SVG that
   `SvgWrite`'s `runFills` writes from it (`wasm/Wasm.cpp`, `wasm/render-svg.mjs` applies its markup), so nothing draws a
   fill twice.

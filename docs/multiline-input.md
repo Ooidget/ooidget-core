@@ -198,7 +198,7 @@ closed at the top of a decorated 50 KB chapter`, medians of 9 runs, the key and 
 closing it 3.3 ms and opening it again 3.6 ms, one paragraph asked, every changed paragraph measured again in that
 frame (a key typed with the fence open, most of the chapter then small code, 3.4 ms).
 
-Boxes (1 Dec 2026, Linux Release, the app's editor area typed into, a 50 KB chapter with 66 formulas): a keystroke 1.82 ms
+Boxes (1 Dec 2026, Linux Release, an application's editor area typed into, a 50 KB chapter with 66 formulas): a keystroke 1.82 ms
 without formulas, 1.88 with their source, 1.94 with them drawn. Their 380 KB of drawings kept in a state member bound
 down to the input cost 2.9 ms a keystroke more - copied, hashed and converted for every script call -, which is why
 they are no state.

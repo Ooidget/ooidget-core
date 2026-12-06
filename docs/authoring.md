@@ -35,9 +35,7 @@ Selection, layout expressions and unsupported SVG content are validated before
 replacing the document, so a failed operation does not silently discard content.
 
 Regression tests are in `tests/Authoring_test.cpp` and
-`tests/AuthoringSvg_test.cpp`. The editor additionally tests the full command/undo flow and self-editing.
-Its structured inspector uses these same operations, and its tests walk every property group in the editor UI project
-and test list editing, undo, direct SVG node drags and self-edit saving.
+`tests/AuthoringSvg_test.cpp`. A host with an editing UI uses these same operations and should test its own command/undo flow on top of them.
 
 `profileGeometry2d(body)` reads the supported numeric profile geometry without depth or material. `replaceProfile2d(body, layer, radial)` replaces only that geometry using `profile2d`, retaining all non-profile operation settings. It refuses expression-bound coordinates, sketch/group profiles and modelling-mode changes; hosts validate Solid results before committing. Both functions are pure and do not resolve component references.
 

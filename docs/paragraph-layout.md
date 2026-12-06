@@ -89,7 +89,7 @@ Before the final pass, every paragraph not broken by the first was broken greedi
 `tests/TextLayout_test.cpp` (`[text]`): a Knuth-Plass paragraph whose breaks differ from greedy's, a shrunk line, an
 overfull word (greedy breaks it, the final pass sets it whole), an overfull line's shrink limit, a single word,
 surrogate pairs, soft hyphens taken and not, justification, forced breaks, the final pass and greedy after it, runs in
-their own styles, tabs and trailing spaces, and the paragraphs a prepare keeps. `tests/Multiline_test.cpp`: the editor's
+their own styles, tabs and trailing spaces, and the paragraphs a prepare keeps. `tests/Multiline_test.cpp`: a multi-line input's
 soft hyphen. The suite's `tests/paragraph.json` (`runParagraph` in `ConformanceCases.h`), written by the spec
 repository's `conformance/tools/plref.py`, and its draw-list cases "a paragraph: ...".
 

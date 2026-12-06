@@ -38,7 +38,7 @@
       current = mount(el, core, { ...bundle, root: name }, { fit, size: [w, h], assetBase })
       if (Object.keys(state).length) current.core.patch(state)
       current.draw()
-    } else if (runtime === 'editor') {   // (the editor page's runtime: read only, to judge a difference between the other two)
+    } else if (runtime === 'editor') {   // (an older, separate runtime, found at OOIDGET_EDITOR_RUNTIME: read only, to judge a difference between the other two)
       current = (await legacyEditor()).mountWidget(el, { components: bundle.components, styles: bundle.styles || {} }, name, { scale: 1, state, fit, assetBase })
     } else {
       current = web.mountWidget(el, { components: bundle.components, styles: bundle.styles || {}, tokens: bundle.tokens, fonts: bundle.fonts }, name, { scale: 1, state, fit, assetBase })

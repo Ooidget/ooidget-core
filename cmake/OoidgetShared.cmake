@@ -1,6 +1,6 @@
 # Ooidget's libraries static - the default: each program builds them into itself - or shared (OOIDGET_SHARED, Linux for
-# now): libooidget-core.so.0 and libooidget-ui.so.0, the copy every OoidOS system app shares from its system image
-# (/System/Library/Frameworks/Ooidget.framework). Included by ooidget-core and ooidget-native, each of which builds its
+# now): libooidget-core.so.0 and libooidget-ui.so.0, the one copy a set of applications, built together
+# into one image, share (installed as Ooidget.framework). Included by ooidget-core and ooidget-native, each of which builds its
 # libraries as components of its one shared library:
 #
 #   add_library(<component> ${OOIDGET_LIBRARY_KIND} ...)      STATIC, or OBJECT when shared (its code goes into the library)
@@ -12,7 +12,7 @@
 # Exported: everything of Ooidget's own (its C++ API is every header - the canvas, widgets, host, core - and the Win32 /
 # Direct2D stand-ins in the global namespace that apps call); kept inside: the static libraries linked in (QuickJS,
 # HarfBuzz when fetched: --exclude-libs) and the vendored sources compiled into a component (nanovg, nanosvg: hidden).
-# No ABI promise beyond one system image: its apps and the framework are built together.
+# No ABI promise beyond one image: the applications and the framework are built together.
 #
 # Installed (cmake --install <build> --component Ooidget --prefix <dir>/Ooidget.framework: the component leaves out the
 # fetched projects' own install rules), the framework laid out as macOS lays one out:
@@ -31,7 +31,7 @@ if(OOIDGET_SHARED)
     set(OOIDGET_LIBRARY_KIND OBJECT)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)   # (from the first component on - ooidget-native's canvas is made before its own)
 endif()
-set(OOIDGET_SOVERSION 0)   # (the ABI's: raised when a system image's apps could no longer run on the last one's framework)
+set(OOIDGET_SOVERSION 0)   # (the ABI's: raised when an application built against the last framework could no longer run on it)
 set(OOIDGET_FRAMEWORK_VERSION "Versions/A")
 set(OOIDGET_PACKAGE_DIR "${OOIDGET_FRAMEWORK_VERSION}/Resources/CMake")
 set(OOIDGET_PACKAGE_SOURCE "${CMAKE_CURRENT_LIST_DIR}")

@@ -2,8 +2,8 @@
 
 The portable Core inventory, CPU trace accounting, and budget tool are separate
 so structural counts cannot accidentally become invented timing predictions.
-The [performance contract](../../ooidget-website/routes/spec/performance.md)
-defines timing domains, safe sharing and acceptance requirements.
+This page defines the timing domains and acceptance requirements these tools use; the specification's own text
+(https://github.com/Ooidget/ooidget-spec) does not yet carry a performance contract.
 
 ## Inspect every evaluated instance and group
 
@@ -106,7 +106,7 @@ legacy trace result. This requires a build containing the updated source.
 ## Compare a measured UI with a chosen FPS budget
 
 ```powershell
-node ooidget-core/tools/frame-budget.mjs frame-stats.json 500 0.3 render_ms
+node tools/frame-budget.mjs frame-stats.json 500 0.3 render_ms
 ```
 
 This requests a 500 Hz interval (2 ms), reserving 0.3 ms for other application
@@ -130,7 +130,7 @@ these are not directly interchangeable with the CLI input schema. The optional
 For an explicitly selected row, the normalized report can be checked directly:
 
 ```powershell
-node ooidget-core/tools/frame-budget.mjs joined-costs.json 500 0.3 instances.0.measuredCpuMs.inclusive
+node tools/frame-budget.mjs joined-costs.json 500 0.3 instances.0.measuredCpuMs.inclusive
 ```
 
 Inspect `cpuCapture.host` and the row's path and `cpuTimingStatus` before selecting
@@ -144,7 +144,16 @@ are continuing work; these APIs do not claim they are complete.
 
 ## Run the portable examples
 
-From the workspace root, build the probes in a compatible Core build:
+On Linux and macOS, from this repository's root (the probes are part of the default build; run on Linux):
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target ooidget_cost_inventory_probe ooidget_instance_cost_probe ooidget_render_cost_report_probe
+(cd build && ./ooidget_cost_inventory_probe && ./ooidget_instance_cost_probe && ./ooidget_render_cost_report_probe synthetic-report.json)
+node tools/frame-budget.mjs build/synthetic-report.json 500 0.3 instances.0.measuredCpuMs.inclusive
+```
+
+On Windows, from the workspace root, build the probes in a compatible Core build:
 
 ```powershell
 cmake -S ooidget-core -B build-cost-examples -DOOIDGET_CORE_TESTS=ON
