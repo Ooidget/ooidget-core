@@ -1,4 +1,4 @@
-// The Tonal kit's controls on the page: each state drawn by the core on wasm against the web runtime (the editor page's
+// The Tonal kit's controls on the page: each state drawn by the core on wasm against the web runtime (the authoring tool page's
 // runtime as a third opinion, as parity.test.mjs), then played through Chrome's own input on wasm, its state after each step.
 // tests/Controls_test.cpp plays the same steps on the core natively.
 //   node wasm/tests/controls.test.mjs [--variant os-lto] [--out <dir>] [--only <component>]
@@ -60,7 +60,7 @@ try {
   const plain = await chrome.evaluate(`core.plain(${JSON.stringify(components)}, ${JSON.stringify(read(kit, 'tonal', 'tonal.tokens.json'))})`)
   const bundle = { components: plain }
 
-  // (drawn: wasm against the web runtime, else the editor page's)
+  // (drawn: wasm against the web runtime, else the authoring tool page's)
   for (const [name, { w, h, states }] of Object.entries(drawn)) {
     if (ONLY && ONLY !== name) continue
     for (const { label, state: st } of states) {

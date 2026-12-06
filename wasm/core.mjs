@@ -160,7 +160,7 @@ export async function createCore ({ moduleUrl, measure = true, wasmBinary, field
         setTokens: tokens => withText(JSON.stringify({ tokens }), p => M._oo_tokens(h, p)),   // (the host's, over the bundle's)
         setThemes: themes => withText(JSON.stringify({ themes }), p => M._oo_tokens(h, p)),   // (["Mode/dark"]: the sets of the bundle's $themes these pick)
         reducedMotion: on => M._oo_reduced_motion(h, on),
-        slotFallbacks: on => M._oo_slot_fallbacks(h, on),   // (a host that draws no slots - an editor, a preview: each slot's fallback in its place)
+        slotFallbacks: on => M._oo_slot_fallbacks(h, on),   // (a host that draws no slots - an authoring tool, a preview: each slot's fallback in its place)
         env: e => withText(JSON.stringify(e), p => M._oo_env(h, p)),   // (expressions.md's env, what the host knows: shape, hover, rotary, dark, themes)
         glide: () => M._oo_glide(h),
         menuChosen: (path, id, t) => withText(path, a => withText(JSON.stringify(id), b => !!M._oo_menu_chosen(h, a, b, t ?? performance.now()))),

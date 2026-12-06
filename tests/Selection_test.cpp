@@ -1,5 +1,5 @@
 // Text selection (layers.md's "Text selection"): selectable text and runs layers hit through their laid-out lines - the
-// editor's caret stops -, a drag across them in drawing order, a word and a layer by clicks, Shift to extend, Ctrl+A and
+// authoring tool's caret stops -, a drag across them in drawing order, a word and a layer by clicks, Shift to extend, Ctrl+A and
 // Ctrl+C, the clear rules, the highlight under the glyphs, auto-scroll; and the context menu the core draws over it.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -166,7 +166,7 @@ TEST_CASE("selection: an empty layer of no runs at the selection's focus: the ke
     CHECK(r.c.selectionText() == "hello");
 }
 
-TEST_CASE("selection: a drag selects from the press to the pointer, at the editor's caret stops; the press is held back from the parts", "[core][selection]")
+TEST_CASE("selection: a drag selects from the press to the pointer, at the authoring tool's caret stops; the press is held back from the parts", "[core][selection]")
 {
     Reader r(page());
     r.drag(21, 8, 61, 8);   // (x 21: nearest the stop at 20, before "l"; 61: at 60, before "w")
@@ -193,7 +193,7 @@ TEST_CASE("selection: a plain click selects nothing, clears what was, and reache
     CHECK(r.count("clicks") == 1);
 }
 
-TEST_CASE("selection: a double click selects the word, a triple click the layer, as the editor's double click finds a word", "[core][selection]")
+TEST_CASE("selection: a double click selects the word, a triple click the layer, as the authoring tool's double click finds a word", "[core][selection]")
 {
     Reader r(page());
     r.now += 1000;
@@ -562,7 +562,7 @@ TEST_CASE("selection: a drag past a scroller's edge scrolls it, and selects the 
     CHECK(r.c.selectionText() == "ine\n\nline\n\nline\n\nli");
 }
 
-TEST_CASE("selection: an edited field keeps its own selection; a press on it drops the text's, and its keys are the editor's", "[core][selection]")
+TEST_CASE("selection: an edited field keeps its own selection; a press on it drops the text's, and its keys are the authoring tool's", "[core][selection]")
 {
     const json field = { { "size", { 200, 20 } },
                          { "focusable", true },
@@ -577,7 +577,7 @@ TEST_CASE("selection: an edited field keeps its own selection; a press on it dro
     r.click(50, 80);   // (the field: "selectable" on an input is ignored)
     CHECK(r.c.selection().is_null());
     REQUIRE(r.c.editing());
-    r.key(kA, false, true);   // (the editor's select all)
+    r.key(kA, false, true);   // (the authoring tool's select all)
     r.key(kC, false, true);
     CHECK(r.clip == "abc");
     CHECK(r.c.selection().is_null());

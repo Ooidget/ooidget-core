@@ -1,7 +1,7 @@
 // Multi-line text editing (layers.md's "Multi-line input"): an input with "multiline" wraps its text at its box's width,
 // Return types a newline, the caret and the selection have each line's geometry, Up and Down keep a goal x, Home and End
 // act on the visual line, the view scrolls to keep the caret in sight and gives its content height and scroll; a click
-// places the caret at once; shortcuts the editor does not use reach the component. A single-line input is as before.
+// places the caret at once; shortcuts the authoring tool does not use reach the component. A single-line input is as before.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -411,7 +411,7 @@ TEST_CASE("editing: a single line typed into straight after the click that began
     CHECK(s.text() == "abcdX");
 }
 
-TEST_CASE("editing: Ctrl or Cmd with a key the editor does not use reaches the component, the edit going on", "[core][multiline]")
+TEST_CASE("editing: Ctrl or Cmd with a key the authoring tool does not use reaches the component, the edit going on", "[core][multiline]")
 {
     json d = area("abc");
     d["interaction"] = "({ key(s, k) { if (k.key === 's' && (k.ctrl || k.meta)) return { saved: (s.saved || 0) + 1 } } })";
@@ -426,7 +426,7 @@ TEST_CASE("editing: Ctrl or Cmd with a key the editor does not use reaches the c
     a.c.key(save, a.now += 1);
     CHECK(a.c.state.value("saved", 0) == 2);
     ooidget::KeyEvent copy{ 'C', "c", "KeyC", false, true, false, false };
-    a.c.key(copy, a.now += 1);   // (one the editor does use: not the component's)
+    a.c.key(copy, a.now += 1);   // (one the authoring tool does use: not the component's)
     CHECK(a.c.state.value("saved", 0) == 2);
 }
 

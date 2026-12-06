@@ -155,7 +155,7 @@ struct LineStops {
 LineStops stopsOf(const Paragraph& p, const Line& l, uint32_t unit);
 
 // The word around a place, as a double click selects it: from the place after the white space before it to the white
-// space after it (white space: ASCII's - the editor's text is UTF-8 and a paragraph's UTF-16, so the caller says what is
+// space after it (white space: ASCII's - the authoring tool's text is UTF-8 and a paragraph's UTF-16, so the caller says what is
 // at a place and how a place steps by a character)
 template <class Space, class Back, class On> std::pair<int, int> wordAround(int at, int size, const Space& space, const Back& back, const On& on)
 {

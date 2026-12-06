@@ -26,10 +26,10 @@ const check = async (label, spec, viewport) => {
   await chrome.evaluate(`show(${JSON.stringify({ ...spec, runtime: 'wasm' })})`); const wasm = await chrome.shot(...viewport)
   const c = compare(wasm, web); console.log(`${label}  ${summary(c)}`)
   let held = c
-  if (!c.identical && !spec.bundle.modules) {   // (a difference: the editor page's runtime as a third opinion)
+  if (!c.identical && !spec.bundle.modules) {   // (a difference: the authoring tool page's runtime as a third opinion)
     await chrome.evaluate(`show(${JSON.stringify({ ...spec, runtime: 'editor' })})`); const editor = await chrome.shot(...viewport)
-    const s = compare(wasm, editor); console.log(`   against the editor page's runtime: ${summary(s)}`)
-    // (the toolbars' icons - a layer's "use": "$icon", from a child's props - @ooidget/web does not draw them: that case held to the editor page's; the section, since core-editor's number field: @ooidget/web behind on it, wasm and the editor page's alike to the pixel)
+    const s = compare(wasm, editor); console.log(`   against the authoring tool page's runtime: ${summary(s)}`)
+    // (the toolbars' icons - a layer's "use": "$icon", from a child's props - @ooidget/web does not draw them: that case held to the authoring tool page's; the section, since the authoring tool's number field: @ooidget/web behind on it, wasm and the authoring tool page's alike to the pixel)
     if (WEB_LACKS.test(label)) held = s
   }
   if (OUT) {

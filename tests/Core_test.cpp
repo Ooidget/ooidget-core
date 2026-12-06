@@ -3236,7 +3236,7 @@ TEST_CASE("a value moving at the root builds again only the parts that read it, 
 
 TEST_CASE("one core shown to two people in turn, each with a state of their own: each one's tree kept, nothing built again at rest", "[core][layout]")
 {
-    // (the editor's interface hosts: one core each, every person's frame made on it with that person's state - a frame of one
+    // (the authoring tool's interface hosts: one core each, every person's frame made on it with that person's state - a frame of one
     // keeps what that one's last built; another's frame in between costs it nothing)
     const json leaf = { { "size", { 10, 10 } }, { "state", { { "v", 0 } } }, { "layers", kBoxLayer } };
     const json def = { { "size", { 100, 40 } },
@@ -3280,7 +3280,7 @@ TEST_CASE("one core shown to two people in turn, each with a state of their own:
 
 TEST_CASE("a row narrowed and widened again, children shown and gone by their when: each frame the one built whole", "[core][layout]")
 {
-    // (the editor's sides: a strip, a list that gives way first, a gap, a cube - its window narrowed and widened, the list's
+    // (the authoring tool's sides: a strip, a list that gives way first, a gap, a cube - its window narrowed and widened, the list's
     // items arriving after it first laid out; whatever the core kept from an earlier frame, the same frame as a fresh core's)
     const json row = { { "size", { 20, 20 } }, { "state", { { "label", "" } } }, { "layers", json::array({ { { "text", "s.label" } } }) } };
     const json column = { { "size", { 156, 300 } },
@@ -3714,7 +3714,7 @@ TEST_CASE("layout in the tree: a root without a layout fits by its scaling, minS
 
 TEST_CASE("a state put back from before the first layout gets its definition's defaults, its own values kept", "[state]")
 {
-    // (the editor keeps each person's state and puts it back; one kept before anything was laid out had none of the defaults, and the
+    // (the authoring tool keeps each person's state and puts it back; one kept before anything was laid out had none of the defaults, and the
     // definition unchanged, they were never added: a frame sized from them came out empty)
     const json def = { { "size", { 100, 40 } }, { "state", { { "rowH", 26 }, { "label", "" } } } };
     Core c;

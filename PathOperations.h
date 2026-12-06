@@ -1,4 +1,4 @@
-// Shared vector path authoring operations used by editor tools; standard M/L/C/Z output.
+// Shared vector path authoring operations used by authoring tools; standard M/L/C/Z output.
 #pragma once
 #include <vector>
 #include <string>

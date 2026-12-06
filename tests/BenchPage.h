@@ -1,5 +1,5 @@
 #pragma once
-// A whole page for the frame benches: a project bundle ({ tokens, components }, as the editor's projects bundle it) by its root
+// A whole page for the frame benches: a project bundle ({ tokens, components }, as the authoring tool's projects bundle it) by its root
 // component, every child's state bound through to the root's, as an app that drives a page from its own state does.
 //   OOIDGET_BENCH_BUNDLE=<bundle.json> OOIDGET_BENCH_ROOT=<component> [OOIDGET_BENCH_SETS=<token set>] [OOIDGET_BENCH_KEY=<a child's state key>]
 //   [OOIDGET_BENCH_STATE=<a JSON object into the root's state>] [OOIDGET_BENCH_FRAMES=<n, 300>] [OOIDGET_BENCH_ONLY=still|moving]

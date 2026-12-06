@@ -12,7 +12,7 @@
 namespace ooidget {
 
 // Why a module does not compile: the engine's words ("SyntaxError: ...") and the place, line and column from 1, the
-// column in UTF-16 units (an editor's). line 0: the engine names no place (an export of a name nothing declares).
+// column in UTF-16 units (an authoring tool's). line 0: the engine names no place (an export of a name nothing declares).
 struct ModuleError {
     std::string message;
     int line = 0;

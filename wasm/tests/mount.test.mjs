@@ -1,6 +1,6 @@
-// Every component of a bundle mounted on wasm and on another runtime, at rest, hovered and pressed (each settled). The bundle is the editor's /ui.json, read from a file or from the port an editor serves it on; without one, nothing is run.
+// Every component of a bundle mounted on wasm and on another runtime, at rest, hovered and pressed (each settled). The bundle is the authoring tool's /ui.json, read from a file or from the port an authoring tool serves it on; without one, nothing is run.
 //   OOIDGET_UI_FILE=ui.json | OOIDGET_UI_PORT=7395 node wasm/tests/mount.test.mjs [--runtime web|editor] [--only a,b] [--variant os-lto]
-//   --runtime: web (@ooidget/web) or editor (the runtime the editor serves, from OOIDGET_EDITOR_RUNTIME or ooidget-web). @ooidget/web runs this
+//   --runtime: web (@ooidget/web) or editor (the runtime the authoring tool serves, from OOIDGET_EDITOR_RUNTIME or ooidget-web). @ooidget/web runs this
 //   core (its src/core, copied from this tree and its wasm build): the same SVG in the same browser, so against it every state must be
 //   identical - a difference is a stale copy, nothing to list. Against editor: within the spec's rendering tolerance, its differences listed
 import assert from 'node:assert/strict'

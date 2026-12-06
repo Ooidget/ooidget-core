@@ -2,7 +2,7 @@
 // A multi-line input's text in lines at a width (layers.md's "Multi-line input"): prepared as runs - one in its style, or
 // a decorated input's - and broken greedily as TextLayout.h breaks a paragraph - an edit measures again only the paragraph
 // it touched, another width only breaks them again. Each line is as tall as its tallest visible run, a paragraph inset
-// and spaced as its block says. The lines then answer what an editor asks: the line a caret is on or at a y, its x along
+// and spaced as its block says. The lines then answer what an authoring tool asks: the line a caret is on or at a y, its x along
 // it, the caret nearest an x. Geometry only, in the units it was measured in: the measure, the box, the scroll and the
 // drawing are the core's (Core.cpp's evalWrapped).
 #include "TextLayout.h"

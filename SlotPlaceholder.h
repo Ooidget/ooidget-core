@@ -1,4 +1,4 @@
-// The placeholder a slot shows where no host draws it (an editor, a preview, a snapshot): white diagonal hatching on its
+// The placeholder a slot shows where no host draws it (an authoring tool, a preview, a snapshot): white diagonal hatching on its
 // box - its corners the slot layer's own radius, as a shape's - and "slot: name" centred in grey. One look for the
 // window (OoidgetHost) and the page (SvgWrite): both read these numbers and this outline.
 #pragma once

@@ -1,7 +1,7 @@
 // layers.md's Blending on the page: blend.json's panel drawn by the core on wasm as SVG in headless Chrome at 100 % and 125 %,
 // held to the window's pixels (1 level per channel at 99.9 % of them) and its knobs' probes.
 //   OOIDGET_BLEND_OUT=<dir> ooidget_ui_kit_tests "[blend]"          (writes the window's, blend-100.png and blend-125.png)
-//   node wasm/tests/blend.test.mjs <dir> [--variant os-lto] [--out <dir>] [--window blend-skia]   (the Skia frame's, as the editor's window draws)
+//   node wasm/tests/blend.test.mjs <dir> [--variant os-lto] [--out <dir>] [--window blend-skia]   (the Skia frame's, as the authoring tool's window draws)
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'

@@ -237,7 +237,7 @@ inline json property(const json& document, const std::string& path, const json& 
     out[at] = value;
     return out;
 }
-// Repeated layouts can be constructed from one authored item through the editor.
+// Repeated layouts can be constructed from one authored item through the authoring tool.
 inline json resizeList(const json& document, const std::string& path, size_t count)
 {
     if (count > 8192) throw std::invalid_argument("A repeated list is limited to 8192 items");

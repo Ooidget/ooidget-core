@@ -66,7 +66,7 @@ inline bool utf8(std::string_view s)
     return true;
 }
 // The long strings a script was handed lately, as it holds them. A JavaScript string cannot be changed, so every call
-// may be handed the same one: an editor's text goes to a score of calls at each key, and decoding it for each costs more
+// may be handed the same one: an authoring tool's text goes to a score of calls at each key, and decoding it for each costs more
 // than the rest of them. The owner clears it before its context goes.
 class LongStrings {
 public:

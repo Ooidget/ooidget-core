@@ -23,7 +23,7 @@ const key = async (k, modifiers = 0, code = k.length === 1 ? `Digit${k}` : k) =>
 }
 const settle = () => chrome.evaluate('new Promise(r => setTimeout(r, 400)).then(() => rafs(2))')   // (past a hover's or press's motion: each runtime's frames fall differently while it runs)
 let failed = 0
-// (the reference: the editor page's runtime; INPUT_REF=web for @ooidget/web)
+// (the reference: the authoring tool page's runtime; INPUT_REF=web for @ooidget/web)
 const REF = process.env.INPUT_REF || 'editor'
 async function play (name, spec, size, steps, watch, pixels = true) {
   const seen = {}
@@ -53,7 +53,7 @@ try {
   const knob = await play('knob', { bundle, name: 'tonal_knob', w: 52, h: 52 }, [52, 52], [
     ['hover', () => hover(26, 26)],
     // ('shown': its pixels printed, not held. A press: within 27 of 255, the same elements, not yet explained. 'spec': held by the asserts
-    // below, input.md's Focus: the editor page's runtime keeps a lone focusable focused through Tab, @ooidget/web takes no key on it)
+    // below, input.md's Focus: the authoring tool page's runtime keeps a lone focusable focused through Tab, @ooidget/web takes no key on it)
     ['press', () => mouse('mousePressed', 26, 26), 'shown'],
     ['drag up 20', async () => { for (let y = 25; y >= 6; --y) await mouse('mouseMoved', 26, y) }],
     ['release', () => mouse('mouseReleased', 26, 6)],

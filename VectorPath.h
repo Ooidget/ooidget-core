@@ -14,7 +14,7 @@ struct Cubic { std::array<Point, 4> points{}; };
 
 // Prepared geometry contains no strings, JSON or heap ownership. Prepare on a
 // control thread; evaluate is bounded and allocation-free. This is an explicit
-// cubic model, not Serum's proprietary bend-scalar interpretation.
+// cubic model, not another tool's proprietary bend-scalar interpretation.
 class PreparedPath {
     std::array<Cubic, 64> segments_{};
     size_t count_ = 0;
@@ -83,7 +83,7 @@ public:
 
     // Explicit equal-duration-per-segment traversal, clamped position [0,1].
     // Hosts own looping/rate/direction and may add another timing policy. No
-    // constant-speed, bandlimiting or Serum playback equivalence is implied.
+    // constant-speed, bandlimiting or other-product playback equivalence is implied.
     std::optional<Sample> evaluate(double position) const noexcept
     {
         if (!count_ || !std::isfinite(position)) return std::nullopt;

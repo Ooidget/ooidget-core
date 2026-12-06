@@ -440,7 +440,7 @@ void Plugins::Impl::bindRegistry(Plugin& pl)
 }
 
 // what a plugin opens or joins: extension points (its own, by name), contributions to another's, the peers it waits
-// for, and (when granted) what it adds to the editor
+// for, and (when granted) what it adds to the authoring tool
 void Plugins::Impl::bindHooks(Plugin& pl)
 {
     pl.registry.point = [](void* r, const char* e, const char* n, const char*) -> OoStatus {

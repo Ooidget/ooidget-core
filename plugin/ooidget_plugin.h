@@ -85,7 +85,7 @@ enum {
     OO_CAP_FS_PROJECT = 1u << 3, /* read and write in the open project */
     OO_CAP_NET = 1u << 4,
     OO_CAP_JOBS = 1u << 5, /* long work on the host's workers */
-    OO_CAP_EDITOR = 1u << 6, /* tools, panels, kinds in an editor */
+    OO_CAP_EDITOR = 1u << 6, /* tools, panels, kinds in an authoring tool */
     OO_CAP_COMMANDS = 1u << 7,
     OO_CAP_CLOCK = 1u << 8 /* time: makes what it draws not deterministic */
 };
@@ -159,7 +159,7 @@ typedef struct OoRegistry {
     /* a contribution to another extension's point: one it requires or enhances, present (OO_UNSUPPORTED if absent) */
     OoStatus (*contribute)(void* registry, const char* extension, const char* point, OoContributionFn fn, void* self);
     OoStatus (*on_peer_ready)(void* registry, const char* extension, OoPeerReadyFn fn, void* self);
-    /* an editor's own: a tool, a panel (an Ooidget component and its commands), a kind of component (OO_CAP_EDITOR) */
+    /* an authoring tool's own: a tool, a panel (an Ooidget component and its commands), a kind of component (OO_CAP_EDITOR) */
     OoStatus (*editor)(void* registry, const char* extension, const char* what, const char* description_json);
 } OoRegistry;
 

@@ -67,7 +67,7 @@ public:
     std::vector<std::string> layerKinds() const;
     std::vector<std::string> functions() const;
     std::vector<std::string> commands() const;
-    std::vector<nlohmann::json> editor(const std::string& what) const;   // (an editor's tools, panels, kinds: their descriptions)
+    std::vector<nlohmann::json> editor(const std::string& what) const;   // (an authoring tool's tools, panels, kinds: their descriptions)
     // an extension point's contributions called in turn with the same input: their answers
     std::vector<nlohmann::json> contributions(const std::string& point, const nlohmann::json& input) const;
     bool hasPoint(const std::string& point) const;

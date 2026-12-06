@@ -1,4 +1,4 @@
-// What the editor's page asks of the wasm mount beyond what @ooidget/web has, so held on wasm alone: takes, tooltipBeside, ui.ctrl, ui.alt, ui.button.
+// What the authoring tool's page asks of the wasm mount beyond what @ooidget/web has, so held on wasm alone: takes, tooltipBeside, ui.ctrl, ui.alt, ui.button.
 //   node wasm/tests/editorhost.test.mjs [--variant os-lto]
 import assert from 'node:assert/strict'
 import { serve, sleep, startChrome } from './helpers.mjs'
@@ -42,7 +42,7 @@ try {
   await mouse('mouseMoved', 41, 40, 'none', CTRL); assert.equal(await shown(), 'held', 'Ctrl held, drawn anew')
   await mouse('mousePressed', 41, 40, 'left', CTRL | ALT); assert.equal(await seen(), 'true,true,0'); await mouse('mouseReleased', 41, 40, 'left', CTRL | ALT)
   await mouse('mousePressed', 41, 40, 'middle'); assert.equal(await seen(), 'false,false,1'); await mouse('mouseReleased', 41, 40, 'middle')
-  // a host's own events, under a pointer id the browser does not know (the editor's flat part): the press still lands
+  // a host's own events, under a pointer id the browser does not know (the authoring tool's flat part): the press still lands
   const told = "new PointerEvent('pointerdown', { clientX: 41, clientY: 40, pointerId: 9999, button: 0, buttons: 1 })"
   await chrome.evaluate(`current().svg.dispatchEvent(${told})`); assert.equal(await seen(), 'false,false,0', 'a press by an unknown pointer')
   await chrome.evaluate("current().svg.dispatchEvent(new PointerEvent('pointerup', { clientX: 41, clientY: 40, pointerId: 9999, button: 0 }))")
