@@ -3015,9 +3015,13 @@ std::string pathUnder(const std::string& path, const std::string& under)
 
 // ("$edit": true - the node's input edited, as a click on a field begins it: a rename from a menu or a key -, or a path
 // under it - that part's. The part has to have one; an edit under way elsewhere is committed first, as a press elsewhere
-// commits it)
+// commits it. "$edit": false - the node's own edit over, nothing committed: a field its part puts back as it was)
 void Core::editRequested(const Node& n, const json& target)
 {
+    if (target == false) {
+        if (edit_.active && edit_.path == n.path) endEdit(false);
+        return;
+    }
     const Node* part = target == true ? &n : target.is_string() ? find(pathUnder(n.path, target)) : nullptr;
     if (!part) return;
     const InputHit hit = editableInputOf(*part);
@@ -3808,15 +3812,46 @@ bool Core::pointerMove(float x, float y, double nowMs)
         if (dragged_) call(*n, "drag", json::array({ pressState_, dx, dy, ui(*n), viewOf(*n) }));   // (its state as pressed, how far, and its state now - the web's five)
         return true;
     }
-    const Node* n = at(x, y);
+    return hoverTo(at(x, y), x, y);
+}
+
+// (the pointer rests on n now, or on nothing: the part it left and the one it came to are told)
+bool Core::hoverTo(const Node* n, float x, float y)
+{
     const bool set = n != nullptr;
     const std::string path = n ? n->path : std::string(), region = n ? regionOf(*n, x, y) : std::string();
     if (set == hoverSet_ && path == hover_ && region == hoverRegion_)
         return n && (exprsOf(*n).uiLayers | exprsOf(*n).uiAside) & UiPointer;   // (the same part: a change only to what reads where the pointer is)
+    const bool moved = set != hoverSet_ || path != hover_, was = hoverSet_;
+    const std::string from = hover_;
     hoverSet_ = set;
     hover_ = path;
     hoverRegion_ = region;
+    if (moved && was) tellPointer(from, "pointerleave");
+    if (moved && set) tellPointer(path, "pointerenter");
     return true;
+}
+
+void Core::tellPointer(const std::string& path, const char* handler)
+{
+    if (const Node* n = nodeAt(path)) call(*n, handler, json::array({ viewOf(*n), ui(*n) }));
+}
+
+bool Core::auxClick(float x, float y, double nowMs)
+{
+    now_ = nowMs;
+    pointerX_ = x;
+    pointerY_ = y;
+    if (menu_.isOpen()) {
+        menu_.close();
+        return true;
+    }
+    for (const Node* n = at(x, y); n; n = above(*n))
+        if (script_->has(n->scriptKey, "auxclick")) {
+            call(*n, "auxclick", json::array({ viewOf(*n), ui(*n) }));
+            return true;
+        }
+    return false;
 }
 
 // (an instance with no handler lets an event pass to its parent. A field or a focusable part keeps its press)
@@ -4035,6 +4070,7 @@ bool Core::pointerCancel(double nowMs)
     down_.clear();
     downRegion_.clear();
     pointerX_ = pointerY_ = -1e6f;
+    if (hoverSet_) tellPointer(hover_, "pointerleave");
     hoverSet_ = false;
     hover_.clear();
     if (const Node* n = find(path)) {
@@ -4629,6 +4665,7 @@ void Core::focusOut()
     focus_.clear();
     focusSet_ = false;
     focusVisible_ = false;
+    if (hoverSet_) tellPointer(hover_, "pointerleave");   // (what a part shows for the pointer resting on it ends with the window's keys)
 }
 
 bool Core::offerKey(const Node& n, const json& event, bool ctrl, bool alt)
@@ -8311,6 +8348,13 @@ void Core::keepPlacement(RunsPass& p, PreparedText& t)
     for (const RunsOp::Line& l : p.op.lines) t.lineX.push_back(l.x);
 }
 
+namespace {
+// (where the units [a, b) of a text begin and end on its line l - the line's own ends where they go past it -, from the
+// line's start; next: the next line's first unit, unit: l's paragraph's)
+std::pair<float, float> lineSpan(const typeset::LineStops& s, const typeset::Line& l, uint32_t unit, uint32_t next, uint32_t a, uint32_t b)
+{ return { s.x(std::max(a, l.start) - unit), b >= next ? s.x(s.next) : s.x(b - unit) }; }
+}
+
 // (the selection's part of a selectable paragraph, under its glyphs: on each line it covers, from its start - or the
 // line's - to its end - or the line's, a selected line feed shown past it -, the line's height, in the `selection`
 // token's colour - its own alpha, else the authoring tool's selection's)
@@ -8331,7 +8375,8 @@ void Core::selectionFills(RunsPass& p, const PreparedText& t)
         if (a >= next || b <= l.start) continue;
         const typeset::LineStops s = typeset::stopsOf(prepared.paragraph(l.para), l, unit);
         const float mark = l.ending == typeset::End::Paragraph && l.para + 1 < prepared.size() ? p.runs.front().size * kNewlineMark : 0;
-        const float x0 = s.x(std::max(a, l.start) - unit), x1 = b >= next ? s.x(s.next) + mark : s.x(b - unit);
+        const auto [x0, past] = lineSpan(s, l, unit, next, a, b);
+        const float x1 = b >= next ? past + mark : past;
         p.op.fills.push_back({ { t.lineX[li] + x0, t.top + t.lineTops[li], x1 - x0, t.lineTops[li + 1] - t.lineTops[li] }, ink.rgb, alpha, 0 });
     }
     highlighted_.insert(t.path);
@@ -8696,6 +8741,21 @@ uint32_t Core::offsetAt(const PreparedText& t, const Node& n, float x, float y) 
     return unit + typeset::stopsOf(t.prepared.paragraph(l.para), l, unit).nearest(x - dx - t.lineX[li]);
 }
 
+bool Core::overText(const PreparedText& t, const Node& n, uint32_t a, uint32_t b, float x, float y) const
+{
+    if (!t.placed()) return false;
+    const float dx = n.r.x - t.nodeX, dy = n.r.y - t.nodeY;
+    const auto& lines = t.prepared.lines();
+    for (size_t li = 0; li < lines.size(); ++li) {
+        const typeset::Line& l = lines[li];
+        const uint32_t next = li + 1 < lines.size() ? lines[li + 1].start : t.prepared.units() + 1, unit = t.prepared.unitOf(l.para);
+        if (a >= next || b <= l.start) continue;
+        const auto [x0, x1] = lineSpan(typeset::stopsOf(t.prepared.paragraph(l.para), l, unit), l, unit, next, a, b);
+        if (Rect{ t.lineX[li] + dx + x0, t.top + dy + t.lineTops[li], x1 - x0, t.lineTops[li + 1] - t.lineTops[li] }.contains(x, y)) return true;
+    }
+    return false;
+}
+
 // (a selectable layer of an instance whose box holds a point - the topmost -, and the place there)
 std::optional<Core::TextPoint> Core::textIn(const Node& n, float x, float y) const
 {
@@ -8935,10 +8995,44 @@ bool Core::copySelectionText()
     return true;
 }
 
+// (as textUnder, for a view that asks for the word under a secondary press - "contextSelects": "word", on the text's
+// instance or one above it -: a part with "textThrough", a link laid over its words, is not in the way)
+std::optional<Core::TextPoint> Core::wordTextUnder(float x, float y) const
+{
+    for (const Node* n = at(x, y); n; n = above(*n)) {
+        if (ownsInput(*n) && !flag(*n->def, "textThrough")) return std::nullopt;
+        const auto t = textIn(*n, x, y);
+        if (!t) continue;
+        for (const Node* o = n; o; o = above(*o))
+            if (o->def->value("contextSelects", std::string()) == "word") return t;
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// (the word drawn under the point selected, as a double click selects it - unless the selection is there already; on no
+// word, the selection as it was)
+void Core::selectWordUnder(const TextPoint& t, float x, float y)
+{
+    const Node* n = nodeAt(t.path);
+    const PreparedText* text = n ? selectableText(*n, t.layer) : nullptr;
+    if (!text) return;
+    const auto [a, b] = text->prepared.wordAt(t.offset);
+    if (a >= b || !overText(*text, *n, a, b, x, y)) return;
+    if (const auto part = selectedIn(t.path, t.layer, text->prepared.units()); part && overText(*text, *n, part->first, part->second, x, y)) return;
+    setSelection({ t.path, t.layer, a }, { t.path, t.layer, b });
+}
+
 // (a secondary press on selectable text: the runtime's menu over it - Copy enabled on the selection; elsewhere on the text
-// the selection cleared first, Copy disabled. Elsewhere, nothing: the press is the parts', as before)
+// the selection cleared first, Copy disabled. Elsewhere, nothing: the press is the parts', as before. In a view that
+// asks for the word: the word under the press selected - an edit under way done first -, and nothing cleared)
 bool Core::textMenuAt(float x, float y)
 {
+    if (const auto t = wordTextUnder(x, y)) {
+        if (edit_.active) endEdit(true);
+        selectWordUnder(*t, x, y);
+        return openTextMenu(x, y, t->path);
+    }
     const auto t = edit_.active ? std::nullopt : textUnder(x, y);
     if (!t) return false;
     if (const auto [start, end] = selectionSpan(); select_.on && (before(*t, start) || !before(*t, end))) dropSelection();
@@ -8955,7 +9049,7 @@ bool Core::openTextMenu(float x, float y, const std::string& path)
                                    separator,
                                    { "Select All", menu::shortcutLabel('A', platform), "selectAll", true, false } };
     for (const Node* n = nodeAt(path); n; n = above(*n)) {
-        const std::vector<menu::Item> more = menu::itemsOf(n->def->value("contextItems", json()));
+        const std::vector<menu::Item> more = menu::itemsOf(n->def->value("contextItems", json()), "command", select_.on);
         if (more.empty()) continue;
         items.push_back(separator);
         items.insert(items.end(), more.begin(), more.end());

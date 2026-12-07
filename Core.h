@@ -249,6 +249,7 @@ public:
     bool pointerCancel(double nowMs);
     bool modalOpen() const;
     bool contextMenu(float x, float y, double nowMs);
+    bool auxClick(float x, float y, double nowMs);   // (a middle button's click: the "auxclick" of the part under it, or of the first above it that has one)
     // (+ away from the user. With Shift alone held, over a part that takes the wheel across before it takes it up and
     // down, it goes there instead, turned down as to the right: a mouse with no horizontal wheel)
     bool wheel(float x, float y, float notches, double nowMs);
@@ -1219,6 +1220,7 @@ protected:
     std::optional<TextPoint> textUnder(float x, float y) const;   // (the selectable text a press there starts a selection in)
     std::optional<TextPoint> textIn(const Node& n, float x, float y) const;
     uint32_t offsetAt(const PreparedText& t, const Node& n, float x, float y) const;
+    bool overText(const PreparedText& t, const Node& n, uint32_t a, uint32_t b, float x, float y) const;   // (the units [a, b) drawn at a point)
     TextPoint textNear(float x, float y);   // (a drag's: the text under the pointer, else the nearest before it in drawing order)
     std::optional<std::pair<float, float>> placeOf(const TextPoint& t) const;   // (a place's x, and its line's bottom)
     std::pair<TextPoint, TextPoint> selectionSpan() const;   // (its start and its end, in drawing order)
@@ -1238,6 +1240,10 @@ protected:
     bool pressAt(float x, float y);   // (a press given to the part under it: pointerDown's, and a plain click's held back)
     // the context menu: opened over the text, the pointer and keys routed to it, an item chosen, drawn over everything
     bool textMenuAt(float x, float y);
+    void tellPointer(const std::string& path, const char* handler);   // (a part told the pointer came onto it or left it)
+    bool hoverTo(const Node* n, float x, float y);
+    std::optional<TextPoint> wordTextUnder(float x, float y) const;   // (the selectable text under a secondary press that selects its word)
+    void selectWordUnder(const TextPoint& t, float x, float y);
     bool openTextMenu(float x, float y, const std::string& path);
     void openPartMenu(const json& items, const Node& n);   // (a part's $menu, drawn: drawsMenus)
     void openMenu(std::vector<menu::Item> items, float x, float y, const std::string& path, bool answers);

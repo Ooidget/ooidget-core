@@ -28,7 +28,7 @@ json fill(const std::string& colour) { return { { "type", "fill" }, { "color", c
 json edge(const std::string& colour) { return { { "type", "stroke" }, { "color", colour }, { "width", 1 } }; }
 }
 
-std::vector<Item> itemsOf(const json& list, const char* commandKey)
+std::vector<Item> itemsOf(const json& list, const char* commandKey, bool selected)
 {
     std::vector<Item> items;
     if (!list.is_array()) return items;
@@ -41,7 +41,8 @@ std::vector<Item> itemsOf(const json& list, const char* commandKey)
         const std::string label = i.value("label", std::string()), command = i.value(commandKey, std::string());
         if (label.empty() || command.empty()) continue;
         const auto swatch = i.find("swatch");
-        items.push_back({ label, i.value("shortcut", std::string()), command, i.value("enabled", true), false, swatch != i.end() && swatch->is_string() ? swatch->get<std::string>() : std::string() });
+        const bool enabled = i.value("enabled", true) && (selected || !i.value("needsSelection", false));
+        items.push_back({ label, i.value("shortcut", std::string()), command, enabled, false, swatch != i.end() && swatch->is_string() ? swatch->get<std::string>() : std::string() });
     }
     return items;
 }

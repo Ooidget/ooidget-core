@@ -5627,3 +5627,31 @@ TEST_CASE("props: a patch is checked by every keyword the interface names, whole
     CHECK(ooidget::schema::patchErrors(odd, { { "any", 1 }, { "o", { { "k", 1 } } } }).empty());
     CHECK(ooidget::schema::patchErrors(odd, { { "toString", 1 } }).size() == 1);
 }
+
+TEST_CASE("pointer: a part is told as the pointer comes onto it and leaves it, and of a middle click", "[core][input]")
+{
+    const json part = { { "size", { 40, 20 } },
+                        { "interaction",
+                          "({ pointerenter(s, ui) { return { $cmd: 'over', $args: { x: ui.rootBox.x } } }, pointerleave() { return { $cmd: 'off' } }, auxclick() { return { $cmd: 'middle' } } })" },
+                        { "layers", json::array() } };
+    const json def = { { "size", { 100, 20 } }, { "children", json::array({ { { "use", "part" }, { "frame", { { "l", 10 }, { "t", 0 }, { "w", 40 }, { "h", 20 } } } } }) } };
+    const Core::Resolve one = [&](const std::string& name) -> const json* { return name == "part" ? &part : nullptr; };
+    Core c;
+    c.fillArea = true;
+    std::vector<std::string> heard;
+    c.onCommand = [&](const json& cmd) { heard.push_back(cmd.value("method", std::string())); };
+    double now = 0;
+    c.frame(def, { 0, 0, 100, 20 }, one, 1, 1, now += 16);
+    c.pointerMove(80, 10, now += 1);
+    CHECK(heard.empty());
+    c.pointerMove(20, 10, now += 1);
+    c.pointerMove(30, 10, now += 1);   // (within it: told once)
+    CHECK(heard == std::vector<std::string>{ "over" });
+    CHECK(c.auxClick(30, 10, now += 1));
+    CHECK_FALSE(c.auxClick(80, 10, now += 1));
+    c.pointerMove(80, 10, now += 1);
+    CHECK(heard == std::vector<std::string>{ "over", "middle", "off" });
+    c.pointerMove(20, 10, now += 1);
+    c.focusOut();
+    CHECK(heard == std::vector<std::string>{ "over", "middle", "off", "over", "off" });
+}

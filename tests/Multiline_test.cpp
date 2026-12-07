@@ -662,6 +662,23 @@ TEST_CASE("editing: \"$edit\" naming a child begins that child's input", "[core]
     CHECK(c.state.value("t", std::string()) == "z");
 }
 
+TEST_CASE("editing: \"$edit\": false ends the node's edit, nothing committed", "[core][multiline]")
+{
+    // (a field put back as it was: Escape passed on to the part, which writes the words it rests on and ends the edit)
+    const json def = { { "size", { 100, 20 } },
+                       { "focusable", true },
+                       { "state", { { "t", "ab" } } },
+                       { "interaction", "({ key(s, k) { if (k.key === 'Escape') return { t: 'back', $edit: false } } })" },
+                       { "layers", json::array({ { { "text", "String(s.t)" }, { "input", { { "text", true }, { "value", "s.t" }, { "commit", "({ t: v })" }, { "passKeys", { "Escape" } } } } } }) } };
+    Area a(def);
+    a.click(5, 10);
+    REQUIRE(a.c.editing());
+    a.type("xy");
+    a.key(0x1B);
+    CHECK_FALSE(a.c.editing());
+    CHECK(a.c.state.value("t", std::string()) == "back");
+}
+
 TEST_CASE("editing: an edit whose part leaves the tree is over, the keys the parts' again", "[core][multiline]")
 {
     json field = area("ab");

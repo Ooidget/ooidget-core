@@ -58,6 +58,11 @@ and where:
   `clipboardSet` port.
 - **A right-click** (`textMenuAt`): on selectable text the menu opens - Copy enabled on the selection; elsewhere on
   text the selection dropped first, Copy disabled.
+- **The word under a right-click**: a component with `"contextSelects": "word"` has the word drawn under the press (the
+  double click's, `Prepared::wordAt`) selected as the menu opens over its text or its parts'; a press on the selection
+  keeps it, and one on no word (past a line's end, between words) leaves what is selected. A part laid over the words
+  that takes input - a link - lets the press reach them with `"textThrough": true`. A `contextItems` entry with
+  `"needsSelection": true` is disabled while nothing is selected.
 - **The menu** (`ContextMenu.h`, `menu::Menu`): a model - its items, its box placed at the pointer and flipped at the
   window's edges (`Core::area_`, the frame's area), the highlighted row, and its drawing as layer JSON (shapes with
   `dropShadow`, `fill` and `stroke` effects; texts). `Core::menuNode` turns the shapes into ops with `evalShape`, as any

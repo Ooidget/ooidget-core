@@ -629,6 +629,52 @@ TEST_CASE("selection menu: on selectable text outside the selection - or with no
     CHECK(r.count("contexts") == 1);
 }
 
+TEST_CASE("selection menu: in a view that asks for it, a right-click selects the word under it; on no word the selection stays", "[core][selection][menu]")
+{
+    const json items = json::array({ { { "label", "Look up" }, { "command", "lookUp" }, { "needsSelection", true } }, { { "label", "Read" }, { "command", "read" } } });
+    Page p = page(kWide);
+    p.text["contextSelects"] = "word";
+    p.text["contextItems"] = items;
+    Reader r(std::move(p));
+    r.c.contextMenu(150, 8, r.now += 1);   // (past the line's end: nothing selected, the word's item disabled)
+    CHECK(r.c.selection().is_null());
+    CHECK(r.c.contextMenuShown()["items"][4]["enabled"] == false);
+    CHECK(r.c.contextMenuShown()["items"][5]["enabled"] == true);
+    REQUIRE(r.c.contextMenu(81, 8, r.now += 1));   // (on "world")
+    CHECK(r.c.selectionText() == "world");
+    CHECK(r.c.contextMenuShown()["items"][0]["enabled"] == true);
+    CHECK(r.c.contextMenuShown()["items"][4]["enabled"] == true);
+    r.move(20, 8);   // (the pointer moving over the menu changes nothing)
+    CHECK(r.c.selectionText() == "world");
+    r.c.contextMenu(54, 8, r.now += 1);   // (the space between the words: as it was)
+    CHECK(r.c.selectionText() == "world");
+    r.c.contextMenu(21, 8, r.now += 1);   // (outside the selection, on another word)
+    CHECK(r.c.selectionText() == "hello");
+    r.key(kEscape);
+    r.drag(21, 8, 91, 8);
+    const std::string dragged = r.c.selectionText();
+    CHECK(dragged.find(' ') != std::string::npos);   // (more than a word)
+    r.c.contextMenu(41, 8, r.now += 1);   // (inside it: kept)
+    CHECK(r.c.selectionText() == dragged);
+    r.c.contextMenu(190, 48, r.now += 1);   // (past a line's end)
+    CHECK(r.c.selectionText() == dragged);
+}
+
+TEST_CASE("selection menu: a part with textThrough lets a right-click reach the words under it; one without keeps it", "[core][selection][menu]")
+{
+    const json over = { { "size", { 40, 20 } }, { "interaction", "({ click() { return {} } })" }, { "layers", json::array() } };
+    for (const bool through : { true, false }) {
+        json link = over;
+        if (through) link["textThrough"] = true;
+        Page p = page(kWide);
+        p.text["contextSelects"] = "word";
+        p.text["children"] = json::array({ { { "use", "link" }, { "frame", { { "l", 0 }, { "t", 0 }, { "w", 60 }, { "h", 20 } } } } });
+        Reader r(std::move(p), [&](const std::string& n) -> const json* { return n == "link" ? &link : nullptr; });
+        r.c.contextMenu(21, 8, r.now += 1);
+        CHECK(r.c.selectionText() == (through ? "hello" : ""));
+    }
+}
+
 TEST_CASE("selection menu: closed by the frame that its instance leaves the tree in", "[core][selection][menu]")
 {
     Reader r(page({ { "size", { 400, 200 } }, { "state", { { "shown", true } } }, { "entry", { { "when", "s.shown" } } } }));
