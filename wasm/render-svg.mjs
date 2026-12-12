@@ -397,7 +397,7 @@ function keyListeners (svg, w, { entry, paste, own, then, after }) {
 
 // --- a widget in an element: the core, this renderer, the browser's input and frames ---------------------------------------
 let nextMount = 0
-export function mount (element, core, bundle, { fit = false, size, scale = 1, occlusion = true, state: initial, onChange, onCommand, onMenu, tokens: hostTokens, themes, fontBase, slotFallbacks, ...host } = {}) {
+function pageWidget (core, bundle, { fit, occlusion, initial, hostTokens, themes, fontBase, slotFallbacks }, host) {
   const w = core.widget(bundle, { fill: fit, fit, occlusion })
   if (slotFallbacks) w.slotFallbacks(true)
   if (fontBase != null && host.assetBase == null) host.assetBase = fontBase
@@ -407,6 +407,11 @@ export function mount (element, core, bundle, { fit = false, size, scale = 1, oc
   const baked = bakedUse(bundle.components, `oo-use${++nextMount}-`), hasBaked = Object.values(bundle.components || {}).some(c => c.flat || c.raster)
   if (hasBaked) { const drawUse = host.drawUse; host = { ...host, drawUse: (name, r, l) => baked(name, r) ?? drawUse?.(name, r, l) } }
   w.page(host)
+  return { w, host }
+}
+
+export function mount (element, core, bundle, { fit = false, size, scale = 1, occlusion = true, state: initial, onChange, onCommand, onMenu, tokens: hostTokens, themes, fontBase, slotFallbacks, ...options } = {}) {
+  const { w, host } = pageWidget(core, bundle, { fit, occlusion, initial, hostTokens, themes, fontBase, slotFallbacks }, options)
   const r = new SvgRenderer(element, host)
   const designSize = (s => s && core.applyTokens(s, w.tokens()))(bundle.components?.[bundle.root]?.widget?.size)   // (its size may be tokens)
   const sized = size || (!fit && designSize ? [designSize[0] * scale, designSize[1] * scale] : null)
