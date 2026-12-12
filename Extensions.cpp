@@ -92,7 +92,8 @@ namespace {
 struct Resolver {
     const Definitions& defs;
     const Provided& runtime;
-    std::map<std::string, Entry> used, required;
+    using Constraints = std::map<std::string, std::set<std::string>>;
+    Constraints minima, used, required;
     std::map<std::string, bool> memo;   // (supported, by name@minimum)
 
     // an extension's definition, or an empty one for an extension not defined
@@ -102,34 +103,33 @@ struct Resolver {
         const auto it = defs.find(n);
         return it == defs.end() ? none : it->second;
     }
-    // the document's extensionsUsed and extensionsRequired (each required one used too), the first entry of a name kept
+    // All explicit declarations constrain the same version, including aliases.
     void read(const json& document)
     {
-        const auto use = [&](Entry e) {
-            if (!used.count(e.name)) used.emplace(e.name, std::move(e));
-        };
-        if (document.contains("extensionsUsed") && document["extensionsUsed"].is_array())
-            for (const auto& e : document["extensionsUsed"]) use(entryOf(defs, e));
-        if (document.contains("extensionsRequired") && document["extensionsRequired"].is_array())
-            for (const auto& e : document["extensionsRequired"]) {
-                Entry en = entryOf(defs, e);
-                required.emplace(en.name, en);
-                use(en);
+        for (const std::string_view key : { "extensionsUsed", "extensionsRequired" }) {
+            const auto list = document.find(key);
+            if (list == document.end() || !list->is_array()) continue;
+            for (const auto& item : *list) {
+                const auto e = entryOf(defs, item);
+                minima[e.name].insert(e.version);
+                used[e.name].insert("");
+                if (key == "extensionsRequired") required[e.name].insert(e.features.begin(), e.features.end());
             }
+        }
     }
     // closure: an extension's requirements are used, and required when it is
-    void close(std::map<std::string, Entry>& map) const
+    void close(Constraints& map, bool collectVersions) const
     {
         std::deque<std::string> queue;
         for (const auto& [n, e] : map) queue.push_back(n);
         while (!queue.empty()) {
             const std::string n = queue.front();
             queue.pop_front();
-            for (const auto& r : def(n).needs)
-                if (!map.count(r.name)) {
-                    map.emplace(r.name, Entry{ r.name, r.version, {} });
-                    queue.push_back(r.name);
-                }
+            for (const auto& r : def(n).needs) {
+                auto [it, added] = map.try_emplace(r.name);
+                if (added) queue.push_back(r.name);
+                if (collectVersions) it->second.insert(r.version);
+            }
         }
     }
     // support: provided at the minimum, and every requirement supported at the definition's minimum (seen: those being
@@ -141,8 +141,10 @@ struct Resolver {
         if (!seen.insert(n).second) return false;
         const auto p = runtime.find(n);
         bool ok = p != runtime.end() && satisfies(p->second, minimum);
+        if (const auto it = minima.find(n); ok && it != minima.end()) ok = std::all_of(it->second.begin(), it->second.end(), [&](const auto& v) { return satisfies(p->second, v); });
         for (const auto& r : def(n).needs)
             if (ok) ok = supported(r.name, r.version, seen);
+        seen.erase(n);
         memo[key] = ok;
         return ok;
     }
@@ -160,10 +162,11 @@ struct Resolver {
         return std::string();
     }
     // a used extension's status: supported, required, and its features whose dependencies are all supported (sorted)
-    Status status(const std::string& n, const Entry& e)
+    Status status(const std::string& n, const std::set<std::string>& versions)
     {
         Status s;
-        s.supported = supportedAt(n, e.version);
+        // A stricter optional consumer cannot disable another consumer's compatible link.
+        s.supported = std::any_of(versions.begin(), versions.end(), [&](const auto& v) { return supportedAt(n, v); });
         s.required = required.count(n) > 0;
         if (s.supported)
             for (const auto& [f, deps] : def(n).features)
@@ -174,13 +177,13 @@ struct Resolver {
 };
 // what out leaves missing: each required extension not supported, and each required feature of a supported one not
 // supported (sorted)
-void missingOf(const std::map<std::string, Entry>& required, Resolution& out)
+void missingOf(const Resolver::Constraints& required, Resolution& out)
 {
-    for (const auto& [n, e] : required) {
+    for (const auto& [n, features] : required) {
         const Status& s = out.extensions[n];
         if (!s.supported) out.missing.push_back(n);
         else
-            for (const auto& f : e.features)
+            for (const auto& f : features)
                 if (std::find(s.features.begin(), s.features.end(), f) == s.features.end()) out.missing.push_back(f);
     }
     std::sort(out.missing.begin(), out.missing.end());
@@ -189,10 +192,10 @@ void missingOf(const std::map<std::string, Entry>& required, Resolution& out)
 
 Resolution resolve(const Definitions& defs, const Provided& runtime, const json& document)
 {
-    Resolver r{ defs, runtime, {}, {}, {} };
+    Resolver r{ defs, runtime, {}, {}, {}, {} };
     r.read(document);
-    r.close(r.used);
-    r.close(r.required);
+    r.close(r.used, true);
+    r.close(r.required, false);
     Resolution out;
     for (const auto& [n, e] : r.used) out.extensions[n] = r.status(n, e);
     missingOf(r.required, out);

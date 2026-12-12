@@ -77,7 +77,8 @@ function outputError (w, s, frame, copied) {
 }
 
 function runScene (api, c) {
-  if (c.steps.some(s => Object.hasOwn(s, 'menu'))) return null   // (core.mjs does not give the context menu shown)
+  // The page drains queued commands. Only the C++ driver observes state inside onCommand.
+  if (c.steps.some(s => Object.hasOwn(s, 'menu') || Object.hasOwn(s, 'commandStates'))) return null
   const clip = api.ports.clipboardSet
   let copied = ''
   api.ports.clipboardSet = text => { copied = text }

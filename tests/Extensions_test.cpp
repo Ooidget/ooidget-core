@@ -26,6 +26,39 @@ TEST_CASE("extensions: a version satisfies a minimum of its major, at least its 
     CHECK_FALSE(ext::satisfies("x", "1.0"));
 }
 
+TEST_CASE("extensions: declarations combine across aliases and required features form a set", "[extensions]")
+{
+    const json doc = json::parse(R"({
+        "extensionsUsed": ["ACME_solid"],
+        "extensionsRequired": [
+            {"name":"ACME_SOLID","version":"1.2","features":["X","Y"]},
+            {"name":"ACME_solid","version":"1.0","features":["Y","Z"]}
+        ]
+    })");
+    CHECK(ext::resolve(defs, { { "ACME_SOLID", "1.1" } }, doc).missing == std::vector<std::string>{ "ACME_SOLID" });
+    CHECK(ext::resolve(defs, { { "ACME_SOLID", "1.2" } }, doc).missing == std::vector<std::string>{ "X", "Y", "Z" });
+}
+
+TEST_CASE("extensions: conflicting explicit major versions have no common provider", "[extensions]")
+{
+    const json doc = json::parse(R"({
+        "extensionsUsed": [{"name":"ACME_SOLID","version":"2.0"}],
+        "extensionsRequired": [{"name":"ACME_solid","version":"1.0"}]
+    })");
+    for (const auto* v : { "1.2", "2.0" }) CHECK(ext::resolve(defs, { { "ACME_SOLID", v } }, doc).refused);
+}
+
+TEST_CASE("extensions: a stricter optional consumer cannot disable a compatible dependency", "[extensions]")
+{
+    auto shared = defs;
+    shared["ACME_A"].needs.push_back({ "ACME_SOLID", "1.5" });
+    const json doc = { { "extensionsUsed", { "ACME_A" } }, { "extensionsRequired", { "ACME_PAINT" } } };
+    const auto result = ext::resolve(shared, { { "ACME_SOLID", "1.2" }, { "ACME_A", "1.0" }, { "ACME_PAINT", "1.0" } }, doc);
+    CHECK_FALSE(result.refused);
+    CHECK_FALSE(result.extensions.at("ACME_A").supported);
+    CHECK(result.extensions.at("ACME_SOLID").supported);
+}
+
 TEST_CASE("extensions: Bake alone works, with Solid it gains its feature", "[extensions]")
 {
     const json doc = { { "extensionsUsed", json::array({ "ACME_SOLID", "ACME_BAKE" }) } };

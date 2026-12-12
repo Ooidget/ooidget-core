@@ -2985,20 +2985,23 @@ bool Core::applyResult(const Node& n, json j)
     }
     const bool dismissed = j.value("$dismiss", false);
     j.erase("$dismiss");
+    json menu, cmd;
     if (const auto c = j.find("$menu"); c != j.end()) {   // (a menu: drawn here, or the host's to show - its answer through menuChosen)
         if (drawsMenus) openPartMenu(*c, n);
-        else emitCommand({ { "method", "$menu" }, { "params", { { "items", *c }, { "x", (pointerX_ - root_.r.x) / root_.z }, { "y", (pointerY_ - root_.r.y) / root_.z } } }, { "from", n.path } });
+        else menu = { { "method", "$menu" }, { "params", { { "items", *c }, { "x", (pointerX_ - root_.r.x) / root_.z }, { "y", (pointerY_ - root_.r.y) / root_.z } } }, { "from", n.path } };
         j.erase(c);
     }
     const json edit = j.value("$edit", json());   // (begun once the rest is written: its value read as the result left it)
     j.erase("$edit");
     if (const auto c = j.find("$cmd"); c != j.end()) {   // (a command: the host's - with its arguments and where it came from)
-        json cmd = { { "method", *c }, { "params", j.value("$args", json::object()) }, { "from", n.path } };
+        cmd = { { "method", *c }, { "params", j.value("$args", json::object()) }, { "from", n.path } };
         j.erase("$cmd");
-        j.erase("$args");
-        emitCommand(std::move(cmd));
     }
+    j.erase("$args");
+    // Synchronous host callbacks must see the completed write, including child bindings.
     if (!j.empty()) write(n, j);
+    if (!menu.is_null()) emitCommand(std::move(menu));
+    if (!cmd.is_null()) emitCommand(std::move(cmd));
     if (!edit.is_null()) editRequested(n, edit);
     if (dismissed) dismiss(n);
     return true;

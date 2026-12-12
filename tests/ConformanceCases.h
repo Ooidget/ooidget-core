@@ -1,6 +1,7 @@
 #pragma once
 // The spec's conformance cases against the C++ core, headless: "" when a case passes, else what it gave. The same code on
 // native (Conformance_test.cpp) and on wasm (wasm/Conformance.cpp), so that their results can be compared case by case.
+#include "Bundle.h"
 #include "Core.h"
 #include "CoreDetail.h"
 #include "ExprTokens.h"
@@ -268,6 +269,24 @@ struct Scene {
     const ooidget::Rect area;
     const Core::Resolve& resolve;
     std::string copied;   // (what the host's clipboard was given: the copy hook's last text, since the step before)
+    json commands = json::array();
+    json commandStates = json::array();
+
+    void command(const json& cmd)
+    {
+        commands.push_back(cmd);
+        commandStates.push_back(core.state);
+    }
+
+    std::string commandError(const json& s, const std::string& at)
+    {
+        if (!s.contains("commands") && !s.contains("commandStates")) return {};
+        if (s.contains("commands") && !matches(s["commands"], commands)) return at + "commands " + commands.dump();
+        if (s.contains("commandStates") && !matches(s["commandStates"], commandStates)) return at + "command states " + commandStates.dump();
+        commands.clear();
+        commandStates.clear();
+        return {};
+    }
 
     // a step's input at now: pointer, wheel and key events, then a patch
     void input(const json& s, double now)
@@ -324,10 +343,7 @@ struct Scene {
                 if (!matches(expected, actual)) return at + "visible views for " + key + ": " + actual.dump();
             }
         }
-        if (s.contains("commands")) {
-            json got = core.takeCommands();
-            if (!matches(s["commands"], got)) return at + "commands " + got.dump();
-        }
+        if (auto error = commandError(s, at); !error.empty()) return error;
         if (s.contains("selection") && !matches(s["selection"], core.selection())) return at + "selection " + core.selection().dump();
         if (s.contains("copied") && s["copied"] != copied) return at + "copied " + json(copied).dump();
         if (s.contains("menu") && !matches(s["menu"], core.contextMenuShown())) return at + "menu " + core.contextMenuShown().dump();
@@ -342,22 +358,12 @@ struct Scene {
 // a scene's or a draw list's components, as the runtime holds them (their modules in), resolved by name; and a core set up
 // as the case's host: the root filling its area, the case's styles, tokens and shared interactions
 struct CaseComponents {
-    const json& comps;
-    std::map<std::string, json> runtime;
+    ooidget::Bundle bundle;
     Core::Resolve resolve;
 
-    explicit CaseComponents(const json& c) : comps(c["components"])
-    {
-        const json modules = c.value("modules", json::object());
-        const Core::ModuleOf moduleOf = [&](const std::string& n) { return modules.contains(n) ? modules[n].get<std::string>() : std::string(); };
-        std::vector<std::string> names;
-        for (const auto& [n, m] : modules.items()) names.push_back(n);
-        for (const auto& [n, f] : comps.items()) runtime[n] = Core::runtimeWidget(f, n, moduleOf, names);
-        resolve = [this](const std::string& n) -> const json* {
-            const auto it = runtime.find(n);
-            return it == runtime.end() ? nullptr : &it->second;
-        };
-    }
+    explicit CaseComponents(const json& c)
+        : bundle({ { "components", c.at("components") }, { "modules", c.value("modules", json::object()) } }), resolve([this](const std::string& n) { return bundle.widget(n); })
+    {}
     CaseComponents(const CaseComponents&) = delete;   // (resolve and the core's behaviourOf hold this)
     CaseComponents& operator=(const CaseComponents&) = delete;
 
@@ -368,12 +374,12 @@ struct CaseComponents {
         core.styles = c.value("styles", json::object());
         core.tokens = resolvedTokens(c);
         core.hostEnv = c.value("env", json::object());
-        core.behaviourOf = [this](const std::string& n) { return comps.contains(n) ? Core::sharedInteraction(comps[n]) : std::string(); };
+        core.behaviourOf = bundle.behaviourOf();
     }
 };
 inline std::string runScene(const json& c)
 {
-    const CaseComponents cc(c);
+    CaseComponents cc(c);
     const Core::Resolve& resolve = cc.resolve;
     const json* root = cc.root(c);
     if (!root) return "no root";
@@ -383,6 +389,7 @@ inline std::string runScene(const json& c)
     cc.setUp(core, c);
     Scene scene{ core, *root, area, resolve };
     core.clipboardSet = [&scene](const std::string& text) { scene.copied = text; };
+    core.onCommand = [&scene](const json& cmd) { scene.command(cmd); };
     double now = 0;
     int step = 0;
     for (const auto& s : c["steps"]) {
@@ -406,7 +413,7 @@ constexpr double drawListWithin = 1e-4;
 inline std::string runDrawList(const json& c)
 {
     if (!c.contains("expect")) return "no expect";
-    const CaseComponents cc(c);
+    CaseComponents cc(c);
     const json* root = cc.root(c);
     if (!root) return "no root";
     const ooidget::Rect area{ 0, 0, c["size"][0].get<float>(), c["size"][1].get<float>() };

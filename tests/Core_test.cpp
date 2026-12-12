@@ -107,6 +107,22 @@ TEST_CASE("focused component identifies an instance without exposing mutable sta
     CHECK(core.focusedComponent().empty());
 }
 
+TEST_CASE("commands see the bound child write before the next handler runs", "[core][input]")
+{
+    const json child = json::parse(R"J({
+        "size":[20,20], "state":{"on":false},
+        "interaction":"({ click(){return {on:true,$cmd:'save'}}, release(){return {on:false,$cmd:'end'}} })"
+    })J");
+    const json root = json::parse(R"({"size":[100,20],"state":{"loop":false},"children":[{"use":"toggle","bind":{"on":"loop"}}]})");
+    Core c;
+    json seen = json::array();
+    c.onCommand = [&](const json& cmd) { seen.push_back({ cmd.at("method"), c.state.at("loop") }); };
+    c.frame(root, { 0, 0, 100, 20 }, [&](const std::string&) { return &child; }, 1, 1, 0);
+    c.pointerDown(10, 10, 1);
+    c.pointerUp(10, 10, 2);
+    CHECK(seen == json::parse(R"([["save",true],["end",false]])"));
+}
+
 TEST_CASE("root pointer coordinates remove host placement and zoom while a child moves", "[core][input][root-pointer]")
 {
     const json child = json::parse(

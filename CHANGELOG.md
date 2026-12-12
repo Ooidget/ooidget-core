@@ -22,6 +22,10 @@ the project follows [Semantic Versioning](https://semver.org/) (before 1.0.0, an
 - The conformance test prints a loud message when the spec's suite is not found.
 
 ### Fixed
+- Host command callbacks now see state changes from the same handler, including writes through child bindings.
+- Extension resolution combines explicit version constraints and required features across aliases.
+- The native and WebAssembly conformance drivers use the production bundle loader for shared interactions and
+  their imports, including legacy `.behaviour` modules.
 - Broken links in the README and `docs/render-cost.md`; documentation and comments no longer name applications outside this repository.
 
 ## [0.1.0]
