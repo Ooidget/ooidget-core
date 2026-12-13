@@ -1835,6 +1835,20 @@ const json three =
     json::parse(R"J({ "size": [40, 20], "children": [ { "use": "cell", "frame": [0, 0, 10, 20] }, { "use": "cell", "frame": [10, 0, 10, 20] }, { "use": "cell", "frame": [20, 0, 10, 20] } ] })J");
 const json cell = json::parse(R"J({ "focusable": true, "layers": [] })J");
 const Core::Resolve cells = [](const std::string& n) -> const json* { return n == "cell" ? &cell : nullptr; };
+const json caps = json::parse(R"J({ "size": [40, 20], "focusable": true, "state": { "caps": false }, "layers": [],
+  "interaction": "({ key(s, k) { if (k.key === 'CapsLock') return { caps: !s.caps } } })" })J");
+constexpr int kCapsLock = 0x14;
+}
+
+TEST_CASE("keys: Caps Lock is offered to the focused part as 'CapsLock', and toggles on each press", "[core][keys]")
+{
+    Core c;
+    layout(c, caps, 0);
+    CHECK(c.key(kTab, false, false, false, 1));   // (the focus onto it)
+    REQUIRE(c.key(kCapsLock, false, false, false, 2));
+    CHECK(c.state["caps"] == true);
+    CHECK(c.key(kCapsLock, false, false, false, 3));
+    CHECK(c.state["caps"] == false);
 }
 
 TEST_CASE("focus: Tab past a lone focusable leaves the widget, cleared and reported; the next Tab comes back to it", "[core][focus]")
